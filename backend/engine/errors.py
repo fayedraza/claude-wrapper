@@ -15,3 +15,8 @@ class RunNotFoundError(LookupError):
 
 class RunCorruptError(RuntimeError):
     """The run's mirror records exist but can't be read (malformed data)."""
+
+
+class RunNotResumableError(RuntimeError):
+    """The run is still active, complete, already continued, or its plan is
+    no longer stored."""

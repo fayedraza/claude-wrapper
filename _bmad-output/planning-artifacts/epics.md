@@ -43,6 +43,10 @@ FR-23: On-the-fly MCP bridge synthesis — system identifies a missing external 
 FR-24: Pre-Flight approval for synthesized bridges — a synthesized bridge goes through the same Pre-Flight checklist as a pre-provided MCP server before use.
 FR-25: Generated tool debugging (MCP Inspector) — user can test/debug a synthesized bridge before it executes against a real agent.
 FR-26: Opt-in telemetry collection — user opts in (via Settings) to sharing anonymized run/outcome/delta telemetry that feeds the Success Metrics; off by default, allow-listed fields only.
+FR-31: Reopen and resume a run — past runs are listed and can be reopened after a refresh or restart; an unfinished run can continue from its finished agents.
+FR-32: Saved run folders — a run can be saved as readable, findable files in the project, then shared through Git and opened or continued by someone else.
+
+(FR-27 to FR-30 are reserved by the draft Epic 4 change proposal, 2026-12-15.)
 
 ### NonFunctional Requirements
 
@@ -116,6 +120,8 @@ FR-19: Epic 5 - Expected vs. actual metrics summary
 FR-20: Epic 5 - Flight path replay
 FR-21: Epic 5 - Generated files changelog
 FR-22: Epic 5 - Cancelled tokens tracking
+FR-31: Epic 3 - Reopen and resume a run
+FR-32: Epic 3 - Saved run folders
 
 ### UX-DR Coverage Map
 
@@ -151,7 +157,7 @@ Submit a plain-language intent and watch the Meta-Planner decompose it into agen
 
 ### Epic 3: Approve & Run a Task
 Approve or reject file/MCP access per item on the planned run (Epic 2's output), then watch it actually execute — DAG canvas, live flight path, live telemetry, task list — plus full intervention: stop any agent, push-or-cancel one in trouble, answer a blocking question, revoke access mid-run. Pre-Flight approval and live execution are one epic because approving now leads directly into something visibly happening, with no dead-end. Sequenced ahead of Dynamic Tool Synthesis because 2 of that epic's 3 FRs depend on capabilities this epic builds (see Epic 4's cross-epic dependency note).
-**FRs covered:** FR-4, FR-5, FR-11, FR-12, FR-13, FR-14, FR-15, FR-16, FR-17, FR-18
+**FRs covered:** FR-4, FR-5, FR-11, FR-12, FR-13, FR-14, FR-15, FR-16, FR-17, FR-18, FR-31, FR-32
 **NFRs owned:** NFR-1 (streaming latency); NFR-2 (checkpoint durability); NFR-3 (process cleanup guarantee, including the crash/restart case); NFR-5 (cost visibility); NFR-6 (security boundary, jointly with Epic 1/4 — Pre-Flight is now the primary enforcement point). Also builds the shared FastMCP process-spawning/lifecycle capability that Epic 4's FR-25 depends on, and the Pre-Flight checklist UI that Epic 4's FR-24 depends on.
 
 ### Epic 4: Dynamic Tool Synthesis
@@ -281,7 +287,7 @@ So that I can judge efficiency before approving anything.
 ## Epic 3: Approve & Run a Task
 
 Approve or reject file/MCP access per item on the planned run, then watch it actually execute — DAG canvas, live flight path, live telemetry, task list — plus full intervention: stop any agent, push-or-cancel one in trouble, answer a blocking question, revoke access mid-run.
-**FRs covered:** FR-4, FR-5, FR-11, FR-12, FR-13, FR-14, FR-15, FR-16, FR-17, FR-18
+**FRs covered:** FR-4, FR-5, FR-11, FR-12, FR-13, FR-14, FR-15, FR-16, FR-17, FR-18, FR-31, FR-32
 
 ### Story 3.1: Approve Pre-Flight permissions and start a run
 
@@ -408,7 +414,72 @@ So that access control actually means something during a live run.
 **And** this extends Story 1.4, which already handles revoking a grant with no agent using it
 **And** revoking one shared grant cuts off every agent using it, not just one instance of the grant
 
-**Epic 3 Summary:** 9 stories, all 10 FRs (FR-4, FR-5, FR-11 through FR-18) covered, no forward dependencies.
+### Story 3.10: Reopen and resume a run
+
+As a developer,
+I want to reopen a past run and continue one that didn't finish,
+So that work I already paid for isn't lost.
+
+**Acceptance Criteria:**
+
+**Given** any past runs; runs are kept for good
+**When** I open the list of runs
+**Then** each shows its task, date, status and how many agents finished, newest first
+**And** opening one shows the same task list as when it ran, including after a page refresh
+
+**Given** a run that was interrupted, stopped or failed
+**When** I press Resume
+**Then** finished agents keep their results and are not run or paid for again
+**And** every other agent runs in dependency order; one cut off partway starts over, because its partial reply was discarded
+**And** I see which agents will run, and confirm their file and MCP access through Pre-Flight, before any Claude call is made
+
+**Given** project files an earlier agent read have changed since
+**When** I press Resume
+**Then** I am told which results may be out of date and can choose to run those agents again
+
+**And** resuming twice at once, or resuming a run still in progress, never runs an agent twice
+
+### Story 3.11: Save a run as files I can find and share
+
+As a developer,
+I want to save a run in my project as readable, predictably named files,
+So that I can find it later and a teammate can open or continue it.
+
+**Acceptance Criteria:**
+
+**Given** a run that is no longer in progress
+**When** I press Save run
+**Then** it is written to a visible folder at the project root, named by date and task:
+
+```
+claude-wrapper-output/
+  index.md                              every saved run: date, task, status, link
+  runs/
+    2026-12-15-add-dark-mode-toggle/
+      run.md                            summary: task, status, model, Git commit, each agent and its outcome
+      agents/
+        main-orchestrator.md            one agent's task, files used, tokens and full result
+        api-worker.md
+      run.json                          the same run as versioned data, used to reopen or resume
+```
+
+**And** `run.md` and the agent files are readable on their own, in an editor or on GitHub, with no app
+**And** saving again updates the same folder, and two runs with the same name and date never overwrite each other
+
+**Given** agent results can quote project files
+**When** I save
+**Then** I first see what will be written, and anything that looks like a secret is flagged
+**And** the app only writes the files; committing and pushing them is left to me
+
+**Given** a project containing saved runs, for example pulled from a teammate
+**When** I open the list of runs
+**Then** they appear there, marked as saved, with or without a copy in Redis
+**And** opening one works as in Story 3.10, and resuming one asks for my own access approval, uses my own configured model, and never reuses the original person's approvals
+
+**And** `run.json` is treated as untrusted input: it is checked against a schema, never executed, and contains no LangGraph checkpoint data
+**And** an invalid file, or one from a newer version of the app, is refused with a clear message and does not hide the other runs
+
+**Epic 3 Summary:** 11 stories, all 12 FRs (FR-4, FR-5, FR-11 through FR-18, FR-31, FR-32) covered, no forward dependencies. Stories 3.10 and 3.11 were added 2026-12-15 at the user's request; they need only Stories 3.1, 3.2 and 3.6, and 3.11 builds on 3.10. Redis stays the live copy while a run is active; a saved run is a snapshot of it in plain files.
 
 ## Epic 4: Dynamic Tool Synthesis
 

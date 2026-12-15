@@ -17,6 +17,7 @@ change, into the flat mirror.
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from collections.abc import Callable
@@ -29,7 +30,7 @@ from langgraph.graph import END, START, StateGraph
 from brain.claude_model import ResolvedModel
 from brain.meta_planner.models import AgentSpec, DagBlueprint
 
-from .agent_call import AgentCallError, AgentClientFactory, AgentStopped, call_agent
+from .agent_call import AgentCallError, AgentClientFactory, AgentStopped, call_agent, file_fingerprints
 from .mirror import Mirror, utc_now
 from .models import TERMINAL_STATUSES
 from .stop import RunControl, overall_status
@@ -135,6 +136,8 @@ def build_graph(
                 return {"statuses": {agent_id: "cancelled"}}
 
             statuses = state.get("statuses", {})
+            if statuses.get(agent_id) == "completed":
+                return {}  # its result was kept from an earlier run
             if stop.stopped:
                 return stopped()
             if any(statuses.get(dep) != "completed" for dep in deps):
@@ -144,7 +147,10 @@ def build_graph(
             if not write("executing", status="executing", started_at=utc_now()):
                 return stopped()
             results = state.get("results", {})
+            spent: dict[str, int] = {}
+            estimated = False
             try:
+                fingerprints = file_fingerprints(agent, project_root)
                 outcome = call_agent(
                     make_client,
                     model,
@@ -158,6 +164,9 @@ def build_graph(
                 return stopped(exc.input_tokens, exc.output_tokens)
             except AgentCallError as exc:
                 message = str(exc)
+                if exc.input_tokens or exc.output_tokens:
+                    spent = {"input_tokens": exc.input_tokens, "output_tokens": exc.output_tokens}
+                    estimated = exc.estimated
             except Exception as exc:  # noqa: BLE001 -- any agent error fails only this agent
                 logger.exception("agent %s in run %s failed", agent_id, run_id)
                 message = f"Unexpected error: {exc}"
@@ -168,14 +177,15 @@ def build_graph(
                     result=outcome.text,
                     input_tokens=outcome.input_tokens,
                     output_tokens=outcome.output_tokens,
+                    file_fingerprints=json.dumps(fingerprints),
                     finished_at=utc_now(),
                 ):
                     return {"statuses": {agent_id: "completed"}, "results": {agent_id: outcome.text}}
                 return stopped(outcome.input_tokens, outcome.output_tokens)
 
-            if write("failed", status="failed", error=message, finished_at=utc_now()):
+            if write("failed", status="failed", error=message, finished_at=utc_now(), tokens_estimated=estimated or None, **spent):
                 return {"statuses": {agent_id: "failed"}}
-            return stopped()
+            return stopped(**spent)
 
         return run_agent
 
@@ -204,9 +214,12 @@ def execute_run(
     mirror: Mirror,
     checkpointer: BaseCheckpointSaver,
     control: RunControl,
+    kept_results: dict[str, str] | None = None,
 ) -> str:
     """Run every agent to a terminal status and record the overall run
-    status in the mirror. Returns that status."""
+    status in the mirror. Returns that status. Agents in `kept_results`
+    start out completed with that result and make no Claude call."""
+    kept = kept_results or {}
     statuses: dict[str, str] = {}
     try:
         graph = build_graph(
@@ -219,7 +232,7 @@ def execute_run(
             control=control,
         ).compile(checkpointer=checkpointer)
         final = graph.invoke(
-            {"statuses": {}, "results": {}},
+            {"statuses": dict.fromkeys(kept, "completed"), "results": dict(kept)},
             {"configurable": {"thread_id": run_id}, "recursion_limit": len(blueprint.agents) + 10},
             durability="sync",
         )

@@ -44,6 +44,7 @@ def recover_interrupted_runs(client: redis.Redis) -> list[str]:
         except (ValueError, TypeError, KeyError):
             logger.warning("run %s has unreadable agents; marking only the run as interrupted", run_id)
             agent_ids = []
+        mirror.keep_for_good(run_id, agent_ids)
         statuses = [mirror.read_node(run_id, agent_id).get("status") for agent_id in agent_ids]
         if statuses and all(status in TERMINAL_STATUSES for status in statuses):
             # Nothing was cut off: only the run's own final write was missing.

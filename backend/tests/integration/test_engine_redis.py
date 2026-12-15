@@ -19,7 +19,7 @@ import redis
 
 from brain.claude_model import ResolvedModel
 from brain.meta_planner.models import AgentSpec, DagBlueprint
-from engine.mirror import MIRROR_TTL_SECONDS, Mirror
+from engine.mirror import CHECKPOINT_TTL_SECONDS, Mirror
 from engine.plan_store import save_plan
 from engine.runs import get_run, start_run
 from engine.stream import RunSubscription, stream_run
@@ -70,7 +70,7 @@ def test_run_against_real_redis(real_redis, tmp_path: Path) -> None:
     from langgraph.checkpoint.redis import RedisSaver
 
     saver_client = redis.Redis.from_url(REDIS_URL)
-    saver = RedisSaver(redis_client=saver_client, ttl={"default_ttl": MIRROR_TTL_SECONDS // 60})
+    saver = RedisSaver(redis_client=saver_client, ttl={"default_ttl": CHECKPOINT_TTL_SECONDS // 60})
     saver.setup()
     bp = DagBlueprint(
         intent="integration",
@@ -102,8 +102,8 @@ def test_run_against_real_redis(real_redis, tmp_path: Path) -> None:
         assert statuses == {"main": "completed", "a": "failed", "b": "cancelled", "c": "completed"}
         assert run.status == "failed"
         assert real_redis.hgetall(f"node:{run_id}:c")["result"] == "c done"
-        assert 0 < real_redis.ttl(f"run:{run_id}") <= MIRROR_TTL_SECONDS
-        assert 0 < real_redis.ttl(f"node:{run_id}:c") <= MIRROR_TTL_SECONDS
+        assert real_redis.ttl(f"run:{run_id}") == -1
+        assert real_redis.ttl(f"node:{run_id}:c") == -1
         checkpoint = saver.get_tuple({"configurable": {"thread_id": run_id}})
         assert checkpoint is not None
         assert checkpoint.checkpoint["channel_values"]["statuses"]["main"] == "completed"
@@ -171,3 +171,46 @@ def test_exactly_one_of_a_stop_and_a_finish_wins(real_redis) -> None:
                 assert node["status"] == node["result"] == statuses[won.index(True)]
     finally:
         real_redis.delete(*[f"node:{run_id}:a{i}" for i in range(25)])
+
+
+def test_two_resumes_at_once_start_one_run(real_redis, tmp_path: Path) -> None:
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from engine.resume import plan_resume
+
+    created: list[str] = []
+    bp = DagBlueprint(intent="resume race", agents=[AgentSpec(node_id="b", parent_id=None, responsibility="r")])
+    launched: list = []
+
+    def start(plan_id: str) -> str:
+        return start_run(
+            plan_id,
+            [],
+            redis_client=real_redis,
+            project_root=tmp_path,
+            model=ResolvedModel("m", "test"),
+            make_client=_Client,
+            checkpointer=InMemorySaver(),
+            launch=launched.append,
+        )
+
+    first = save_plan(real_redis, bp)
+    source = start(first)
+    created.append(source)
+    plans = [first]
+    try:
+        mirror = Mirror(real_redis)
+        mirror.write_node(source, "b", status="failed")
+        mirror.write_run(source, status="failed")
+        launched.clear()
+        plans += [plan_resume(real_redis, source, set()).plan_id for _ in range(6)]
+        with ThreadPoolExecutor(6) as pool:
+            winners = set(pool.map(start, plans[1:]))
+        created += winners
+        assert len(winners) == 1
+        assert len(launched) == 1
+        ours = [k for k in real_redis.scan_iter("run:*") if real_redis.hget(k, "intent") == "resume race"]
+        assert sorted(ours) == sorted(f"run:{r}" for r in created)
+    finally:
+        keys = [f"plan:{p}{suffix}" for p in plans for suffix in ("", ":run", ":resume")]
+        real_redis.delete(*keys, *[f"run:{r}" for r in created], *[f"node:{r}:b" for r in created])

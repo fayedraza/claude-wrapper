@@ -332,6 +332,28 @@ User can opt in, from Settings (FR-3), to sharing anonymized usage telemetry —
 - User can view what was collected and sent at any time, consistent with the product's transparency principle (FR-3).
 - Telemetry collection uses a minimal, purpose-built collection endpoint, distinct from the "cloud-hosted/managed backend" deferred to v3 (§6.2) — that non-goal refers to hosting agent orchestration itself, not a lightweight analytics sink.
 
+### 4.10 Resume & Share Runs
+
+**Description:** Added 2026-12-15. A run outlives the browser tab, the backend process and the machine it ran on.
+
+#### FR-31: Reopen and resume a run
+
+User can list and reopen past runs, and continue an unfinished one without repeating agents that already finished.
+
+**Consequences (testable):**
+- A finished agent's result is reused; no Claude call is made for it.
+- File and MCP access is approved again before a resumed run starts.
+- Results based on project files that have since changed are identified to the user.
+
+#### FR-32: Saved run folders
+
+User can save a run in the project under `claude-wrapper-output/`, with an index, readable Markdown and a versioned data file, so it can be found later and shared through Git.
+
+**Consequences (testable):**
+- Saved files are readable without the app, and can be reopened or resumed by someone else without access to the original Redis data.
+- The user sees what will be written before it is saved. The app never commits or pushes.
+- A saved run opened from someone else is validated as untrusted input and carries no approvals with it.
+
 ## 5. Non-Goals (Explicit)
 
 - Claude Wrapper does not support any LLM provider other than Claude. It is not a multi-model or bring-your-own-model tool, now or in a later version.

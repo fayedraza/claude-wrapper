@@ -150,6 +150,27 @@ class FakeRedis:
             self.ttls[key] = seconds
         return True
 
+    def persist(self, key: str) -> bool:
+        self._check()
+        with self._lock:
+            return self.ttls.pop(key, None) is not None
+
+    def exists(self, key: str) -> int:
+        self._check()
+        return int(key in self.strings or key in self.hashes)
+
+    def hsetnx(self, key: str, field: str, value: str) -> int:
+        self._check()
+        with self._lock:
+            fields = self.hashes.setdefault(key, {})
+            if field in fields:
+                return 0
+            fields[field] = value
+            return 1
+
+    def hmget(self, key: str, fields) -> list[str | None]:
+        return [self.hget(key, field) for field in fields]
+
     def hset(self, key: str, mapping: dict[str, str]) -> int:
         self._check()
         with self._lock:

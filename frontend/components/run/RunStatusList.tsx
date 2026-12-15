@@ -1,69 +1,27 @@
 "use client";
 
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type Ref, type RefObject } from "react";
+import Link from "next/link";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
 
 import AgentContextGraph from "@/components/task-list/AgentContextGraph";
-import { followRun, isRunFinished, stopAgent, stopRun, TERMINAL_STATUSES, type AgentStatus, type RunAgentView, type RunView } from "@/lib/runs-api";
+import type { PlannedBlueprint } from "@/lib/meta-planner-api";
+import {
+  followRun,
+  isRunFinished,
+  runHref,
+  RunMissingError,
+  stopAgent,
+  stopRun,
+  TERMINAL_STATUSES,
+  type RunAgentView,
+  type RunView,
+} from "@/lib/runs-api";
+import ResumePanel from "./ResumePanel";
+import StatusChip, { STATUS_STYLES, type RowStatus } from "./StatusChip";
 
 /** Waits before reconnecting after live updates drop; after these, the
  * error and "Try again" are shown. */
 export const RUN_RECONNECT_DELAYS_MS = [2_000, 4_000, 8_000];
-
-type RowStatus = AgentStatus | "planned";
-
-interface StatusStyle {
-  label: string;
-  rail: string;
-  chip: string;
-  dot: string;
-}
-
-// `key-task-list.html` chip and rail colours; the label is always shown,
-// so status is never conveyed by colour alone.
-const STATUS_STYLES: Record<RowStatus, StatusStyle> = {
-  planned: {
-    label: "planned",
-    rail: "bg-[#E4DFD0] dark:bg-white/15",
-    chip: "bg-[rgba(107,107,125,.12)] text-[#55536B] dark:bg-white/8 dark:text-text2-dark",
-    dot: "bg-status-cancelled dark:bg-white/35",
-  },
-  executing: {
-    label: "executing",
-    rail: "bg-status-executing dark:bg-status-executing-dark",
-    chip: "bg-status-executing/13 text-[#1D6FA0] dark:text-status-executing-dark",
-    dot: "bg-status-executing dark:bg-status-executing-dark",
-  },
-  completed: {
-    label: "completed",
-    rail: "bg-status-completed dark:bg-status-completed-dark",
-    chip: "bg-status-completed/14 text-[#1F7A45] dark:text-status-completed-dark",
-    dot: "bg-status-completed dark:bg-status-completed-dark",
-  },
-  trouble: {
-    label: "trouble, needs a decision",
-    rail: "bg-status-trouble dark:bg-status-trouble-dark",
-    chip: "bg-status-trouble/16 text-[#B8571D] dark:text-status-trouble-dark",
-    dot: "bg-status-trouble dark:bg-status-trouble-dark",
-  },
-  waiting_input: {
-    label: "waiting on your input",
-    rail: "bg-status-waiting-input dark:bg-status-waiting-input-dark",
-    chip: "bg-status-waiting-input/16 text-[#92600C] dark:text-status-waiting-input-dark",
-    dot: "bg-status-waiting-input dark:bg-status-waiting-input-dark",
-  },
-  cancelled: {
-    label: "cancelled",
-    rail: "bg-status-cancelled dark:bg-status-cancelled-dark",
-    chip: "bg-status-cancelled/16 text-[#55536B] dark:text-status-cancelled-dark",
-    dot: "bg-status-cancelled dark:bg-status-cancelled-dark",
-  },
-  failed: {
-    label: "failed",
-    rail: "bg-status-failed dark:bg-status-failed-dark",
-    chip: "bg-status-failed/13 text-[#B03A2E] dark:text-status-failed-dark",
-    dot: "bg-status-failed dark:bg-status-failed-dark",
-  },
-};
 
 function formatSeconds(totalSeconds: number): string {
   const rounded = Math.max(0, Math.round(totalSeconds));
@@ -76,12 +34,13 @@ function agentMeta(agent: RunAgentView): string[] {
   const meta: string[] = [];
   if (agent.input_tokens !== null || agent.output_tokens !== null) {
     const total = (agent.input_tokens ?? 0) + (agent.output_tokens ?? 0);
-    meta.push(`${total.toLocaleString()} tokens`);
+    meta.push(`${agent.tokens_estimated ? "at least " : ""}${total.toLocaleString()} tokens`);
   }
   if (agent.cancelled_input_tokens || agent.cancelled_output_tokens) {
     const total = (agent.cancelled_input_tokens ?? 0) + (agent.cancelled_output_tokens ?? 0);
     meta.push(`at least ${total.toLocaleString()} tokens cancelled`);
   }
+  if (agent.kept_from) meta.push("Kept from an earlier run");
   if (agent.status === null) {
     meta.push("not started");
   } else if (agent.started_at && agent.finished_at) {
@@ -148,6 +107,9 @@ function useStop(stop: () => Promise<void>) {
   return { stopping, error, press };
 }
 
+const TEXT_LINK =
+  "font-semibold text-[#1D6FA0] underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 dark:text-status-executing-dark";
+
 interface StopButtonProps {
   stopping: boolean;
   onPress: () => void;
@@ -182,7 +144,6 @@ function RunAgentRow({ runId, agent }: { runId: string; agent: RunAgentView }) {
   const [resultOpen, setResultOpen] = useState(false);
   const id = useId();
   const status: RowStatus = agent.status ?? "planned";
-  const style = STATUS_STYLES[status];
   const planned = agent.status === null;
   const stopped = agent.status === "failed" || agent.status === "cancelled";
   const summary = summaryLine(agent);
@@ -200,17 +161,12 @@ function RunAgentRow({ runId, agent }: { runId: string; agent: RunAgentView }) {
           : "flex gap-space-4 rounded-[18px] border border-[#EFE7DA] bg-surface px-space-5 py-space-4 shadow-[0_2px_8px_rgba(0,0,0,.05)] dark:border-white/10 dark:bg-surface-dark"
       }
     >
-      <span aria-hidden className={`w-[6px] flex-shrink-0 self-stretch rounded-full ${style.rail}`} />
+      <span aria-hidden className={`w-[6px] flex-shrink-0 self-stretch rounded-full ${STATUS_STYLES[status].rail}`} />
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-start justify-between gap-space-3">
           <div className="flex flex-wrap items-center gap-[10px]">
             <span className="text-[15px] font-bold text-text1 dark:text-text1-dark">{agent.agent_id}</span>
-            <span
-              className={`inline-flex items-center gap-[5px] rounded-full py-[3px] pl-[8px] pr-[10px] text-[10.5px] font-bold ${style.chip}`}
-            >
-              <span aria-hidden className={`h-[6px] w-[6px] flex-shrink-0 rounded-full ${style.dot}`} />
-              {style.label}
-            </span>
+            <StatusChip status={status} />
             {agent.status === "waiting_input" && (
               <span className="rounded-full border border-status-waiting-input px-[8px] py-[2px] text-[10.5px] font-bold text-text1 dark:text-text1-dark">
                 ? Question
@@ -300,8 +256,12 @@ function RunAgentRow({ runId, agent }: { runId: string; agent: RunAgentView }) {
 
 interface RunStatusListProps {
   runId: string;
-  /** Receives the run heading, so the page can move focus to it. */
-  headingRef?: Ref<HTMLHeadingElement>;
+  /** Move keyboard focus to the run's heading when it first appears. */
+  focusOnOpen?: boolean;
+  /** Called as a link here moves the page to another run, or to a new task. */
+  onNavigate: (runId: string | null) => void;
+  /** Called with a plan that continues this run, ready for Pre-Flight. */
+  onResumePlan: (plan: PlannedBlueprint) => void;
 }
 
 /**
@@ -311,9 +271,12 @@ interface RunStatusListProps {
  * If updates drop, the last known list stays up while it reconnects. A
  * hidden tab disconnects until it is shown again.
  */
-export default function RunStatusList({ runId, headingRef }: RunStatusListProps) {
+export default function RunStatusList({ runId, focusOnOpen = false, onNavigate, onResumePlan }: RunStatusListProps) {
   const [run, setRun] = useState<RunView | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // True when the run isn't stored, so there is nothing to retry.
+  const [missing, setMissing] = useState(false);
+  const headingRef = useRef<HTMLHeadingElement>(null);
   // True while dropped updates are being reconnected automatically.
   const [reconnecting, setReconnecting] = useState(false);
   // Bumped by "Try again" to reconnect after an error.
@@ -348,6 +311,12 @@ export default function RunStatusList({ runId, headingRef }: RunStatusListProps)
         );
       } catch (err) {
         if (err instanceof Error) message = err.message;
+        if (err instanceof RunMissingError && !current.signal.aborted) {
+          done = true;
+          setReconnecting(false);
+          setMissing(true);
+          return;
+        }
       }
       if (current.signal.aborted || done) return;
       if (failures < RUN_RECONNECT_DELAYS_MS.length) {
@@ -384,11 +353,19 @@ export default function RunStatusList({ runId, headingRef }: RunStatusListProps)
     };
   }, [runId, connectAttempt]);
 
+  // Read once, at mount: later renders must not steal focus.
+  const focusOnOpenRef = useRef(focusOnOpen);
+  useEffect(() => {
+    if (focusOnOpenRef.current) headingRef.current?.focus();
+  }, []);
+
   const retry = useCallback(() => {
     setError(null);
     setReconnecting(true);
     setConnectAttempt((n) => n + 1);
   }, []);
+
+  const reload = useCallback(() => setConnectAttempt((n) => n + 1), []);
 
   const finished = run !== null && isRunFinished(run);
   const stop = useStop(() => stopRun(runId));
@@ -411,6 +388,41 @@ export default function RunStatusList({ runId, headingRef }: RunStatusListProps)
       >
         Run
       </h2>
+      {missing && (
+        <p role="alert" className="mt-space-2 text-small text-text1 dark:text-text1-dark">
+          This run is no longer stored, or the address is wrong.{" "}
+          <Link href="/" onNavigate={() => onNavigate(null)} className={TEXT_LINK}>
+            Start a new task
+          </Link>
+        </p>
+      )}
+      {run && <p className="mt-space-2 break-words text-body font-semibold text-text1 dark:text-text1-dark">{run.intent}</p>}
+      {run?.resumed_from && (
+        <p className="mt-space-1 text-small text-text2 dark:text-text2-dark">
+          Continues{" "}
+          <Link
+            href={runHref(run.resumed_from)}
+            onNavigate={() => onNavigate(run.resumed_from ?? null)}
+            className={TEXT_LINK}
+          >
+            an earlier run
+          </Link>
+          . Finished agents were kept.
+        </p>
+      )}
+      {run?.resumed_by && (
+        <p className="mt-space-1 text-small text-text2 dark:text-text2-dark">
+          Continued in{" "}
+          <Link
+            href={runHref(run.resumed_by)}
+            onNavigate={() => onNavigate(run.resumed_by ?? null)}
+            className={TEXT_LINK}
+          >
+            a newer run
+          </Link>
+          .
+        </p>
+      )}
       {run && (
         <p className="mt-space-2 text-small leading-relaxed text-text2 dark:text-text2-dark">
           Model <span className="font-mono text-text1 dark:text-text1-dark">{run.model}</span>
@@ -425,7 +437,9 @@ export default function RunStatusList({ runId, headingRef }: RunStatusListProps)
           aria-live="polite"
           className="text-small text-text2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 dark:text-text2-dark"
         >
-          {finished && counts
+          {missing
+            ? ""
+            : finished && counts
             ? `Run finished: ${counts.completed} completed, ${counts.failed} failed, ${counts.cancelled} cancelled.`
             : error
               ? "Live updates stopped. This list may be out of date."
@@ -464,6 +478,10 @@ export default function RunStatusList({ runId, headingRef }: RunStatusListProps)
             Try again
           </button>
         </div>
+      )}
+      {run?.can_resume && <ResumePanel runId={runId} onPlan={onResumePlan} onStale={reload} />}
+      {run?.resume_note && (
+        <p className="mt-space-2 text-small text-text2 dark:text-text2-dark">{run.resume_note}</p>
       )}
       {run && (
         <ul className="mt-space-3 flex flex-col gap-space-3">

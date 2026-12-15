@@ -9,8 +9,8 @@ reads only these (never checkpoint blobs):
 - `node:<run_id>:<agent_id>`: status, result, error, token usage, and
   timestamps. Absent until the agent is first touched ("planned").
 
-Every key expires `MIRROR_TTL_SECONDS` after its last write. Each write is
-also announced on the run's channel, which live streams follow (Story 3.2).
+Runs are kept for good, so these keys never expire. Each write is also
+announced on the run's channel, which live streams follow (Story 3.2).
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -27,12 +28,15 @@ from pydantic import ValidationError
 from brain.meta_planner.models import AgentSpec, DagBlueprint
 
 from .errors import RunCorruptError, RunNotFoundError
-from .models import TERMINAL_STATUSES, RunAgentView, RunView
+from .models import TERMINAL_STATUSES, RunAgentView, RunSummary, RunView
 from .store import redis_call
 
 logger = logging.getLogger(__name__)
 
-MIRROR_TTL_SECONDS = 7 * 24 * 60 * 60
+# Engine checkpoints and start claims, needed only around an active run.
+CHECKPOINT_TTL_SECONDS = 7 * 24 * 60 * 60
+
+PLAN_GONE_MESSAGE = "This run can't be resumed, because the plan it was made from is no longer stored."
 
 
 def utc_now() -> str:
@@ -61,6 +65,19 @@ def _used_nodes(agent: AgentSpec) -> list[dict[str, Any]]:
     ]
 
 
+def _kept_fields(agent: RunAgentView, source_run_id: str) -> dict[str, str]:
+    """An agent's result from an earlier run. Its tokens stay with the run
+    that spent them."""
+    return _encode(
+        {
+            "status": "completed",
+            "result": agent.result or "",
+            "kept_from": agent.kept_from or source_run_id,
+            "file_fingerprints": None if agent.file_fingerprints is None else json.dumps(agent.file_fingerprints),
+        }
+    )
+
+
 def _encode(fields: dict[str, Any]) -> dict[str, str]:
     return {k: str(v) for k, v in fields.items() if v is not None}
 
@@ -85,13 +102,26 @@ class Mirror:
         with redis_call():
             pipe = self._client.pipeline()
             pipe.hset(key, mapping=_encode(fields))
-            pipe.expire(key, MIRROR_TTL_SECONDS)
+            pipe.persist(key)  # runs from before Story 3.10 had an expiry
             pipe.execute()
         self._announce(run_id)
 
     def provision_run(
-        self, run_id: str, plan_id: str, blueprint: DagBlueprint, model: str, model_source: str = ""
-    ) -> None:
+        self,
+        run_id: str,
+        plan_id: str,
+        blueprint: DagBlueprint,
+        model: str,
+        model_source: str = "",
+        *,
+        plan: DagBlueprint | None = None,
+        source: RunView | None = None,
+        kept: Iterable[RunAgentView] = (),
+    ) -> str:
+        """`blueprint` is what runs; `plan` is the full plan it came from,
+        kept so the run can be resumed. With a `source`, the run continues
+        it, with the `kept` agents already completed. Returns the run to
+        use, which is another one if the source was continued meanwhile."""
         agents = [
             {
                 "agent_id": a.node_id,
@@ -101,9 +131,7 @@ class Mirror:
             }
             for a in blueprint.agents
         ]
-        self._write(
-            run_id,
-            run_key(run_id),
+        fields = _encode(
             {
                 "plan_id": plan_id,
                 "intent": blueprint.intent,
@@ -112,8 +140,92 @@ class Mirror:
                 "status": "executing",
                 "created_at": utc_now(),
                 "agents": json.dumps(agents),
-            },
+                "plan": plan.model_dump_json() if plan is not None else None,
+                "resumed_from": source.run_id if source else None,
+            }
         )
+        if source is None:
+            self._write(run_id, run_key(run_id), fields)
+            return run_id
+        return self._provision_resumed(run_id, fields, source, kept)
+
+    def _provision_resumed(
+        self, run_id: str, fields: dict[str, str], source: RunView, kept: Iterable[RunAgentView]
+    ) -> str:
+        """Save the new run, its kept results and the link from the source
+        in one transaction, so there is never a half-made run that could be
+        resumed and pay for finished agents again. Only the first resume of
+        a source is saved; returns the run that won."""
+        source_key = run_key(source.run_id)
+        with redis_call():
+            with self._client.pipeline() as pipe:
+                while True:
+                    try:
+                        pipe.watch(source_key)
+                        winner = pipe.hget(source_key, "resumed_by")
+                        if winner is not None:
+                            # Possibly this run: its reply may have been lost.
+                            pipe.unwatch()
+                            return winner
+                        pipe.multi()
+                        pipe.hset(run_key(run_id), mapping=fields)
+                        for agent in kept:
+                            pipe.hset(node_key(run_id, agent.agent_id), mapping=_kept_fields(agent, source.run_id))
+                        pipe.hset(source_key, mapping={"resumed_by": run_id})
+                        # A source from before Story 3.10 had an expiry.
+                        for key in (source_key, *(node_key(source.run_id, a.agent_id) for a in source.agents)):
+                            pipe.persist(key)
+                        pipe.execute()
+                        return run_id
+                    except redis.exceptions.WatchError:
+                        continue
+
+    def keep_for_good(self, run_id: str, agent_ids: list[str]) -> None:
+        """Remove the expiry that runs from before Story 3.10 had."""
+        with redis_call():
+            pipe = self._client.pipeline()
+            for key in (run_key(run_id), *(node_key(run_id, a) for a in agent_ids)):
+                pipe.persist(key)
+            pipe.execute()
+
+    def read_plan(self, run_id: str) -> DagBlueprint | None:
+        with redis_call():
+            raw = self._client.hget(run_key(run_id), "plan")
+        return None if raw is None else DagBlueprint.model_validate_json(raw)
+
+    def list_runs(self) -> list[RunSummary]:
+        """Every stored run, newest first, unreadable ones last."""
+        fields = ("intent", "status", "created_at", "agents", "resumed_from", "resumed_by")
+        with redis_call():
+            keys = [k for k in self._client.scan_iter(match="run:*", count=200) if self._client.type(k) == "hash"]
+            pipe = self._client.pipeline(transaction=False)
+            for key in keys:
+                pipe.hmget(key, fields)
+            rows = pipe.execute()
+        runs = [self._summary(key.removeprefix("run:"), *row) for key, row in zip(keys, rows, strict=True)]
+        return sorted(runs, key=lambda r: r.created_at or "", reverse=True)
+
+    def _summary(self, run_id: str, intent, status, created_at, agents, resumed_from, resumed_by) -> RunSummary:
+        try:
+            agent_ids = [a["agent_id"] for a in json.loads(agents)]
+            with redis_call():
+                pipe = self._client.pipeline(transaction=False)
+                for agent_id in agent_ids:
+                    pipe.hget(node_key(run_id, agent_id), "status")
+                statuses = pipe.execute()
+            return RunSummary(
+                run_id=run_id,
+                intent=intent,
+                status=status,
+                created_at=created_at,
+                agent_count=len(agent_ids),
+                completed_count=statuses.count("completed"),
+                resumed_from=resumed_from,
+                resumed_by=resumed_by,
+            )
+        except (ValueError, KeyError, TypeError, ValidationError):
+            logger.warning("run %s has unreadable data", run_id)
+            return RunSummary(run_id=run_id, readable=False)
 
     def write_run(self, run_id: str, **fields: Any) -> None:
         self._write(run_id, run_key(run_id), fields)
@@ -151,7 +263,7 @@ class Mirror:
                         pipe.multi()
                         for agent_id in written:
                             pipe.hset(keys[agent_id], mapping=_encode({**changes[agent_id], "write_id": write_id}))
-                            pipe.expire(keys[agent_id], MIRROR_TTL_SECONDS)
+                            pipe.persist(keys[agent_id])
                         pipe.execute()
                         break
                     except redis.exceptions.WatchError:
@@ -187,7 +299,7 @@ class Mirror:
                         pipe.hset(
                             key, mapping=_encode({"status": new_status, "error": message, "finished_at": utc_now()})
                         )
-                        pipe.expire(key, MIRROR_TTL_SECONDS)
+                        pipe.persist(key)
                         pipe.execute()
                         break
                     except redis.exceptions.WatchError:
@@ -206,7 +318,8 @@ class Mirror:
                 pipe = self._client.pipeline(transaction=False)
                 for agent in agents:
                     pipe.hgetall(node_key(run_id, agent["agent_id"]))
-                nodes = pipe.execute()
+                pipe.exists(f"plan:{run['plan_id']}")
+                *nodes, plan_stored = pipe.execute()
             views = [
                 RunAgentView(
                     agent_id=agent["agent_id"],
@@ -220,11 +333,17 @@ class Mirror:
                     output_tokens=_optional_int(node.get("output_tokens")),
                     cancelled_input_tokens=_optional_int(node.get("cancelled_input_tokens")),
                     cancelled_output_tokens=_optional_int(node.get("cancelled_output_tokens")),
+                    kept_from=node.get("kept_from"),
+                    file_fingerprints=json.loads(node["file_fingerprints"]) if "file_fingerprints" in node else None,
+                    tokens_estimated=node.get("tokens_estimated") == "True",
                     started_at=node.get("started_at"),
                     finished_at=node.get("finished_at"),
                 )
                 for agent, node in zip(agents, nodes, strict=True)
             ]
+            unfinished = run["status"] in TERMINAL_STATUSES and any(v.status != "completed" for v in views)
+            has_plan = "plan" in run or bool(plan_stored)
+            continued = "resumed_by" in run
             return RunView(
                 run_id=run_id,
                 plan_id=run["plan_id"],
@@ -235,6 +354,10 @@ class Mirror:
                 created_at=run["created_at"],
                 finished_at=run.get("finished_at"),
                 error=run.get("error"),
+                resumed_from=run.get("resumed_from"),
+                resumed_by=run.get("resumed_by"),
+                can_resume=unfinished and has_plan and not continued,
+                resume_note=PLAN_GONE_MESSAGE if unfinished and not has_plan and not continued else None,
                 agents=views,
             )
         except (ValueError, KeyError, TypeError, ValidationError) as exc:

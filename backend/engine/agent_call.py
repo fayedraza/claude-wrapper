@@ -14,6 +14,7 @@ pose as instructions outside it. Binary files are skipped with a note.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -33,10 +34,11 @@ from .stop import StopSignal
 # Makes a fresh async client for one call.
 AgentClientFactory = Callable[[], anthropic.AsyncAnthropic]
 
-MAX_TOKENS = 16000
+# Includes thinking. Replies are streamed, so a long one doesn't time out.
+MAX_TOKENS = 64000
 
 # Longest an agent's whole Claude call may take, in seconds.
-REQUEST_TIMEOUT_SECONDS = 600.0
+REQUEST_TIMEOUT_SECONDS = 1200.0
 
 # Per-file cap on approved file content sent to Claude.
 MAX_FILE_CHARS = 20_000
@@ -65,6 +67,9 @@ Reply in plain text with your result: findings, a plan, or proposed changes \
 have changed, created, or run anything. Keep it focused on your \
 responsibility."""
 
+# "max_tokens: 64000 > 32000, which is the maximum allowed number of output tokens for ..."
+_TOKEN_LIMIT = re.compile(r"max_tokens: \d+ > (\d+)")
+
 _BACKTICK_RUN = re.compile(r"`+")
 
 
@@ -76,7 +81,25 @@ class AgentOutcome:
 
 
 class AgentCallError(RuntimeError):
-    """The agent's Claude call failed."""
+    """The agent's Claude call failed. Carries the tokens it is known to
+    have used anyway."""
+
+    def __init__(
+        self, message: str, input_tokens: int = 0, output_tokens: int = 0, *, estimated: bool = False
+    ) -> None:
+        super().__init__(message)
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
+        # True when `output_tokens` is only a lower bound.
+        self.estimated = estimated
+
+
+@dataclass
+class _Spent:
+    """What a call had used when it ended, however it ended."""
+
+    input_tokens: int = 0
+    output_tokens: int = 0
 
 
 class AgentStopped(Exception):
@@ -144,6 +167,26 @@ def _embed(title: str, content: str, budget: _Budget) -> str:
     return f"### {title}\n{fence(kept + note)}"
 
 
+def fingerprint(project_root: Path, target: str) -> str | None:
+    """SHA-256 of a project file, or None if it can't be read."""
+    try:
+        path = resolve_under_project(project_root, target)
+        if path is None:
+            return None
+        with path.open("rb") as fh:
+            return hashlib.file_digest(fh, "sha256").hexdigest()
+    except (OSError, ValueError):
+        return None
+
+
+def file_fingerprints(agent: AgentSpec, project_root: Path) -> dict[str, str | None]:
+    """One fingerprint per file `build_user_message` would include. Take
+    them before building it: a file edited in between then counts as
+    changed, never as unchanged."""
+    items = [checklist_item(node) for node in agent.nodes if node.required]
+    return {item[1]: fingerprint(project_root, item[1]) for item in items if item is not None and item[0] == "file"}
+
+
 def build_user_message(
     intent: str, agent: AgentSpec, dependency_results: dict[str, str], project_root: Path
 ) -> str:
@@ -201,34 +244,55 @@ def call_agent(
         "messages": [{"role": "user", "content": build_user_message(intent, agent, dependency_results, project_root)}],
         "timeout": REQUEST_TIMEOUT_SECONDS,
     }
+    stop = stop or StopSignal()
+    spent = _Spent()
+
+    def failed(message: str) -> AgentCallError:
+        return AgentCallError(message, spent.input_tokens, spent.output_tokens, estimated=True)
+
     try:
-        response = asyncio.run(_stream_reply(make_client, request, stop or StopSignal()))
+        try:
+            response = asyncio.run(_stream_reply(make_client, request, stop, spent))
+        except anthropic.BadRequestError as exc:
+            # Nothing was generated or billed. A model with a smaller maximum
+            # says what it is; use that.
+            limit = _TOKEN_LIMIT.search(str(exc))
+            if limit is None or int(limit.group(1)) >= request["max_tokens"]:
+                raise
+            request["max_tokens"] = int(limit.group(1))
+            response = asyncio.run(_stream_reply(make_client, request, stop, spent))
     except (TimeoutError, anthropic.APITimeoutError, httpx2.TimeoutException) as exc:
-        raise AgentCallError(f"Claude did not finish within {REQUEST_TIMEOUT_SECONDS / 60:.0f} minutes.") from exc
+        raise failed(f"Claude did not finish within {REQUEST_TIMEOUT_SECONDS / 60:.0f} minutes.") from exc
     except TypeError as exc:
         # The SDK raises a bare TypeError when no credentials resolve.
         raise AgentCallError(str(exc)) from exc
     except anthropic.AnthropicError as exc:
-        raise AgentCallError(model_rejection_message(exc, model) or _readable(exc)) from exc
+        raise failed(model_rejection_message(exc, model) or _readable(exc)) from exc
     except httpx2.TransportError as exc:
         # Not retried: the SDK already retries until the reply starts, and
         # after that a retry would pay for the whole reply again.
-        raise AgentCallError("The connection to Claude dropped before the reply finished.") from exc
+        raise failed("The connection to Claude dropped before the reply finished.") from exc
 
     stop_reason = getattr(response, "stop_reason", None)
-    if stop_reason == "max_tokens":
-        raise AgentCallError(f"{TRUNCATED_REPLY_MESSAGE} ({MAX_TOKENS} tokens).")
-    if stop_reason is None:
-        # The stream closed cleanly but Claude never said it was done.
-        raise AgentCallError(INCOMPLETE_REPLY_MESSAGE)
     text = _text_of(response)
-    if not text:
-        raise AgentCallError(f"Claude returned no text (stop reason: {stop_reason})")
     input_tokens, output_tokens = _usage_of(response)
+    problem = None
+    if stop_reason == "max_tokens":
+        problem = f"{TRUNCATED_REPLY_MESSAGE} ({request['max_tokens']} tokens)."
+    elif stop_reason is None:
+        # The stream closed cleanly but Claude never said it was done.
+        problem = INCOMPLETE_REPLY_MESSAGE
+        output_tokens = max(output_tokens, len(text) // CHARS_PER_TOKEN)
+    elif not text:
+        problem = f"Claude returned no text (stop reason: {stop_reason})"
+    if problem is not None:
+        raise AgentCallError(problem, input_tokens, output_tokens, estimated=stop_reason is None)
     return AgentOutcome(text=text, input_tokens=input_tokens, output_tokens=output_tokens)
 
 
-async def _stream_reply(make_client: AgentClientFactory, request: dict[str, Any], stop: StopSignal) -> Any:
+async def _stream_reply(
+    make_client: AgentClientFactory, request: dict[str, Any], stop: StopSignal, spent: _Spent
+) -> Any:
     """Receive the whole reply as a stream. Streaming is what makes a stop
     real: cancelling this task closes the connection, so Claude stops
     generating. The client lives only for this call, because each agent
@@ -249,6 +313,7 @@ async def _stream_reply(make_client: AgentClientFactory, request: dict[str, Any]
         raise AgentStopped(*_tokens_spent(stream)) from None
     finally:
         stop.detach()
+        spent.input_tokens, spent.output_tokens = _tokens_spent(stream)
 
 
 def _readable(exc: anthropic.AnthropicError) -> str:

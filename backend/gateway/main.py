@@ -34,7 +34,7 @@ from pathlib import Path
 
 import anthropic
 import redis
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -73,12 +73,21 @@ from brain.settings_router.models import (
 from brain.settings_router.router import SettingsPathError, classify_request
 from brain.settings_router.summary import get_current_configuration
 from engine.agent_call import AgentClientFactory
-from engine.errors import PlanNotFoundError, RunCorruptError, RunNotFoundError, StoreUnavailableError
-from engine.models import PlannedBlueprint, RunView, StartRunRequest, StartRunResponse
-from engine.plan_store import load_plan, save_plan
+from engine.errors import PlanNotFoundError, RunCorruptError, RunNotFoundError, RunNotResumableError, StoreUnavailableError
+from engine.models import (
+    PlannedBlueprint,
+    ResumePreview,
+    ResumeRequest,
+    RunSummary,
+    RunView,
+    StartRunRequest,
+    StartRunResponse,
+)
+from engine.plan_store import load_plan, load_resume_note, save_plan
 from engine.recovery import recover_interrupted_runs
-from engine.runs import Launcher, get_run, launch_in_thread, start_run
-from engine.mirror import MIRROR_TTL_SECONDS
+from engine.resume import agents_to_run, plan_resume, preview_resume
+from engine.runs import Launcher, get_run, launch_in_thread, list_runs, start_run
+from engine.mirror import CHECKPOINT_TTL_SECONDS
 from engine.stop import stop_agent, stop_run
 from engine.stream import RunSubscription, stream_run
 from engine.store import STORE_UNAVAILABLE_MESSAGE, redis_call
@@ -185,7 +194,7 @@ def get_checkpointer() -> BaseCheckpointSaver:
 
             client = redis.Redis.from_url(REDIS_URL, socket_connect_timeout=2, socket_timeout=10)
             try:
-                saver = RedisSaver(redis_client=client, ttl={"default_ttl": MIRROR_TTL_SECONDS // 60})
+                saver = RedisSaver(redis_client=client, ttl={"default_ttl": CHECKPOINT_TTL_SECONDS // 60})
                 saver.setup()
             except Exception as exc:  # noqa: BLE001 -- any setup failure means the store is unavailable
                 client.close()
@@ -315,6 +324,14 @@ async def handle_plan_not_found(request: Request, exc: PlanNotFoundError) -> JSO
     )
 
 
+@app.exception_handler(RunNotResumableError)
+async def handle_run_not_resumable(request: Request, exc: RunNotResumableError) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content=ErrorEnvelope(error_code="runs.not_resumable", message=str(exc)).model_dump(),
+    )
+
+
 @app.exception_handler(RunNotFoundError)
 async def handle_run_not_found(request: Request, exc: RunNotFoundError) -> JSONResponse:
     return JSONResponse(
@@ -426,7 +443,8 @@ def preflight_checklist(
     """Story 3.1a/3.1b: derive the per-agent file/MCP checklist for a stored
     plan. Saved grants are read only to pre-check matching items; nothing
     is written."""
-    return build_checklist(load_plan(redis_client, payload.plan_id), claude_dir)
+    plan = load_plan(redis_client, payload.plan_id)
+    return build_checklist(agents_to_run(plan, load_resume_note(redis_client, payload.plan_id)), claude_dir)
 
 
 @app.post("/api/runs", response_model=StartRunResponse)
@@ -453,6 +471,33 @@ def create_run(
         launch=launch,
     )
     return StartRunResponse(run_id=run_id)
+
+
+@app.get("/api/runs", response_model=list[RunSummary])
+def read_runs(redis_client: redis.Redis = Depends(get_redis)) -> list[RunSummary]:
+    """Story 3.10: every stored run, newest first."""
+    return list_runs(redis_client)
+
+
+@app.get("/api/runs/{run_id}/resume", response_model=ResumePreview)
+def read_resume(
+    run_id: str,
+    rerun: list[str] = Query(default=[]),
+    claude_dir: Path = Depends(get_claude_dir),
+    redis_client: redis.Redis = Depends(get_redis),
+) -> ResumePreview:
+    """Story 3.10: which agents resuming would keep and run, and which kept
+    ones read files that have changed. Starts nothing."""
+    return preview_resume(redis_client, run_id, set(rerun), claude_dir.parent)
+
+
+@app.post("/api/runs/{run_id}/resume", response_model=PlannedBlueprint)
+def create_resume_plan(
+    run_id: str, payload: ResumeRequest, redis_client: redis.Redis = Depends(get_redis)
+) -> PlannedBlueprint:
+    """Story 3.10: a plan that continues this run, for Pre-Flight to
+    approve. Starts nothing; no Claude call."""
+    return plan_resume(redis_client, run_id, set(payload.rerun))
 
 
 @app.get("/api/runs/{run_id}", response_model=RunView)

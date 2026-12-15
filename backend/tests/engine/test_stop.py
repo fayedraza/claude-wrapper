@@ -60,6 +60,9 @@ class FakeClaude:
         self.silent: set[str] = set()
         # How each of these agents' replies goes wrong partway.
         self.broken: dict[str, str] = {}
+        # The model's own maximum, if lower than what is asked for.
+        self.token_limit: int | None = None
+        self.max_tokens: list[int] = []
         self.called: list[str] = []
         self.disconnected: list[str] = []
         self.release = threading.Event()
@@ -90,12 +93,28 @@ class FakeClaude:
                 outer.called.append(agent_id)
                 _changed()
                 try:
-                    self._reply(agent_id)
+                    self._reply(agent_id, body)
                 except ConnectionError:
                     # Hung up while the server was still writing.
                     self._hung_up(agent_id)
 
-            def _reply(self, agent_id: str) -> None:
+            def _reply(self, agent_id: str, body: str) -> None:
+                wanted = json.loads(body)["max_tokens"]
+                outer.max_tokens.append(wanted)
+                if outer.token_limit is not None and wanted > outer.token_limit:
+                    message = (
+                        f"max_tokens: {wanted} > {outer.token_limit}, which is the maximum allowed number of "
+                        "output tokens for m"
+                    )
+                    refusal = json.dumps(
+                        {"type": "error", "error": {"type": "invalid_request_error", "message": message}}
+                    ).encode()
+                    self.send_response(400)
+                    self.send_header("content-type", "application/json")
+                    self.send_header("content-length", str(len(refusal)))
+                    self.end_headers()
+                    self.wfile.write(refusal)
+                    return
                 if agent_id in outer.silent and self._hold(agent_id):
                     return
                 self.send_response(200)
@@ -118,6 +137,9 @@ class FakeClaude:
                     text("half an ans")
                     if broken == "overloaded":
                         self._event("error", error={"type": "overloaded_error", "message": "Overloaded"})
+                    if broken == "cut off":
+                        self._event("message_delta", delta={"stop_reason": "max_tokens"}, usage={"output_tokens": 900})
+                        self._event("message_stop")
                     return
                 if agent_id in outer.held:
                     if outer.partial:
@@ -570,6 +592,9 @@ def test_a_call_that_takes_too_long_fails(fake_redis, claude, start, project_roo
     view = _agents(fake_redis, run_id)["a"]
     assert view.status == "failed"
     assert view.error.startswith("Claude did not finish within")
+    assert view.input_tokens == 500
+    assert view.output_tokens >= len(PARTIAL.strip()) // 4
+    assert view.tokens_estimated is True
     _until(lambda: claude.disconnected == ["a"], seconds=1)
 
 
@@ -583,3 +608,33 @@ def test_a_restart_before_the_final_write_keeps_a_stopped_run_cancelled(fake_red
     run = get_run(fake_redis, "r")
     assert (run.status, run.error) == ("cancelled", None)
     assert run.finished_at is not None
+
+
+def test_a_reply_cut_off_at_the_limit_still_shows_its_tokens(fake_redis, claude, start, project_root) -> None:
+    claude.broken = {"a": "cut off"}
+    run_id = start(agent("a", project_root, parent_id=None))
+    _until(_finished(fake_redis, run_id))
+
+    view = _agents(fake_redis, run_id)["a"]
+    assert (view.status, view.result) == ("failed", None)
+    assert view.error == "The reply was cut off at the token limit (64000 tokens)."
+    assert (view.input_tokens, view.output_tokens, view.tokens_estimated) == (500, 900, False)
+
+
+@pytest.mark.parametrize("how", ["dropped", "overloaded", "ended"])
+def test_a_broken_reply_shows_the_tokens_known_so_far(fake_redis, claude, start, project_root, how) -> None:
+    claude.broken = {"a": how}
+    run_id = start(agent("a", project_root, parent_id=None))
+    _until(_finished(fake_redis, run_id))
+
+    view = _agents(fake_redis, run_id)["a"]
+    assert (view.input_tokens, view.tokens_estimated) == (500, True)
+
+
+def test_a_model_with_a_lower_limit_uses_its_own(fake_redis, claude, start, project_root) -> None:
+    claude.token_limit = 32000
+    run_id = start(agent("a", project_root, parent_id=None))
+    _until(_finished(fake_redis, run_id))
+
+    assert _agents(fake_redis, run_id)["a"].status == "completed"
+    assert claude.max_tokens == [64000, 32000]
