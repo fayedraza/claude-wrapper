@@ -15,6 +15,7 @@ from brain.meta_planner.preflight import (
     build_checklist,
 )
 from brain.settings_router.grants import add_grant, list_grants
+from engine.agent_call import build_user_message
 from engine.plan_store import save_plan
 from gateway.main import app, get_anthropic_client, get_checkpointer, get_claude_dir, get_run_launcher
 from langgraph.checkpoint.memory import InMemorySaver
@@ -84,13 +85,14 @@ def _approve_all(blueprint: DagBlueprint, claude_dir: Path, **overrides: bool) -
 # --- build_checklist --------------------------------------------------------
 
 
-def test_mixed_items_lists_only_required_file_and_mcp(mixed_blueprint, claude_dir) -> None:
+def test_lists_required_and_optional_file_and_mcp_items(mixed_blueprint, claude_dir) -> None:
     checklist = build_checklist(mixed_blueprint, claude_dir)
 
     main_items = _items(checklist, "main")
-    assert [(i.node_id, i.kind, i.target) for i in main_items] == [
-        ("code", "file", "backend/x.py"),
-        ("gh", "mcp", "github_bridge"),
+    assert [(i.node_id, i.kind, i.target, i.required) for i in main_items] == [
+        ("code", "file", "backend/x.py", True),
+        ("gh", "mcp", "github_bridge", True),
+        ("extra", "file", "backend/other.py", False),
     ]
     worker_items = _items(checklist, "worker")
     # local_docs with a source_ref is a file item; without one it isn't. An
@@ -99,7 +101,9 @@ def test_mixed_items_lists_only_required_file_and_mcp(mixed_blueprint, claude_di
         ("docs", "file", "docs/arch.md"),
         ("search", "mcp", "Web search"),
     ]
-    assert all(not i.pre_approved for i in main_items + worker_items)
+    # Needed items start checked, optional ones don't.
+    assert all(i.pre_approved is i.required for i in main_items + worker_items)
+    assert not any(i.saved_grant for i in main_items + worker_items)
 
 
 def test_saved_file_grant_pre_checks_normalized_path(mixed_blueprint, claude_dir) -> None:
@@ -107,8 +111,20 @@ def test_saved_file_grant_pre_checks_normalized_path(mixed_blueprint, claude_dir
 
     items = _items(build_checklist(mixed_blueprint, claude_dir), "main")
 
-    assert next(i for i in items if i.node_id == "code").pre_approved is True
-    assert next(i for i in items if i.node_id == "gh").pre_approved is False
+    assert next(i for i in items if i.node_id == "code").saved_grant is True
+    assert next(i for i in items if i.node_id == "gh").saved_grant is False
+
+
+def test_saved_grant_pre_checks_optional_and_sensitive_items(make_node, mixed_blueprint, project_root, claude_dir) -> None:
+    add_grant(claude_dir, "file", "backend/other.py")
+    add_grant(claude_dir, "file", "config/.env")
+    env = _agent("env", [make_node("env", source="local_docs", source_ref="config/.env", required=True)], project_root)
+    blueprint = _blueprint([*mixed_blueprint.agents, env])
+
+    checklist = build_checklist(blueprint, claude_dir)
+
+    assert next(i for i in _items(checklist, "main") if i.node_id == "extra").pre_approved is True
+    assert _items(checklist, "env")[0].pre_approved is True
 
 
 def test_saved_mcp_grant_pre_checks_exact_trimmed(mixed_blueprint, claude_dir) -> None:
@@ -116,18 +132,18 @@ def test_saved_mcp_grant_pre_checks_exact_trimmed(mixed_blueprint, claude_dir) -
 
     items = _items(build_checklist(mixed_blueprint, claude_dir), "main")
 
-    assert next(i for i in items if i.node_id == "gh").pre_approved is True
+    assert next(i for i in items if i.node_id == "gh").saved_grant is True
 
 
 def test_saved_grant_of_other_kind_does_not_pre_check(make_node, project_root, claude_dir) -> None:
     add_grant(claude_dir, "mcp", "x.py")
     blueprint = _blueprint(
-        [_agent("main", [make_node("f", source="codebase_file", source_ref="x.py", required=True)], project_root)]
+        [_agent("main", [make_node("f", source="codebase_file", source_ref="x.py", required=False)], project_root)]
     )
 
     items = _items(build_checklist(blueprint, claude_dir), "main")
 
-    assert items[0].pre_approved is False
+    assert (items[0].saved_grant, items[0].pre_approved) == (False, False)
 
 
 def test_sensitive_file_is_flagged(make_node, project_root, claude_dir) -> None:
@@ -146,7 +162,8 @@ def test_sensitive_file_is_flagged(make_node, project_root, claude_dir) -> None:
 
     items = _items(build_checklist(blueprint, claude_dir), "main")
 
-    assert [(i.node_id, i.sensitive) for i in items] == [("env", True), ("plain", False)]
+    # A needed file that looks like a secret still starts unchecked.
+    assert [(i.node_id, i.sensitive, i.pre_approved) for i in items] == [("env", True, False), ("plain", False, True)]
 
 
 def test_agent_with_only_claude_context_has_no_items(make_node, project_root, claude_dir) -> None:
@@ -171,7 +188,7 @@ def test_build_checklist_never_writes_grants(mixed_blueprint, claude_dir) -> Non
 
 
 def test_reject_one_item_removes_node_and_recomputes(mixed_blueprint, claude_dir, project_root) -> None:
-    decisions = _approve_all(mixed_blueprint, claude_dir, **{"main:code": False})
+    decisions = _approve_all(mixed_blueprint, claude_dir, **{"main:code": False, "main:extra": False})
 
     approved = apply_decisions(mixed_blueprint, decisions, project_root)
 
@@ -193,10 +210,30 @@ def test_reject_one_item_removes_node_and_recomputes(mixed_blueprint, claude_dir
     assert approved.aggregate_estimated_cost_usd == pytest.approx(sum(a.estimated_cost_usd for a in approved.agents))
 
 
-def test_approve_all_keeps_plan(mixed_blueprint, claude_dir, project_root) -> None:
+def test_approving_an_optional_item_gives_it_to_the_agent(mixed_blueprint, claude_dir, project_root) -> None:
+    (project_root / "backend" / "other.py").write_text("OPTIONAL CONTENT" * 50, encoding="utf-8")
+
     approved = apply_decisions(mixed_blueprint, _approve_all(mixed_blueprint, claude_dir), project_root)
 
-    assert approved == mixed_blueprint
+    main = approved.agents[0]
+    assert "extra" in main.flight_path
+    assert main.estimated_tokens > mixed_blueprint.agents[0].estimated_tokens
+    assert approved.aggregate_estimated_tokens == sum(a.estimated_tokens for a in approved.agents)
+    assert "OPTIONAL CONTENT" in build_user_message(approved.intent, main, {}, project_root)
+    # An agent with no optional items is unchanged.
+    assert approved.agents[1] == mixed_blueprint.agents[1]
+
+
+def test_rejecting_an_optional_item_changes_nothing_the_agent_uses(mixed_blueprint, claude_dir, project_root) -> None:
+    (project_root / "backend" / "other.py").write_text("OPTIONAL CONTENT", encoding="utf-8")
+    decisions = _approve_all(mixed_blueprint, claude_dir, **{"main:extra": False})
+
+    approved = apply_decisions(mixed_blueprint, decisions, project_root)
+
+    main = approved.agents[0]
+    assert main.flight_path == mixed_blueprint.agents[0].flight_path
+    assert approved.aggregate_estimated_tokens == mixed_blueprint.aggregate_estimated_tokens
+    assert "OPTIONAL CONTENT" not in build_user_message(approved.intent, main, {}, project_root)
 
 
 def test_reject_all_still_returns_a_plan(mixed_blueprint, claude_dir, project_root) -> None:
@@ -216,7 +253,7 @@ def test_reject_all_still_returns_a_plan(mixed_blueprint, claude_dir, project_ro
         ("main", "ghost"),  # unknown node
         ("worker", "code"),  # node exists, but on another agent
         ("main", "ctx"),  # claude_context: never an item
-        ("main", "extra"),  # non-required: never an item
+        ("worker", "docs_noref"),  # local_docs without a path: never an item
     ],
 )
 def test_stale_decision_keys_are_rejected(mixed_blueprint, claude_dir, project_root, agent_id, node_id) -> None:
@@ -288,6 +325,8 @@ def test_checklist_endpoint(api_client, mixed_blueprint, claude_dir, fake_redis)
         "sensitive": False,
         "outside_project": False,
         "unnamed": False,
+        "required": True,
+        "saved_grant": True,
         "pre_approved": True,
     }
 
@@ -375,6 +414,7 @@ def test_file_outside_project_is_sensitive(make_node, project_root, claude_dir, 
 
     assert item.sensitive is True
     assert item.outside_project is True
+    assert item.pre_approved is False
 
 
 def test_file_inside_project_via_dotdot_is_not_outside(make_node, project_root, claude_dir) -> None:

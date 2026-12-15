@@ -91,6 +91,14 @@ baseline_commit: 'd7b186c749eef154c499d94ccb56fa9e947396ed'
 - `cd frontend && npx tsc --noEmit && npm run lint` -- expected: clean
 - `npm run test:e2e` (repo root) -- expected: new preflight spec passes
 
+## Spec Change Log
+
+- **2026-12-15, human decision after manual testing (PR #16).** Trigger: a plan whose only file/MCP nodes were optional showed an empty checklist with just "Approve & Run". This overrides the frozen rules "items come only from `required` nodes" and "every other item starts unchecked":
+  - Optional file/MCP nodes are listed too, labelled "optional", and start unchecked. Approving one gives it to the agent (its node becomes required, and the flight path and estimates are recomputed).
+  - Required items start checked, except sensitive, outside-project and unnamed-MCP items, which start unchecked. A saved grant still checks its item.
+  - A plan with no items at all shows a "nothing to approve" message.
+  - KEEP: one decision per item, identity `(agent, node)`, and per-run decisions that never write grants.
+
 ## Suggested Review Order
 
 **Checklist derivation (backend)**

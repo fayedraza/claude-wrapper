@@ -6,11 +6,18 @@ Pure and read-only. Nothing here starts a run, calls Claude, writes a
 checkpoint, or writes a `.claude/` grant -- saved grants are only *read* to
 pre-check matching items, and decisions apply to this run only.
 
-Items come only from `required` nodes:
+Items come from required and optional (non-required) nodes alike
+(human decision after manual testing, see the 3.1a spec's change log):
 - file: a `codebase_file` node, or a `local_docs` node with a `source_ref`.
 - mcp: an `mcp` node, labelled by its `source_ref` or else its `topic`
   (or "unnamed MCP server" when both are blank).
 - `claude_context` nodes are never items.
+
+Initial checked state ("checked if it's being used"): a required item
+starts checked unless it is sensitive, outside the project, or an unnamed
+MCP server; an optional item starts unchecked. A matching saved grant also
+pre-checks an item (never an unnamed MCP server). Approving an optional
+item gives it to the agent: its node becomes required.
 
 An item's identity is `(agent node_id, node node_id)`: node ids are only
 unique within one agent. Every item is a read (agents are read-only).
@@ -46,6 +53,11 @@ class PreflightItem(BaseModel):
     outside_project: bool = False
     # An MCP item with no source_ref or topic; `target` is a placeholder.
     unnamed: bool = False
+    # The plan marked this node as needed; False means optional.
+    required: bool = True
+    # A saved Permission Manager grant of the same kind matches.
+    saved_grant: bool = False
+    # The initial checked state shown in the checklist.
     pre_approved: bool
 
 
@@ -91,10 +103,9 @@ def _check_unique_ids(blueprint: DagBlueprint) -> None:
 
 def _item_kind_and_target(node: Node) -> tuple[PreflightItemKind, str] | None:
     """The checklist item for `node` as `(kind, target)`, or `None` when it
-    isn't one. An MCP item with no usable label gets an empty target here;
-    the caller substitutes the placeholder label."""
-    if not node.required:
-        return None
+    isn't one, whether or not the node is required. An MCP item with no
+    usable label gets an empty target here; the caller substitutes the
+    placeholder label."""
     source_ref = (node.source_ref or "").strip()
     if node.source in ("codebase_file", "local_docs") and source_ref:
         return "file", source_ref
@@ -105,8 +116,9 @@ def _item_kind_and_target(node: Node) -> tuple[PreflightItemKind, str] | None:
 
 def checklist_item(node: Node) -> tuple[PreflightItemKind, str] | None:
     """Public form of the item rule: `(kind, target)` when `node` is a
-    checklist item, else `None`. Used by the Engine to pick an agent's
-    approved file and MCP nodes."""
+    checklist item, else `None`. The Engine uses it, together with
+    `node.required`, to pick an agent's approved file and MCP nodes: after
+    `apply_decisions`, every approved item's node is required."""
     return _item_kind_and_target(node)
 
 
@@ -133,10 +145,12 @@ def _is_outside_project(project_root: Path, target: str) -> bool:
 
 
 def build_checklist(blueprint: DagBlueprint, claude_dir: Path) -> PreflightChecklist:
-    """Derive the per-agent checklist. An item starts approved only when a
-    saved grant of the same kind matches it (file: same normalized
+    """Derive the per-agent checklist, required and optional items alike.
+    `pre_approved` is the initial checked state: a required item that isn't
+    sensitive, outside the project, or an unnamed MCP server, or any item a
+    saved grant of the same kind matches (file: same normalized
     project-relative path; mcp: exact trimmed string). An unnamed MCP item
-    never starts approved.
+    never starts checked.
 
     Raises `PreflightBlueprintError` on duplicate agent or node ids.
     """
@@ -159,15 +173,17 @@ def build_checklist(blueprint: DagBlueprint, claude_dir: Path) -> PreflightCheck
             if kind == "file":
                 outside = _is_outside_project(project_root, target)
                 sensitive = outside or is_secret_path(target)
-                pre_approved = _normalize_file_target(project_root, target) in granted_files
+                saved_grant = _normalize_file_target(project_root, target) in granted_files
             elif target:
                 sensitive = False
-                pre_approved = target in granted_mcp
+                saved_grant = target in granted_mcp
             else:
                 target = UNNAMED_MCP_LABEL
                 unnamed = True
                 sensitive = False
-                pre_approved = False
+                saved_grant = False
+            used_by_default = node.required and not (sensitive or outside or unnamed)
+            pre_approved = not unnamed and (used_by_default or saved_grant)
             items.append(
                 PreflightItem(
                     agent_id=agent.node_id,
@@ -177,6 +193,8 @@ def build_checklist(blueprint: DagBlueprint, claude_dir: Path) -> PreflightCheck
                     sensitive=sensitive,
                     outside_project=outside,
                     unnamed=unnamed,
+                    required=node.required,
+                    saved_grant=saved_grant,
                     pre_approved=pre_approved,
                 )
             )
@@ -193,11 +211,17 @@ def _item_keys(blueprint: DagBlueprint) -> set[tuple[str, str]]:
     }
 
 
-def _remove_nodes(agent: AgentSpec, rejected: set[str], project_root: Path) -> AgentSpec:
+def _apply_to_agent(agent: AgentSpec, rejected: set[str], opted_in: set[str], project_root: Path) -> AgentSpec:
     """Drop `rejected` nodes (and any neighbor references to them) from one
-    agent, then recompute its flight path and estimates. No re-planning."""
+    agent and mark `opted_in` optional nodes required, then recompute its
+    flight path and estimates. No re-planning."""
     kept = [
-        node.model_copy(update={"neighbors": [n for n in node.neighbors if n not in rejected]})
+        node.model_copy(
+            update={
+                "neighbors": [n for n in node.neighbors if n not in rejected],
+                "required": node.required or node.node_id in opted_in,
+            }
+        )
         for node in agent.nodes
         if node.node_id not in rejected
     ]
@@ -208,9 +232,9 @@ def apply_decisions(
     blueprint: DagBlueprint, decisions: list[PreflightDecision], project_root: Path
 ) -> DagBlueprint:
     """Return the approved plan: every rejected item's node is removed from
-    its agent, that agent's flight path and estimates are recomputed, and
-    the aggregates are re-summed. Agents with no rejected items are left
-    unchanged.
+    its agent, every approved optional item's node becomes required, the
+    affected agents' flight paths and estimates are recomputed, and the
+    aggregates are re-summed. Other agents are left unchanged.
 
     Raises `PreflightBlueprintError` on duplicate agent or node ids, and
     `PreflightValidationError` when a decision references an unknown agent
@@ -222,7 +246,11 @@ def apply_decisions(
     item_keys = _item_keys(blueprint)
 
     seen: set[tuple[str, str]] = set()
+    optional_keys = {
+        (agent.node_id, node.node_id) for agent in blueprint.agents for node in agent.nodes if not node.required
+    }
     rejected_by_agent: dict[str, set[str]] = {}
+    opted_in_by_agent: dict[str, set[str]] = {}
     for decision in decisions:
         key = (decision.agent_id, decision.node_id)
         if decision.agent_id not in agent_ids:
@@ -238,6 +266,8 @@ def apply_decisions(
         seen.add(key)
         if not decision.approved:
             rejected_by_agent.setdefault(decision.agent_id, set()).add(decision.node_id)
+        elif key in optional_keys:
+            opted_in_by_agent.setdefault(decision.agent_id, set()).add(decision.node_id)
 
     missing = item_keys - seen
     if missing:
@@ -247,8 +277,13 @@ def apply_decisions(
         )
 
     agents = [
-        _remove_nodes(agent, rejected_by_agent[agent.node_id], project_root)
-        if agent.node_id in rejected_by_agent
+        _apply_to_agent(
+            agent,
+            rejected_by_agent.get(agent.node_id, set()),
+            opted_in_by_agent.get(agent.node_id, set()),
+            project_root,
+        )
+        if agent.node_id in rejected_by_agent or agent.node_id in opted_in_by_agent
         else agent
         for agent in blueprint.agents
     ]

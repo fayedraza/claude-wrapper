@@ -250,7 +250,8 @@ def test_agent_gets_approved_files_and_never_rejected_or_outside(fake_redis, fak
     (project_root / "secret.py").write_text("REJECTED_CONTENT", encoding="utf-8")
     (project_root.parent / "outside.py").write_text("OUTSIDE_CONTENT", encoding="utf-8")
     (project_root / "big.md").write_text("x" * (MAX_FILE_CHARS + 500), encoding="utf-8")
-    (project_root / "optional.py").write_text("NOT_REQUIRED_CONTENT", encoding="utf-8")
+    (project_root / "optional.py").write_text("OPTIONAL_LEFT_OUT", encoding="utf-8")
+    (project_root / "opted_in.py").write_text("OPTIONAL_OPTED_IN", encoding="utf-8")
     bp = blueprint(
         [
             agent(
@@ -263,12 +264,13 @@ def test_agent_gets_approved_files_and_never_rejected_or_outside(fake_redis, fak
                     node("outside", source="local_docs", source_ref="../outside.py"),
                     node("big", source="local_docs", source_ref="big.md"),
                     node("optional", source="codebase_file", source_ref="optional.py", required=False),
+                    node("opted_in", source="codebase_file", source_ref="opted_in.py", required=False),
                     node("gh", source="mcp", source_ref="github_bridge"),
                 ],
             )
         ]
     )
-    decisions = _decisions(bp, project_root / ".claude", **{"a:secret": False})
+    decisions = _decisions(bp, project_root / ".claude", **{"a:secret": False, "a:optional": False})
 
     _, run = _run(bp, fake_redis, fake_agent_client, project_root, decisions=decisions)
 
@@ -277,7 +279,8 @@ def test_agent_gets_approved_files_and_never_rejected_or_outside(fake_redis, fak
     assert "KEEP_CONTENT" in prompt
     assert "REJECTED_CONTENT" not in sent and "secret.py" not in sent
     assert "OUTSIDE_CONTENT" not in sent
-    assert "NOT_REQUIRED_CONTENT" not in sent
+    assert "OPTIONAL_LEFT_OUT" not in sent
+    assert "OPTIONAL_OPTED_IN" in prompt
     assert "x" * (MAX_FILE_CHARS + 1) not in prompt
     assert "truncated" in prompt
     assert "github_bridge" in prompt and "not available in this version" in prompt

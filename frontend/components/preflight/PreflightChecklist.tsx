@@ -39,9 +39,9 @@ function itemKey(item: Pick<PreflightItem, "agent_id" | "node_id">): string {
 function itemNote(item: PreflightItem): string {
   if (item.unnamed) return "Read-only MCP access. The plan did not name this server.";
   if (item.kind === "mcp") {
-    return item.pre_approved ? "Read-only MCP access. Matches a saved grant." : "Read-only MCP access.";
+    return item.saved_grant ? "Read-only MCP access. Matches a saved grant." : "Read-only MCP access.";
   }
-  return item.pre_approved ? "Read access only. Matches a saved grant." : "Read access only.";
+  return item.saved_grant ? "Read access only. Matches a saved grant." : "Read access only.";
 }
 
 /** The text that goes with the trouble-colour flag (never colour alone). */
@@ -53,10 +53,11 @@ function sensitiveNote(item: PreflightItem): string | null {
 
 /**
  * Pre-Flight checklist overlay (Story 3.1a, `key-preflight-checklist.html`):
- * one checkbox per required file/MCP item, grouped by agent. Checked means
- * approved, unchecked means rejected, so every item always has a decision.
- * Items matching a saved grant start checked; everything else starts
- * unchecked. Decisions apply to this run only -- nothing is written to
+ * one checkbox per file/MCP item, grouped by agent. Checked means approved,
+ * unchecked means rejected, so every item always has a decision. The backend
+ * picks the initial state (`pre_approved`): items the agent needs start
+ * checked unless sensitive, outside the project or unnamed; optional items
+ * start unchecked; a saved grant also checks its item. Decisions apply to this run only -- nothing is written to
  * `.claude/`. Approve & Run (Story 3.1b) sends the decisions with the
  * stored plan's id and starts the run.
  *
@@ -272,7 +273,14 @@ export default function PreflightChecklist({
             </div>
           )}
 
-          {groups.map((group) => {
+          {checklistState.phase === "loaded" && allItems.length === 0 && (
+            <p className="py-space-4 text-small text-text2 dark:text-text2-dark">
+              This plan doesn&apos;t need access to any of your files or MCP servers, so there&apos;s nothing to
+              approve.
+            </p>
+          )}
+
+          {allItems.length > 0 && groups.map((group) => {
             const agent = agentsById.get(group.agent_id);
             const selected = group.items.filter((item) => approved.has(itemKey(item))).length;
             return (
@@ -333,6 +341,11 @@ export default function PreflightChecklist({
                               >
                                 {item.kind === "mcp" ? "mcp server" : "read"}
                               </span>
+                              {!item.required && (
+                                <span className="rounded-full border border-black/15 px-space-2 py-[1px] text-label text-text2 dark:border-white/15 dark:text-text2-dark">
+                                  optional
+                                </span>
+                              )}
                             </span>
                             {sensitiveNote(item) && (
                               <span className="mt-[3px] block text-label font-semibold text-status-trouble dark:text-status-trouble-dark">

@@ -67,14 +67,14 @@ const checklist = {
     {
       agent_id: 'main-orchestrator',
       items: [
-        { agent_id: 'main-orchestrator', node_id: 'code', kind: 'file', target: 'backend/x.py', sensitive: false, outside_project: false, unnamed: false, pre_approved: true },
-        { agent_id: 'main-orchestrator', node_id: 'secrets', kind: 'file', target: 'config/.env', sensitive: true, outside_project: false, unnamed: false, pre_approved: false },
+        { agent_id: 'main-orchestrator', node_id: 'code', kind: 'file', target: 'backend/x.py', sensitive: false, outside_project: false, unnamed: false, required: true, saved_grant: true, pre_approved: true },
+        { agent_id: 'main-orchestrator', node_id: 'secrets', kind: 'file', target: 'config/.env', sensitive: true, outside_project: false, unnamed: false, required: true, saved_grant: false, pre_approved: false },
       ],
     },
     {
       agent_id: 'auth-worker',
       items: [
-        { agent_id: 'auth-worker', node_id: 'gh', kind: 'mcp', target: 'github_bridge', sensitive: false, outside_project: false, unnamed: false, pre_approved: false },
+        { agent_id: 'auth-worker', node_id: 'gh', kind: 'mcp', target: 'github_bridge', sensitive: false, outside_project: false, unnamed: false, required: false, saved_grant: false, pre_approved: false },
       ],
     },
     { agent_id: 'docs-worker', items: [] },
@@ -150,7 +150,7 @@ async function openChecklist(page: Page, approveBodiesOrOptions: unknown[] | Ope
 }
 
 test.describe('Pre-Flight checklist', () => {
-  test('[P0] a saved grant is pre-checked and other items start unchecked', async ({ page }) => {
+  test('[P0] needed items start checked; sensitive and optional items start unchecked', async ({ page }) => {
     const dialog = await openChecklist(page);
 
     await expect(dialog.getByRole('checkbox', { name: /backend\/x\.py/ })).toBeChecked();
@@ -158,6 +158,36 @@ test.describe('Pre-Flight checklist', () => {
     await expect(dialog.getByRole('checkbox', { name: /github_bridge/ })).not.toBeChecked();
     await expect(dialog.getByText('items approved across 3 agents')).toBeVisible();
     await expect(dialog.getByText('No file or MCP access requested')).toBeVisible();
+  });
+
+  test('[P0] an optional item is labelled and can be opted into', async ({ page }) => {
+    const approveBodies: unknown[] = [];
+    const dialog = await openChecklist(page, approveBodies);
+
+    await expect(dialog.locator('label', { hasText: 'github_bridge' }).getByText('optional', { exact: true })).toBeVisible();
+    await expect(dialog.locator('label', { hasText: 'backend/x.py' }).getByText('optional', { exact: true })).toHaveCount(0);
+    await dialog.getByRole('checkbox', { name: /github_bridge/ }).check();
+    await dialog.getByRole('button', { name: 'Approve & Run' }).click();
+
+    await expect(page.getByRole('heading', { name: 'Run', exact: true })).toBeVisible();
+    expect((approveBodies[0] as { decisions: unknown[] }).decisions).toContainEqual({
+      agent_id: 'auth-worker',
+      node_id: 'gh',
+      approved: true,
+    });
+  });
+
+  test('[P0] a plan with no items says there is nothing to approve and can still run', async ({ page }) => {
+    const approveBodies: unknown[] = [];
+    const list = { agents: checklist.agents.map((group) => ({ ...group, items: [] })) };
+    const dialog = await openChecklist(page, { list, approveBodies, expectFooter: '0 of 0' });
+
+    await expect(dialog.getByText("so there's nothing to approve", { exact: false })).toBeVisible();
+    await expect(dialog.getByText('No file or MCP access requested')).toHaveCount(0);
+    await dialog.getByRole('button', { name: 'Approve & Run' }).click();
+
+    await expect(page.getByRole('heading', { name: 'Run', exact: true })).toBeVisible();
+    expect((approveBodies[0] as { decisions: unknown[] }).decisions).toEqual([]);
   });
 
   test('[P0] a sensitive file is flagged with a text note', async ({ page }) => {
@@ -325,6 +355,8 @@ test.describe('Pre-Flight checklist', () => {
       sensitive: false,
       outside_project: false,
       unnamed: false,
+      required: true,
+      saved_grant: false,
       pre_approved: true,
     });
     const list = {

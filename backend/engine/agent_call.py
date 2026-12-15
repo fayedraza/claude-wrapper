@@ -104,7 +104,7 @@ def _read_file(path: Path) -> tuple[str | None, str | None]:
 def _approved_mcp(agent: AgentSpec) -> list[str]:
     names: list[str] = []
     for node in agent.nodes:
-        item = checklist_item(node)
+        item = checklist_item(node) if node.required else None
         if item is not None and item[0] == "mcp":
             names.append(item[1] or "unnamed MCP server")
     return names
@@ -134,7 +134,7 @@ def build_user_message(
 
     rendered_files: list[str] = []
     for node in agent.nodes:
-        item = checklist_item(node)
+        item = checklist_item(node) if node.required else None
         if item is None or item[0] != "file":
             continue
         target = item[1]

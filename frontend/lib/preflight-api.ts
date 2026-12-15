@@ -12,7 +12,7 @@ import { readErrorMessage } from "@/lib/settings-api";
 
 export type PreflightItemKind = "file" | "mcp";
 
-/** One file or MCP item on an agent's flight path. Identity is
+/** One file or MCP item an agent needs or could use. Identity is
  * `(agent_id, node_id)`: node ids are only unique within one agent. */
 export interface PreflightItem {
   agent_id: string;
@@ -27,7 +27,12 @@ export interface PreflightItem {
   outside_project: boolean;
   /** An MCP item the plan didn't name; `target` is a placeholder label. */
   unnamed: boolean;
+  /** The plan marked this as needed; false means optional. */
+  required: boolean;
   /** A saved Permission Manager grant of the same kind matches. */
+  saved_grant: boolean;
+  /** The initial checked state: needed items (unless sensitive, outside the
+   * project or unnamed) and items matching a saved grant. */
   pre_approved: boolean;
 }
 
