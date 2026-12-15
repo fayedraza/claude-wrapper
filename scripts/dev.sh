@@ -114,7 +114,7 @@ start_backend() {
   echo "Starting backend (FastAPI) on :$BACKEND_PORT..."
   (
     cd "$BACKEND_DIR"
-    exec uv run --env-file .env uvicorn gateway.main:app --reload --port "$BACKEND_PORT"
+    exec uv run --env-file .env uvicorn gateway.main:app --reload --timeout-graceful-shutdown 2 --port "$BACKEND_PORT"
   ) >"$LOG_DIR/backend.log" 2>&1 &
   echo $! >"$BACKEND_PID_FILE"
 

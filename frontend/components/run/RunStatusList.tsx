@@ -1,16 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useState, type Ref } from "react";
+import { useCallback, useEffect, useId, useState, type Ref } from "react";
 
-import { isAbortError } from "@/lib/api-fetch";
-import { getRun, isRunFinished, type AgentStatus, type RunAgentView, type RunView } from "@/lib/runs-api";
+import AgentContextGraph from "@/components/task-list/AgentContextGraph";
+import { followRun, isRunFinished, TERMINAL_STATUSES, type AgentStatus, type RunAgentView, type RunView } from "@/lib/runs-api";
 
-/** How often the run is re-read while any agent is still going. */
-export const RUN_POLL_INTERVAL_MS = 2_000;
-
-/** Waits before automatic retries after a failed poll; after these, the
+/** Waits before reconnecting after live updates drop; after these, the
  * error and "Try again" are shown. */
-export const RUN_POLL_RETRY_DELAYS_MS = [2_000, 4_000, 8_000];
+export const RUN_RECONNECT_DELAYS_MS = [2_000, 4_000, 8_000];
 
 type RowStatus = AgentStatus | "planned";
 
@@ -43,13 +40,13 @@ const STATUS_STYLES: Record<RowStatus, StatusStyle> = {
     dot: "bg-status-completed dark:bg-status-completed-dark",
   },
   trouble: {
-    label: "trouble",
+    label: "trouble, needs a decision",
     rail: "bg-status-trouble dark:bg-status-trouble-dark",
     chip: "bg-status-trouble/16 text-[#B8571D] dark:text-status-trouble-dark",
     dot: "bg-status-trouble dark:bg-status-trouble-dark",
   },
   waiting_input: {
-    label: "waiting_input",
+    label: "waiting on your input",
     rail: "bg-status-waiting-input dark:bg-status-waiting-input-dark",
     chip: "bg-status-waiting-input/16 text-[#92600C] dark:text-status-waiting-input-dark",
     dot: "bg-status-waiting-input dark:bg-status-waiting-input-dark",
@@ -92,10 +89,47 @@ function agentMeta(agent: RunAgentView): string[] {
   return meta;
 }
 
+/** The first line of a reply with any text, without Markdown markers.
+ * Code fence lines ("```json") say nothing about the reply, so skip them. */
+function firstLine(text: string): string {
+  const line = text.split("\n").find((l) => /[\p{L}\p{N}]/u.test(l) && !/^\s*(```|~~~)/.test(l)) ?? "";
+  return line.replace(/^\s*((#{1,6}|>|[-*+])\s+)+/, "").replace(/\*\*|`/g, "").trim();
+}
+
+/** One line saying what this agent is doing, or did. */
+function summaryLine(agent: RunAgentView): string {
+  switch (agent.status) {
+    case null:
+      return agent.depends_on.length > 0
+        ? `After ${agent.depends_on.join(", ")}: ${agent.responsibility}`
+        : `Up next: ${agent.responsibility}`;
+    case "completed":
+      return firstLine(agent.result ?? "") || "Finished.";
+    case "failed":
+      return agent.error ?? "Stopped with an error.";
+    case "cancelled":
+      return agent.error ?? "Not run.";
+    case "waiting_input":
+      return `Waiting for your answer: ${agent.responsibility}`;
+    case "trouble":
+      return `Needs your decision: ${agent.responsibility}`;
+    default:
+      return `Working on: ${agent.responsibility}`;
+  }
+}
+
+const ROW_BUTTON =
+  "rounded-sm border border-black/10 bg-bg px-space-3 py-[5px] text-label font-semibold text-text1 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 dark:border-white/10 dark:bg-bg-dark dark:text-text1-dark";
+
 function RunAgentRow({ agent }: { agent: RunAgentView }) {
+  const [contextOpen, setContextOpen] = useState(false);
+  const [resultOpen, setResultOpen] = useState(false);
+  const id = useId();
   const status: RowStatus = agent.status ?? "planned";
   const style = STATUS_STYLES[status];
   const planned = agent.status === null;
+  const stopped = agent.status === "failed" || agent.status === "cancelled";
+  const summary = summaryLine(agent);
   const meta = agentMeta(agent);
   return (
     <li
@@ -109,27 +143,58 @@ function RunAgentRow({ agent }: { agent: RunAgentView }) {
     >
       <span aria-hidden className={`w-[6px] flex-shrink-0 self-stretch rounded-full ${style.rail}`} />
       <div className="min-w-0 flex-1">
-        <div className="mb-[5px] flex flex-wrap items-center gap-[10px]">
-          <span className="text-[15px] font-bold text-text1 dark:text-text1-dark">{agent.agent_id}</span>
-          <span className="text-label text-text2 dark:text-text2-dark">{agent.responsibility}</span>
-          <span
-            className={`inline-flex items-center gap-[5px] rounded-full py-[3px] pl-[8px] pr-[10px] text-[10.5px] font-bold ${style.chip}`}
-          >
-            <span aria-hidden className={`h-[6px] w-[6px] flex-shrink-0 rounded-full ${style.dot}`} />
-            {style.label}
-          </span>
-        </div>
-        {agent.depends_on.length > 0 && (
-          <p className="text-label text-text2 dark:text-text2-dark">After {agent.depends_on.join(", ")}</p>
-        )}
-        {agent.error && (
-          <p className="mt-space-1 text-small text-status-failed dark:text-status-failed-dark">{agent.error}</p>
-        )}
-        {agent.result && (
-          <div className="mt-space-2 max-h-80 overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-bg px-space-3 py-space-2 text-small leading-relaxed text-text1 dark:bg-bg-dark dark:text-text1-dark">
-            {agent.result}
+        <div className="flex flex-wrap items-start justify-between gap-space-3">
+          <div className="flex flex-wrap items-center gap-[10px]">
+            <span className="text-[15px] font-bold text-text1 dark:text-text1-dark">{agent.agent_id}</span>
+            <span
+              className={`inline-flex items-center gap-[5px] rounded-full py-[3px] pl-[8px] pr-[10px] text-[10.5px] font-bold ${style.chip}`}
+            >
+              <span aria-hidden className={`h-[6px] w-[6px] flex-shrink-0 rounded-full ${style.dot}`} />
+              {style.label}
+            </span>
+            {agent.status === "waiting_input" && (
+              <span className="rounded-full border border-status-waiting-input px-[8px] py-[2px] text-[10.5px] font-bold text-text1 dark:text-text1-dark">
+                ? Question
+              </span>
+            )}
           </div>
-        )}
+          <div className="flex flex-shrink-0 gap-space-2">
+            {agent.result && (
+              <button
+                type="button"
+                aria-expanded={resultOpen}
+                aria-controls={`${id}-result`}
+                aria-label={`${resultOpen ? "Hide" : "Show"} result from ${agent.agent_id}`}
+                onClick={() => setResultOpen((open) => !open)}
+                className={ROW_BUTTON}
+              >
+                {resultOpen ? "Hide result" : "Show result"}
+              </button>
+            )}
+            <button
+              type="button"
+              aria-expanded={contextOpen}
+              aria-controls={`${id}-context`}
+              aria-label={`${contextOpen ? "Hide" : "View"} graph for ${agent.agent_id}`}
+              onClick={() => setContextOpen((open) => !open)}
+              className={ROW_BUTTON}
+            >
+              {contextOpen ? "Hide graph" : "View graph"}
+            </button>
+          </div>
+        </div>
+        {/* An error is shown in full; everything else keeps to one line. */}
+        <p
+          data-testid="agent-summary"
+          title={stopped ? undefined : summary}
+          className={`mt-space-1 text-small ${
+            agent.status === "failed"
+              ? "break-words text-status-failed dark:text-status-failed-dark"
+              : `text-text2 dark:text-text2-dark ${stopped ? "break-words" : "truncate"}`
+          }`}
+        >
+          {summary}
+        </p>
         {meta.length > 0 && (
           <div className="mt-space-2 flex flex-wrap gap-space-4 text-label text-text2 dark:text-text2-dark">
             {meta.map((item) => (
@@ -137,6 +202,22 @@ function RunAgentRow({ agent }: { agent: RunAgentView }) {
             ))}
           </div>
         )}
+        <div id={`${id}-result`} hidden={!resultOpen || !agent.result}>
+          <div
+            tabIndex={0}
+            role="region"
+            aria-label={`Result from ${agent.agent_id}`}
+            className="mt-space-3 max-h-80 overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-bg px-space-3 py-space-2 text-small leading-relaxed text-text1 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent dark:bg-bg-dark dark:text-text1-dark"
+          >
+            {agent.result}
+          </div>
+        </div>
+        <div id={`${id}-context`} hidden={!contextOpen}>
+          <p className="mb-space-2 mt-space-3 break-words text-small text-text1 dark:text-text1-dark">
+            Task: {agent.responsibility}
+          </p>
+          {contextOpen && <AgentContextGraph nodes={agent.nodes} />}
+        </div>
       </div>
     </li>
   );
@@ -149,60 +230,89 @@ interface RunStatusListProps {
 }
 
 /**
- * Run view (Story 3.1b, `key-task-list.html` rows): a simple status list
- * for every agent in the run. Polls the run every 2 s until every agent is
- * terminal; stops on unmount (including a new intent, which unmounts it).
- * Live push updates arrive in later stories.
+ * Live task list (Story 3.2, `key-task-list.html` rows): every agent in the
+ * run, updated the moment the backend pushes a change. Follows the run until
+ * it finishes; stops on unmount (including a new intent, which unmounts it).
+ * If updates drop, the last known list stays up while it reconnects. A
+ * hidden tab disconnects until it is shown again.
  */
 export default function RunStatusList({ runId, headingRef }: RunStatusListProps) {
   const [run, setRun] = useState<RunView | null>(null);
   const [error, setError] = useState<string | null>(null);
-  // True while a failed poll is being retried automatically.
-  const [retrying, setRetrying] = useState(false);
-  // Bumped by "Try again" to resume polling after an error.
-  const [pollAttempt, setPollAttempt] = useState(0);
+  // True while dropped updates are being reconnected automatically.
+  const [reconnecting, setReconnecting] = useState(false);
+  // Bumped by "Try again" to reconnect after an error.
+  const [connectAttempt, setConnectAttempt] = useState(0);
 
   useEffect(() => {
-    let controller: AbortController | null = null;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    let stopped = false;
+    let connection: AbortController | null = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     let failures = 0;
+    // True once there is nothing left to follow: the backend reported the
+    // run's final status, or retries ran out.
+    let done = false;
 
-    async function poll() {
-      controller = new AbortController();
+    async function follow() {
+      const current = new AbortController();
+      connection = current;
+      let message = "Live updates stopped.";
       try {
-        const next = await getRun(runId, controller.signal);
-        if (stopped) return;
-        failures = 0;
-        setRun(next);
-        setError(null);
-        setRetrying(false);
-        if (!isRunFinished(next)) timer = setTimeout(() => void poll(), RUN_POLL_INTERVAL_MS);
+        await followRun(
+          runId,
+          (next) => {
+            if (current.signal.aborted) return;
+            // Only the run's own status is final: every agent can be done a
+            // moment before the backend records how the run ended.
+            done = TERMINAL_STATUSES.has(next.status);
+            failures = 0;
+            setRun(next);
+            setError(null);
+            setReconnecting(false);
+          },
+          current.signal
+        );
       } catch (err) {
-        if (stopped || isAbortError(err)) return;
-        if (failures < RUN_POLL_RETRY_DELAYS_MS.length) {
-          // Retry quietly with backoff before bothering the user.
-          setRetrying(true);
-          timer = setTimeout(() => void poll(), RUN_POLL_RETRY_DELAYS_MS[failures]);
-          failures += 1;
-          return;
-        }
-        setRetrying(false);
-        setError(err instanceof Error ? err.message : "Loading the run failed.");
+        if (err instanceof Error) message = err.message;
       }
+      if (current.signal.aborted || done) return;
+      if (failures < RUN_RECONNECT_DELAYS_MS.length) {
+        // Reconnect quietly with backoff before bothering the user.
+        setReconnecting(true);
+        timer = setTimeout(() => void follow(), RUN_RECONNECT_DELAYS_MS[failures]);
+        failures += 1;
+        return;
+      }
+      done = true;
+      setReconnecting(false);
+      setError(message);
     }
 
-    void poll();
+    function disconnect() {
+      clearTimeout(timer);
+      connection?.abort();
+      connection = null;
+    }
+
+    // Browsers allow only about six connections to the backend across all
+    // tabs, so a hidden tab gives its one up. Coming back reconnects, and
+    // the first message is always the full current state.
+    function onVisibilityChange() {
+      if (document.hidden) disconnect();
+      else if (connection === null && !done) void follow();
+    }
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    if (!document.hidden) void follow();
     return () => {
-      stopped = true;
-      if (timer !== null) clearTimeout(timer);
-      controller?.abort();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      disconnect();
     };
-  }, [runId, pollAttempt]);
+  }, [runId, connectAttempt]);
 
   const retry = useCallback(() => {
     setError(null);
-    setPollAttempt((n) => n + 1);
+    setReconnecting(true);
+    setConnectAttempt((n) => n + 1);
   }, []);
 
   const finished = run !== null && isRunFinished(run);
@@ -235,12 +345,12 @@ export default function RunStatusList({ runId, headingRef }: RunStatusListProps)
         {finished && counts
           ? `Run finished: ${counts.completed} completed, ${counts.failed} failed, ${counts.cancelled} cancelled.`
           : error
-            ? "Updates paused: the run status could not be loaded."
-            : retrying
-              ? "Could not reach the backend. Retrying…"
+            ? "Live updates stopped. This list may be out of date."
+            : reconnecting
+              ? "Live updates dropped. Reconnecting…"
               : run === null
                 ? "Starting…"
-                : "Running. This list updates every 2 seconds."}
+                : `Running: ${run.agents.filter((a) => a.status !== null && TERMINAL_STATUSES.has(a.status)).length} of ${run.agents.length} agents finished.`}
       </p>
       {run?.error && (
         <p className="mt-space-2 text-small font-semibold text-status-failed dark:text-status-failed-dark">

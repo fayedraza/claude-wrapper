@@ -57,7 +57,7 @@ Install dependencies and run the dev server from `backend/`:
 ```bash
 cd backend
 uv sync
-uv run uvicorn gateway.main:app --reload --port 8000
+uv run uvicorn gateway.main:app --reload --timeout-graceful-shutdown 2 --port 8000
 ```
 
 Verify it's up:

@@ -5,8 +5,11 @@ Redis service)."""
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
+import time
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,9 +18,10 @@ import redis
 
 from brain.claude_model import ResolvedModel
 from brain.meta_planner.models import AgentSpec, DagBlueprint
-from engine.mirror import MIRROR_TTL_SECONDS
+from engine.mirror import MIRROR_TTL_SECONDS, Mirror
 from engine.plan_store import save_plan
 from engine.runs import get_run, start_run
+from engine.stream import RunSubscription, stream_run
 
 pytestmark = pytest.mark.integration
 
@@ -109,3 +113,29 @@ def test_run_against_real_redis(real_redis, tmp_path: Path) -> None:
             saver.delete_thread(run_id)
         real_redis.delete(*keys)
         saver_client.close()
+
+
+def test_a_status_change_reaches_the_stream_in_under_a_second(real_redis) -> None:
+    run_id = f"test-{uuid.uuid4().hex}"
+    mirror = Mirror(real_redis)
+    bp = DagBlueprint(intent="stream", agents=[AgentSpec(node_id="main", parent_id=None, responsibility="r")])
+    mirror.provision_run(run_id, "p", bp, "m")
+
+    async def scenario() -> None:
+        events = stream_run(RunSubscription(real_redis, run_id))
+        assert '"status":null' in await anext(events)
+        for status in ("executing", "completed"):
+            # Written while the stream is already waiting.
+            waiting = asyncio.create_task(anext(events))
+            await asyncio.sleep(0.2)
+            written = time.monotonic()
+            mirror.write_node(run_id, "main", status=status)
+            assert f'"status":"{status}"' in await waiting
+            assert time.monotonic() - written < 1
+        await events.aclose()
+
+    try:
+        asyncio.run(scenario())
+        assert real_redis.pubsub_numsub(f"run-events:{run_id}")[0][1] == 0
+    finally:
+        real_redis.delete(f"run:{run_id}", f"node:{run_id}:main")

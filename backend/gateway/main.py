@@ -36,7 +36,7 @@ import anthropic
 import redis
 from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from pydantic import BaseModel
 
@@ -78,6 +78,7 @@ from engine.plan_store import load_plan, save_plan
 from engine.recovery import recover_interrupted_runs
 from engine.runs import Launcher, get_run, launch_in_thread, start_run
 from engine.mirror import MIRROR_TTL_SECONDS
+from engine.stream import RunSubscription, stream_run
 from engine.store import STORE_UNAVAILABLE_MESSAGE, redis_call
 from gateway.errors import ErrorEnvelope
 
@@ -449,6 +450,19 @@ def create_run(
 def read_run(run_id: str, redis_client: redis.Redis = Depends(get_redis)) -> RunView:
     """Story 3.1b: the run's status list, read only from the Redis mirror."""
     return get_run(redis_client, run_id)
+
+
+@app.get("/api/runs/{run_id}/events", response_class=StreamingResponse)
+def run_events(run_id: str, redis_client: redis.Redis = Depends(get_redis)) -> StreamingResponse:
+    """Story 3.2: the run as Server-Sent Events, one full snapshot now and
+    one per change until it finishes. Reads only the Redis mirror. An
+    unknown run or unreachable Redis fails here with the usual envelope,
+    before any streaming starts."""
+    return StreamingResponse(
+        stream_run(RunSubscription(redis_client, run_id)),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/api/settings/current", response_model=CurrentConfiguration)

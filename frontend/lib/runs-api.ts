@@ -1,12 +1,13 @@
 /**
- * Client for the run backend (Story 3.1b).
+ * Client for the run backend (Stories 3.1b and 3.2).
  *
  * Mirrors `backend/engine/models.py`. `startRun` applies the Pre-Flight
- * decisions to the stored plan and starts the run; `getRun` reads the run's
- * status list (the backend serves it from the Redis mirror only).
+ * decisions to the stored plan and starts the run; `followRun` receives the
+ * run's live updates (the backend serves them from the Redis mirror only).
  */
 
 import { apiFetch } from "@/lib/api-fetch";
+import type { ContextGraphNode } from "@/lib/meta-planner-api";
 import type { PreflightDecision } from "@/lib/preflight-api";
 import { readErrorMessage } from "@/lib/settings-api";
 
@@ -19,6 +20,8 @@ export interface RunAgentView {
   agent_id: string;
   responsibility: string;
   depends_on: string[];
+  /** The approved context this agent uses. */
+  nodes: ContextGraphNode[];
   /** `null` until the agent starts; shown as "planned". */
   status: AgentStatus | null;
   result: string | null;
@@ -70,15 +73,87 @@ export async function startRun(
   return ((await response.json()) as { run_id: string }).run_id;
 }
 
-/** Read a run's current status list. */
-export async function getRun(runId: string, signal?: AbortSignal): Promise<RunView> {
-  const response = await apiFetch(`${API_BASE_URL}/api/runs/${encodeURIComponent(runId)}`, {}, { signal });
+/** The backend sends something at least every 5 s; silence for this long
+ * means the connection is dead even if it never closed. */
+export const RUN_STREAM_SILENCE_MS = 20_000;
 
-  if (!response.ok) {
-    throw new Error(await readErrorMessage(response, `Loading the run failed (${response.status}).`));
+/**
+ * Follow a run's live updates (Server-Sent Events). `onRun` gets the full
+ * run now and after every change. Resolves when the backend closes the
+ * stream, which it does once the run has finished; rejects with a readable
+ * message on failure, or an AbortError when `signal` aborts.
+ *
+ * Reads the stream with `fetch` rather than `EventSource`, which hides the
+ * backend's error message and reconnects after a finished run.
+ */
+export async function followRun(
+  runId: string,
+  onRun: (run: RunView) => void,
+  signal: AbortSignal
+): Promise<void> {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (signal.aborted) abort();
+  signal.addEventListener("abort", abort, { once: true });
+
+  let silent = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const resetSilenceTimer = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      silent = true;
+      controller.abort();
+    }, RUN_STREAM_SILENCE_MS);
+  };
+
+  try {
+    resetSilenceTimer();
+    const response = await fetch(`${API_BASE_URL}/api/runs/${encodeURIComponent(runId)}/events`, {
+      headers: { Accept: "text/event-stream" },
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    if (!response.ok || !response.body) {
+      throw new Error(await readErrorMessage(response, `Loading the run failed (${response.status}).`));
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      resetSilenceTimer();
+      buffer += decoder.decode(value, { stream: true });
+      const messages = buffer.split("\n\n");
+      buffer = messages.pop() ?? "";
+      for (const message of messages) {
+        const event = parseEvent(message);
+        if (event?.name === "run") onRun(JSON.parse(event.data) as RunView);
+        else if (event?.name === "error") throw new Error((JSON.parse(event.data) as { message: string }).message);
+      }
+    }
+  } catch (error) {
+    if (silent && !signal.aborted) throw new Error("The backend stopped sending updates.");
+    // fetch reports an unreachable server as a bare TypeError ("Failed to fetch").
+    if (error instanceof TypeError) throw new Error("The backend could not be reached.");
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", abort);
+    controller.abort();
   }
+}
 
-  return (await response.json()) as RunView;
+/** One SSE message; `null` for comments (keep-alives). */
+function parseEvent(message: string): { name: string; data: string } | null {
+  let name = "message";
+  let data: string | null = null;
+  for (const line of message.split("\n")) {
+    if (line.startsWith("event: ")) name = line.slice(7);
+    else if (line.startsWith("data: ")) data = line.slice(6);
+  }
+  return data === null ? null : { name, data };
 }
 
 /** True once the run is over: the run itself is terminal or has a
