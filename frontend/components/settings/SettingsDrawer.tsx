@@ -9,6 +9,7 @@ import {
   type ConfigSummaryItem as ConfigSummaryItemData,
   type SettingAction,
 } from "@/lib/settings-api";
+import { isAbortError } from "@/lib/api-fetch";
 import ConfigSummaryItem from "./ConfigSummaryItem";
 import ProposedChangeCard, { type ProposedChangeStatus } from "./ProposedChangeCard";
 
@@ -58,6 +59,23 @@ export default function SettingsDrawer({ open, onClose }: SettingsDrawerProps) {
   // call's token is allowed to write state, so a slower, older request can
   // never clobber a newer one that already resolved.
   const currentConfigRequestIdRef = useRef(0);
+  // The in-flight propose request, if any -- aborted on close and on
+  // resubmit so a late LLM response can never repopulate a closed (or
+  // superseded) drawer. Propose writes nothing, so aborting it is safe;
+  // writes (apply) are never aborted, only timed out.
+  const proposeAbortRef = useRef<AbortController | null>(null);
+
+  // Abort any in-flight propose if the drawer unmounts entirely.
+  useEffect(() => () => proposeAbortRef.current?.abort(), []);
+
+  // Abort the in-flight propose whenever the drawer closes, however it was
+  // closed (Close button, Escape, backdrop, or page.tsx opening the other
+  // drawer). handleSubmit's catch resets the request state to idle when its
+  // controller is still the current one (i.e. aborted by close, not by a
+  // resubmit), so the drawer never reopens stuck in "Thinking…".
+  useEffect(() => {
+    if (!open) proposeAbortRef.current?.abort();
+  }, [open]);
 
   // Docked slide-over drawer over a dimmed backdrop (DESIGN.md) -- Escape closes it (matching the
   // rest of the drawer family) and Tab is trapped inside the dialog while it's open.
@@ -127,6 +145,7 @@ export default function SettingsDrawer({ open, onClose }: SettingsDrawerProps) {
     // LLM response, cards) here so reopening starts fresh instead of
     // showing a stale result from a previous visit. "Currently configured"
     // is untouched -- it always refetches live truth on open regardless.
+    // An in-flight propose is aborted by the effect on `open` above.
     setRequestText("");
     setRequestState({ phase: "idle" });
     setCards([]);
@@ -156,10 +175,18 @@ export default function SettingsDrawer({ open, onClose }: SettingsDrawerProps) {
     const trimmed = requestText.trim();
     if (!trimmed) return;
 
+    proposeAbortRef.current?.abort();
+    const controller = new AbortController();
+    proposeAbortRef.current = controller;
+
     setRequestState({ phase: "loading" });
     setCards([]);
     try {
-      const output = await proposeSettingsChange(trimmed);
+      const output = await proposeSettingsChange(trimmed, controller.signal);
+      if (controller.signal.aborted) {
+        if (proposeAbortRef.current === controller) setRequestState({ phase: "idle" }); // closed
+        return; // closed or superseded
+      }
       setRequestState({ phase: "result", userSummary: output.user_summary });
       setCards(
         output.updates.map((action) => ({
@@ -169,6 +196,12 @@ export default function SettingsDrawer({ open, onClose }: SettingsDrawerProps) {
         }))
       );
     } catch (error) {
+      if (isAbortError(error) || controller.signal.aborted) {
+        // Closed (this is still the current request): back to idle so a
+        // reopen isn't stuck loading. Superseded by a resubmit: ignore.
+        if (proposeAbortRef.current === controller) setRequestState({ phase: "idle" });
+        return;
+      }
       setRequestState({ phase: "error", message: error instanceof Error ? error.message : "Something went wrong." });
     }
   }

@@ -10,6 +10,7 @@
  * committed).
  */
 
+import { apiFetch } from "./api-fetch";
 import { readErrorMessage } from "./settings-api";
 
 export type PermissionGrantKind = "file" | "mcp";
@@ -42,8 +43,8 @@ export interface UpdatePermissionGrantFields {
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
 /** FR-6: list every grant currently persisted, across both local and team scope. */
-export async function listPermissionGrants(): Promise<PermissionGrantsList> {
-  const response = await fetch(`${API_BASE_URL}/api/permission-grants`);
+export async function listPermissionGrants(signal?: AbortSignal): Promise<PermissionGrantsList> {
+  const response = await apiFetch(`${API_BASE_URL}/api/permission-grants`, {}, { signal });
 
   if (!response.ok) {
     throw new Error(await readErrorMessage(response, `Loading permission grants failed (${response.status}).`));
@@ -63,7 +64,7 @@ export async function addPermissionGrant(
   target: string,
   scope: GrantScope = "local"
 ): Promise<PermissionGrant> {
-  const response = await fetch(`${API_BASE_URL}/api/permission-grants`, {
+  const response = await apiFetch(`${API_BASE_URL}/api/permission-grants`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ kind, target, scope }),
@@ -85,7 +86,7 @@ export async function updatePermissionGrant(
   id: string,
   fields: UpdatePermissionGrantFields
 ): Promise<PermissionGrant> {
-  const response = await fetch(`${API_BASE_URL}/api/permission-grants/${encodeURIComponent(id)}`, {
+  const response = await apiFetch(`${API_BASE_URL}/api/permission-grants/${encodeURIComponent(id)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(fields),
@@ -100,7 +101,7 @@ export async function updatePermissionGrant(
 
 /** FR-6: revoke one grant by id, regardless of which scope it's in. */
 export async function revokePermissionGrant(id: string): Promise<void> {
-  const response = await fetch(`${API_BASE_URL}/api/permission-grants/${encodeURIComponent(id)}`, {
+  const response = await apiFetch(`${API_BASE_URL}/api/permission-grants/${encodeURIComponent(id)}`, {
     method: "DELETE",
   });
 

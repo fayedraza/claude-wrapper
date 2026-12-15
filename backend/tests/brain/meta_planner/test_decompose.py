@@ -700,3 +700,161 @@ def test_decompose_task_existing_codebase_multi_agent_every_agent_has_nodes(
     assert len(result.agents) == 2
     for agent in result.agents:
         assert len(agent.nodes) > 0
+
+
+# ---- agent graph safety (Epic 2 follow-ups before Epic 3) ----------------
+
+
+def test_decompose_task_max_tokens_has_headroom_for_thinking(project_root: Path, make_fake_client) -> None:
+    fake_output = DagBlueprint(
+        intent="x",
+        agents=[AgentSpec(node_id="root", parent_id=None, responsibility="r", depends_on=[])],
+    )
+    client = make_fake_client(output=fake_output)
+
+    decompose_task("x", project_root, client)
+
+    assert client.messages.calls[0]["max_tokens"] == 16000
+
+
+def test_decompose_task_rejects_depends_on_cycle(project_root: Path, make_fake_client) -> None:
+    fake_output = DagBlueprint(
+        intent="x",
+        agents=[
+            AgentSpec(node_id="root", parent_id=None, responsibility="r", depends_on=[]),
+            AgentSpec(node_id="a", parent_id="root", responsibility="a", depends_on=["b"]),
+            AgentSpec(node_id="b", parent_id="root", responsibility="b", depends_on=["a"]),
+        ],
+    )
+    client = make_fake_client(output=fake_output)
+
+    with pytest.raises(MetaPlannerLLMError, match="depends_on cycle: a -> b -> a"):
+        decompose_task("x", project_root, client)
+
+
+def test_decompose_task_rejects_parent_cycle_detached_from_root(project_root: Path, make_fake_client) -> None:
+    fake_output = DagBlueprint(
+        intent="x",
+        agents=[
+            AgentSpec(node_id="root", parent_id=None, responsibility="r", depends_on=[]),
+            AgentSpec(node_id="x_agent", parent_id="y_agent", responsibility="x", depends_on=[]),
+            AgentSpec(node_id="y_agent", parent_id="x_agent", responsibility="y", depends_on=[]),
+        ],
+    )
+    client = make_fake_client(output=fake_output)
+
+    with pytest.raises(MetaPlannerLLMError, match="parent_id cycle") as exc_info:
+        decompose_task("x", project_root, client)
+    assert "x-agent" in str(exc_info.value)
+    assert "y-agent" in str(exc_info.value)
+
+
+def test_decompose_task_rejects_self_parent(project_root: Path, make_fake_client) -> None:
+    fake_output = DagBlueprint(
+        intent="x",
+        agents=[
+            AgentSpec(node_id="root", parent_id=None, responsibility="r", depends_on=[]),
+            AgentSpec(node_id="loner", parent_id="loner", responsibility="x", depends_on=[]),
+        ],
+    )
+    client = make_fake_client(output=fake_output)
+
+    with pytest.raises(MetaPlannerLLMError, match="parent_id cycle: loner -> loner"):
+        decompose_task("x", project_root, client)
+
+
+def test_decompose_task_drops_self_depends_on(project_root: Path, make_fake_client) -> None:
+    fake_output = DagBlueprint(
+        intent="x",
+        agents=[
+            AgentSpec(node_id="root", parent_id=None, responsibility="r", depends_on=[]),
+            AgentSpec(node_id="x_agent", parent_id="root", responsibility="x", depends_on=["x_agent", "root"]),
+        ],
+    )
+    client = make_fake_client(output=fake_output)
+
+    result = decompose_task("x", project_root, client)
+
+    x_agent = next(a for a in result.agents if a.node_id == "x-agent")
+    assert x_agent.depends_on == ["root"]
+
+
+def test_decompose_task_accepts_diamond_dependencies(project_root: Path, make_fake_client) -> None:
+    fake_output = DagBlueprint(
+        intent="x",
+        agents=[
+            AgentSpec(node_id="root", parent_id=None, responsibility="r", depends_on=[]),
+            AgentSpec(node_id="a", parent_id="root", responsibility="a", depends_on=["root"]),
+            AgentSpec(node_id="b", parent_id="root", responsibility="b", depends_on=["root"]),
+            AgentSpec(node_id="c", parent_id="root", responsibility="c", depends_on=["a", "b"]),
+        ],
+    )
+    client = make_fake_client(output=fake_output)
+
+    result = decompose_task("x", project_root, client)
+
+    assert [(a.node_id, a.parent_id, a.depends_on) for a in result.agents] == [
+        ("root", None, []),
+        ("a", "root", ["root"]),
+        ("b", "root", ["root"]),
+        ("c", "root", ["a", "b"]),
+    ]
+
+
+def test_decompose_task_duplicate_raw_agent_id_resolves_to_first(project_root: Path, make_fake_client) -> None:
+    fake_output = DagBlueprint(
+        intent="x",
+        agents=[
+            AgentSpec(node_id="root", parent_id=None, responsibility="r", depends_on=[]),
+            AgentSpec(node_id="worker", parent_id="root", responsibility="first", depends_on=[]),
+            AgentSpec(node_id="worker", parent_id="root", responsibility="second", depends_on=[]),
+            AgentSpec(node_id="consumer", parent_id="root", responsibility="c", depends_on=["worker"]),
+        ],
+    )
+    client = make_fake_client(output=fake_output)
+
+    result = decompose_task("x", project_root, client)
+
+    assert [a.node_id for a in result.agents] == ["root", "worker", "worker-2", "consumer"]
+    consumer = result.agents[3]
+    assert consumer.depends_on == ["worker"]
+
+
+def test_decompose_task_dedupes_depends_on_after_remap(project_root: Path, make_fake_client) -> None:
+    """Repeated entries, and distinct raw ids that remap to the same slug,
+    collapse to one depends_on entry (order preserved)."""
+    fake_output = DagBlueprint(
+        intent="x",
+        agents=[
+            AgentSpec(node_id="root", parent_id=None, responsibility="r", depends_on=[]),
+            AgentSpec(node_id="Helper!!", parent_id="root", responsibility="h", depends_on=[]),
+            AgentSpec(
+                node_id="worker",
+                parent_id="root",
+                responsibility="w",
+                depends_on=["root", "root", "Helper!!", "Helper!!"],
+            ),
+        ],
+    )
+    client = make_fake_client(output=fake_output)
+
+    result = decompose_task("x", project_root, client)
+
+    worker = next(a for a in result.agents if a.node_id == "worker")
+    assert worker.depends_on == ["root", "helper"]
+
+
+def test_decompose_task_rejects_three_agent_depends_on_cycle(project_root: Path, make_fake_client) -> None:
+    fake_output = DagBlueprint(
+        intent="x",
+        agents=[
+            AgentSpec(node_id="root", parent_id=None, responsibility="r", depends_on=[]),
+            AgentSpec(node_id="a", parent_id="root", responsibility="a", depends_on=["b"]),
+            AgentSpec(node_id="b", parent_id="root", responsibility="b", depends_on=["c"]),
+            AgentSpec(node_id="c", parent_id="root", responsibility="c", depends_on=["a"]),
+        ],
+    )
+    client = make_fake_client(output=fake_output)
+
+    with pytest.raises(MetaPlannerLLMError, match="depends_on cycle: a -> b -> c -> a"):
+        decompose_task("x", project_root, client)

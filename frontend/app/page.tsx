@@ -1,10 +1,11 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import PermissionManagerDrawer from "@/components/permission-manager/PermissionManagerDrawer";
 import SettingsDrawer from "@/components/settings/SettingsDrawer";
 import ProposedAgentList from "@/components/task-list/ProposedAgentList";
+import { isAbortError } from "@/lib/api-fetch";
 import { decomposeTask, type DagBlueprint } from "@/lib/meta-planner-api";
 
 type DecomposeState =
@@ -28,20 +29,40 @@ export default function Home() {
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   const [intent, setIntent] = useState("");
   const [decomposeState, setDecomposeState] = useState<DecomposeState>({ phase: "idle" });
+  // The in-flight decompose request, if any -- aborted on resubmit (so only
+  // the latest result is ever shown) and on unmount (decompose is read-only,
+  // so aborting it never leaves a half-applied server-side write).
+  const decomposeAbortRef = useRef<AbortController | null>(null);
+  // The trimmed intent of the in-flight decompose, if any. An aborted
+  // decompose keeps running (and billing) on the backend, so a repeat click
+  // with the same intent is ignored; only a changed intent aborts and restarts.
+  const inFlightIntentRef = useRef<string | null>(null);
+
+  useEffect(() => () => decomposeAbortRef.current?.abort(), []);
 
   async function handleSubmit() {
     const trimmed = intent.trim();
     if (!trimmed) return;
+    if (inFlightIntentRef.current === trimmed) return; // same intent already in flight
+
+    decomposeAbortRef.current?.abort();
+    const controller = new AbortController();
+    decomposeAbortRef.current = controller;
+    inFlightIntentRef.current = trimmed;
 
     setDecomposeState({ phase: "loading" });
     try {
-      const blueprint = await decomposeTask(trimmed);
+      const blueprint = await decomposeTask(trimmed, controller.signal);
+      if (controller.signal.aborted) return;
       setDecomposeState({ phase: "result", blueprint });
     } catch (error) {
+      if (isAbortError(error) || controller.signal.aborted) return; // superseded or unmounted
       setDecomposeState({
         phase: "error",
         message: error instanceof Error ? error.message : "Something went wrong.",
       });
+    } finally {
+      if (decomposeAbortRef.current === controller) inFlightIntentRef.current = null;
     }
   }
 
@@ -101,7 +122,9 @@ export default function Home() {
         <button
           type="button"
           onClick={() => void handleSubmit()}
-          disabled={decomposeState.phase === "loading" || !intent.trim()}
+          // Deliberately NOT disabled while loading: resubmitting aborts the
+          // in-flight decompose (handleSubmit) and only the latest result is shown.
+          disabled={!intent.trim()}
           className="mt-space-3 self-start rounded-sm bg-accent px-space-4 py-space-2 text-small font-semibold text-white shadow-[0_2px_8px_rgba(45,156,219,.28)] transition-transform active:scale-[0.98] focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:opacity-50"
         >
           {decomposeState.phase === "loading" ? "Decomposing…" : "Decompose task"}

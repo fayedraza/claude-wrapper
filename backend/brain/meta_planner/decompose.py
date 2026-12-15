@@ -33,7 +33,11 @@ from .flight_path import select_flight_path
 from .models import AgentSpec, DagBlueprint, Node
 
 MODEL = "claude-opus-5"
-MAX_TOKENS = 8000
+# Opus 5's thinking is on by default and counts against max_tokens, and each
+# agent now carries its own `nodes` list -- 8000 truncated real responses
+# into an unparseable 502. 16000 is the safe ceiling for a non-streaming
+# `messages.parse` call; going higher requires switching to streaming.
+MAX_TOKENS = 16000
 
 # Bound how much of the project root is fed to the decomposer per file and
 # overall, so a large codebase can't blow the context window -- same
@@ -243,6 +247,65 @@ def _resolve_agent_nodes(nodes: list[Node]) -> list[Node]:
     return final_nodes
 
 
+def _check_acyclic(agents: list[AgentSpec]) -> None:
+    """Reject a blueprint whose `parent_id` tree or `depends_on` graph has a
+    cycle. Each edge type is checked on its own. Assumes every reference has
+    already been remapped to a resolved slug and exactly one root exists.
+
+    Raises `MetaPlannerLLMError` naming the agents involved.
+    """
+    parent_of = {agent.node_id: agent.parent_id for agent in agents}
+
+    # parent_id: every agent's parent chain must reach the root (parent_id
+    # None). A chain that revisits an agent is a cycle -- including a self
+    # parent_id and a loop detached from the root.
+    for agent in agents:
+        chain: list[str] = []
+        visited: set[str] = set()
+        current: str | None = agent.node_id
+        while current is not None:
+            if current in visited:
+                cycle = chain[chain.index(current) :]
+                raise MetaPlannerLLMError(
+                    "Claude returned a parent_id cycle: " + " -> ".join([*cycle, current])
+                )
+            visited.add(current)
+            chain.append(current)
+            current = parent_of.get(current)
+
+    # depends_on: iterative three-color DFS; report the first cycle found.
+    deps_of = {agent.node_id: agent.depends_on for agent in agents}
+    white, grey, black = 0, 1, 2
+    color = dict.fromkeys(deps_of, white)
+    for start in deps_of:
+        if color[start] != white:
+            continue
+        path: list[str] = [start]
+        stack: list[tuple[str, int]] = [(start, 0)]
+        color[start] = grey
+        while stack:
+            node, idx = stack[-1]
+            deps = deps_of.get(node, [])
+            if idx >= len(deps):
+                color[node] = black
+                stack.pop()
+                path.pop()
+                continue
+            stack[-1] = (node, idx + 1)
+            dep = deps[idx]
+            if dep not in color:
+                continue
+            if color[dep] == grey:
+                cycle = path[path.index(dep) :]
+                raise MetaPlannerLLMError(
+                    "Claude returned a depends_on cycle: " + " -> ".join([*cycle, dep])
+                )
+            if color[dep] == white:
+                color[dep] = grey
+                path.append(dep)
+                stack.append((dep, 0))
+
+
 def decompose_task(intent: str, project_root: Path, client: anthropic.Anthropic) -> DagBlueprint:
     """Decompose a developer intent into a `DagBlueprint`. Read-only,
     preview-only: no `.claude/` write, no checkpoint store, nothing executes
@@ -286,14 +349,18 @@ def decompose_task(intent: str, project_root: Path, client: anthropic.Anthropic)
 
     # Pass 1: sanitize + dedup every node_id, keyed by the LLM's original
     # (untrusted) node_id string so pass 2 can remap parent_id/depends_on
-    # references against it.
+    # references against it. If two agents share the exact same raw node_id,
+    # only the first occurrence's mapping is kept (mirrors
+    # `_resolve_agent_nodes`) -- otherwise the second would silently
+    # overwrite it and every reference would resolve to the wrong agent.
     node_id_map: dict[str, str] = {}
     seen_slugs: set[str] = set()
     resolved_agents: list[AgentSpec] = []
     for agent in parsed.agents:
         slug = _dedupe_slug(sanitize_slug(agent.node_id), seen_slugs)
         seen_slugs.add(slug)
-        node_id_map[agent.node_id] = slug
+        if agent.node_id not in node_id_map:
+            node_id_map[agent.node_id] = slug
         resolved_agents.append(agent.model_copy(update={"node_id": slug}))
 
     # Pass 2: remap parent_id/depends_on to the resolved slugs. depends_on
@@ -315,7 +382,16 @@ def decompose_task(intent: str, project_root: Path, client: anthropic.Anthropic)
                 f"Claude returned a parent_id ({agent.parent_id!r}) that does not "
                 "match any node_id in the same response"
             )
-        remapped_depends_on = [node_id_map[dep] for dep in agent.depends_on if dep in node_id_map]
+        # A self depends_on entry is dropped silently (an agent never waits
+        # on itself -- same treatment as a self neighbor), deduplicated while
+        # preserving order. A self parent_id is NOT dropped: it's a cycle and
+        # `_check_acyclic` rejects it below.
+        remapped_depends_on = [
+            node_id_map[dep]
+            for dep in agent.depends_on
+            if dep in node_id_map and node_id_map[dep] != agent.node_id
+        ]
+        remapped_depends_on = list(dict.fromkeys(remapped_depends_on))
         resolved_nodes = _resolve_agent_nodes(agent.nodes)
         resolved_agent = agent.model_copy(
             update={
@@ -341,6 +417,10 @@ def decompose_task(intent: str, project_root: Path, client: anthropic.Anthropic)
         raise MetaPlannerLLMError(
             f"Claude returned {root_count} agents with parent_id=null; exactly one is required"
         )
+
+    # Epic 3 runs agents in declared-dependency order, so a cycle in either
+    # graph would deadlock a run -- reject it here as an LLM-contract error.
+    _check_acyclic(final_agents)
 
     # Story 2.3: the aggregate is always the sum of every agent's own
     # (already server-computed) estimate -- never an independent LLM value.

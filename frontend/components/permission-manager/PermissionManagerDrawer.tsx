@@ -151,6 +151,9 @@ export default function PermissionManagerDrawer({ open, onClose }: PermissionMan
       }
     } catch (error) {
       setSubmitError(error instanceof Error ? error.message : "Failed to add this grant.");
+      // The add may have reached the server even though the call failed
+      // (e.g. it timed out), so refetch to reconcile the list with disk truth.
+      void loadGrants();
     } finally {
       setSubmitting(false);
     }
