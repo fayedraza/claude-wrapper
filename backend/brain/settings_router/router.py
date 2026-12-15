@@ -15,9 +15,10 @@ from pathlib import Path
 
 import anthropic
 
+from brain.claude_model import DEFAULT_MODEL
+
 from .models import SettingsRouterOutput, TargetCategory
 
-MODEL = "claude-opus-5"
 MAX_TOKENS = 8000
 
 # Design Notes mapping: category -> fixed filename directly under .claude/.
@@ -175,7 +176,7 @@ def _read_claude_dir_context(claude_dir: Path) -> str:
     return "\n".join(chunks)
 
 
-def classify_request(user_request: str, claude_dir: Path, client: anthropic.Anthropic) -> SettingsRouterOutput:
+def classify_request(user_request: str, claude_dir: Path, client: anthropic.Anthropic, *, model: str = DEFAULT_MODEL) -> SettingsRouterOutput:
     """Classify a natural-language request into structured `.claude/` proposals.
 
     Reads live on-disk `.claude/` state as context, calls
@@ -193,7 +194,7 @@ def classify_request(user_request: str, claude_dir: Path, client: anthropic.Anth
 
     try:
         response = client.messages.parse(
-            model=MODEL,
+            model=model,
             max_tokens=MAX_TOKENS,
             system=SYSTEM_PROMPT,
             messages=[{"role": "user", "content": user_content}],

@@ -1,13 +1,13 @@
 /**
  * Client for the Pre-Flight backend (Story 3.1a).
  *
- * Mirrors `backend/brain/meta_planner/preflight.py` exactly. Neither call
- * persists anything or starts a run: the checklist only reads saved grants
- * to pre-check items, and approve returns the approved plan for this run.
+ * Mirrors `backend/brain/meta_planner/preflight.py` exactly. The checklist
+ * is derived from the plan stored server-side under `plan_id` (Story 3.1b)
+ * and only reads saved grants to pre-check items. Decisions are sent with
+ * `startRun` (`runs-api.ts`).
  */
 
 import { apiFetch } from "@/lib/api-fetch";
-import type { DagBlueprint } from "@/lib/meta-planner-api";
 import { readErrorMessage } from "@/lib/settings-api";
 
 export type PreflightItemKind = "file" | "mcp";
@@ -48,17 +48,14 @@ export interface PreflightDecision {
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
-/** Derive the per-agent checklist for a blueprint. Writes nothing. */
-export async function getPreflightChecklist(
-  blueprint: DagBlueprint,
-  signal?: AbortSignal
-): Promise<PreflightChecklist> {
+/** Derive the per-agent checklist for a stored plan. Writes nothing. */
+export async function getPreflightChecklist(planId: string, signal?: AbortSignal): Promise<PreflightChecklist> {
   const response = await apiFetch(
     `${API_BASE_URL}/api/preflight/checklist`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(blueprint),
+      body: JSON.stringify({ plan_id: planId }),
     },
     { signal, mutates: false }
   );
@@ -68,27 +65,4 @@ export async function getPreflightChecklist(
   }
 
   return (await response.json()) as PreflightChecklist;
-}
-
-/** Apply per-run decisions and get the approved plan back. Writes nothing. */
-export async function approvePreflight(
-  blueprint: DagBlueprint,
-  decisions: PreflightDecision[],
-  signal?: AbortSignal
-): Promise<DagBlueprint> {
-  const response = await apiFetch(
-    `${API_BASE_URL}/api/preflight/approve`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ blueprint, decisions }),
-    },
-    { signal, mutates: false }
-  );
-
-  if (!response.ok) {
-    throw new Error(await readErrorMessage(response, `Approving access failed (${response.status}).`));
-  }
-
-  return (await response.json()) as DagBlueprint;
 }

@@ -14,36 +14,41 @@ half of FR-5): `GET/POST /api/permission-grants`,
 in. Story 2.1 adds the Meta-Planner surface: `POST /api/meta-planner/decompose`
 asks Claude to decompose a submitted intent into a `DagBlueprint` (main
 orchestrator + subagents) -- read-only preview, nothing written or executed.
-Story 3.1a adds the Pre-Flight surface: `POST /api/preflight/checklist`
-derives per-agent file/MCP access items from a blueprint, and
-`POST /api/preflight/approve` returns the approved plan for per-run
-decisions -- neither persists anything nor starts a run.
-WebSocket/SSE handlers and Redis-mirror reads (AD-9) are built in later
+Story 3.1a adds the Pre-Flight checklist. Story 3.1b stores each decomposed
+plan server-side under a `plan_id` (the checklist and run start work only
+from that stored copy), adds `POST /api/runs` (apply decisions, provision,
+dispatch agents in the background) and `GET /api/runs/{run_id}` (reads only
+the Redis mirror), and resolves the user's configured Claude model per
+request for every Claude call. WebSocket/SSE streaming is built in later
 stories -- see
 `_bmad-output/planning-artifacts/architecture/architecture-claude-wrapper-2026-08-30/ARCHITECTURE-SPINE.md`.
 """
 
 import os
+import threading
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from functools import lru_cache
 from pathlib import Path
 
 import anthropic
+import redis
 from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from pydantic import BaseModel
 
+from brain.claude_model import ResolvedModel, model_rejection_message, resolve_model_with_source
 from brain.meta_planner.decompose import (
     MetaPlannerLLMError,
     MetaPlannerValidationError,
     decompose_task,
 )
-from brain.meta_planner.models import DagBlueprint
 from brain.meta_planner.preflight import (
     PreflightBlueprintError,
     PreflightChecklist,
-    PreflightDecision,
     PreflightValidationError,
-    apply_decisions,
     build_checklist,
 )
 from brain.settings_router.apply import apply_action
@@ -66,9 +71,21 @@ from brain.settings_router.models import (
 )
 from brain.settings_router.router import SettingsPathError, classify_request
 from brain.settings_router.summary import get_current_configuration
+from engine.errors import PlanNotFoundError, RunCorruptError, RunNotFoundError, StoreUnavailableError
+from engine.models import PlannedBlueprint, RunView, StartRunRequest, StartRunResponse
+from engine.plan_store import load_plan, save_plan
+from engine.runs import Launcher, get_run, launch_in_thread, start_run
+from engine.mirror import MIRROR_TTL_SECONDS
+from engine.store import STORE_UNAVAILABLE_MESSAGE, redis_call
 from gateway.errors import ErrorEnvelope
 
-app = FastAPI(title="Claude Wrapper Gateway", version="0.1.0")
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    yield
+    close_checkpointer()
+
+
+app = FastAPI(title="Claude Wrapper Gateway", version="0.1.0", lifespan=lifespan)
 
 # Local dev only (AD notes: no staging/production distinction in v1) -- the
 # frontend dev server runs on a different origin (Next.js default :3000)
@@ -105,17 +122,80 @@ def get_anthropic_client() -> anthropic.Anthropic:
     return anthropic.Anthropic()
 
 
+REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
+
+
+def get_model(claude_dir: Path = Depends(get_claude_dir)) -> ResolvedModel:
+    """FastAPI dependency: the Claude model the user already has configured
+    (env, project settings, then ~/.claude/settings.json) and where it came
+    from, resolved fresh per request."""
+    return resolve_model_with_source(claude_dir)
+
+
+@lru_cache(maxsize=1)
+def _redis_client() -> redis.Redis:
+    # Lazy: constructing the client doesn't connect, so the app starts
+    # without Redis; calls fail later with StoreUnavailableError.
+    return redis.Redis.from_url(REDIS_URL, decode_responses=True, socket_connect_timeout=2, socket_timeout=5)
+
+
+def get_redis() -> redis.Redis:
+    """FastAPI dependency for the plan store / mirror Redis client. Overridden in tests."""
+    return _redis_client()
+
+
+_checkpointer: BaseCheckpointSaver | None = None
+_checkpointer_redis: redis.Redis | None = None
+_checkpointer_lock = threading.Lock()
+
+
+def get_checkpointer() -> BaseCheckpointSaver:
+    """FastAPI dependency for LangGraph's Redis checkpointer. Set up once on
+    first use under a lock; a failed setup is not cached, so the next request
+    tries again. Checkpoints expire with the run mirror. Overridden in tests."""
+    global _checkpointer, _checkpointer_redis
+    if _checkpointer is not None:
+        return _checkpointer
+    with _checkpointer_lock:
+        if _checkpointer is None:
+            from langgraph.checkpoint.redis import RedisSaver
+
+            client = redis.Redis.from_url(REDIS_URL, socket_connect_timeout=2, socket_timeout=10)
+            try:
+                saver = RedisSaver(redis_client=client, ttl={"default_ttl": MIRROR_TTL_SECONDS // 60})
+                saver.setup()
+            except Exception as exc:  # noqa: BLE001 -- any setup failure means the store is unavailable
+                client.close()
+                raise StoreUnavailableError(f"{STORE_UNAVAILABLE_MESSAGE} ({exc})") from exc
+            _checkpointer, _checkpointer_redis = saver, client
+    return _checkpointer
+
+
+def close_checkpointer() -> None:
+    """Close the checkpointer's Redis connection (app shutdown)."""
+    global _checkpointer, _checkpointer_redis
+    with _checkpointer_lock:
+        if _checkpointer_redis is not None:
+            _checkpointer_redis.close()
+        _checkpointer, _checkpointer_redis = None, None
+
+
+def get_run_launcher() -> Launcher:
+    """FastAPI dependency: how a run's dispatch is started (a background
+    thread). Overridden in tests to run inline."""
+    return launch_in_thread
+
+
+class PreflightChecklistRequest(BaseModel):
+    plan_id: str
+
+
 class ProposeRequest(BaseModel):
     request: str
 
 
 class DecomposeRequest(BaseModel):
     intent: str
-
-
-class PreflightApproveRequest(BaseModel):
-    blueprint: DagBlueprint
-    decisions: list[PreflightDecision]
 
 
 @app.exception_handler(SettingsPathError)
@@ -204,6 +284,49 @@ async def handle_preflight_validation_error(request: Request, exc: PreflightVali
     )
 
 
+@app.exception_handler(PlanNotFoundError)
+async def handle_plan_not_found(request: Request, exc: PlanNotFoundError) -> JSONResponse:
+    return JSONResponse(
+        status_code=404,
+        content=ErrorEnvelope(error_code="preflight.plan_not_found", message=str(exc)).model_dump(),
+    )
+
+
+@app.exception_handler(RunNotFoundError)
+async def handle_run_not_found(request: Request, exc: RunNotFoundError) -> JSONResponse:
+    return JSONResponse(
+        status_code=404,
+        content=ErrorEnvelope(error_code="runs.not_found", message=str(exc)).model_dump(),
+    )
+
+
+@app.exception_handler(RunCorruptError)
+async def handle_run_corrupt(request: Request, exc: RunCorruptError) -> JSONResponse:
+    return JSONResponse(
+        status_code=500,
+        content=ErrorEnvelope(error_code="runs.corrupt", message=str(exc)).model_dump(),
+    )
+
+
+@app.exception_handler(StoreUnavailableError)
+async def handle_store_unavailable(request: Request, exc: StoreUnavailableError) -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content=ErrorEnvelope(error_code="runs.store_unavailable", message=str(exc)).model_dump(),
+    )
+
+
+@app.exception_handler(redis.exceptions.RedisError)
+async def handle_redis_error(request: Request, exc: redis.exceptions.RedisError) -> JSONResponse:
+    # Safety net: Engine code wraps Redis calls in StoreUnavailableError.
+    return JSONResponse(
+        status_code=503,
+        content=ErrorEnvelope(
+            error_code="runs.store_unavailable", message=f"{STORE_UNAVAILABLE_MESSAGE} ({exc})"
+        ).model_dump(),
+    )
+
+
 @app.exception_handler(PermissionGrantNotFoundError)
 async def handle_permission_grant_not_found_error(request: Request, exc: PermissionGrantNotFoundError) -> JSONResponse:
     # I/O matrix: "Revoke unknown/already-revoked id -- Error shown, list re-fetches", 404 envelope.
@@ -223,6 +346,7 @@ def propose_settings(
     payload: ProposeRequest,
     claude_dir: Path = Depends(get_claude_dir),
     client: anthropic.Anthropic = Depends(get_anthropic_client),
+    model: ResolvedModel = Depends(get_model),
 ) -> SettingsRouterOutput:
     """FR-1: classify a natural-language request into proposed changes.
 
@@ -230,46 +354,88 @@ def propose_settings(
     anything -- writing only happens via `/api/settings/apply` after
     explicit approval.
     """
-    return classify_request(payload.request, claude_dir, client)
+    try:
+        return classify_request(payload.request, claude_dir, client, model=model.model)
+    except anthropic.AnthropicError as exc:
+        message = model_rejection_message(exc, model)
+        if message is None:
+            raise
+        raise anthropic.AnthropicError(message) from exc
 
 
-@app.post("/api/meta-planner/decompose", response_model=DagBlueprint)
+@app.post("/api/meta-planner/decompose", response_model=PlannedBlueprint)
 def decompose(
     payload: DecomposeRequest,
     claude_dir: Path = Depends(get_claude_dir),
     client: anthropic.Anthropic = Depends(get_anthropic_client),
-) -> DagBlueprint:
+    model: ResolvedModel = Depends(get_model),
+    redis_client: redis.Redis = Depends(get_redis),
+) -> PlannedBlueprint:
     """Story 2.1: decompose a submitted intent into a `DagBlueprint` preview
-    (main orchestrator + subagents).
+    (main orchestrator + subagents). Story 3.1b: the blueprint is stored
+    server-side (24 h) and returned with its `plan_id`.
 
-    Read-only: no `.claude/` write, no checkpoint store, nothing executes.
-    The project root is `claude_dir`'s parent -- the same repo root
-    `get_claude_dir()` resolves relative to.
+    No `.claude/` write and nothing executes. The project root is
+    `claude_dir`'s parent -- the same repo root `get_claude_dir()` resolves
+    relative to.
     """
     project_root = claude_dir.parent
-    return decompose_task(payload.intent, project_root, client)
+    # Check the plan store first, so a down Redis costs no Claude call.
+    with redis_call():
+        redis_client.ping()
+    try:
+        blueprint = decompose_task(payload.intent, project_root, client, model=model.model)
+    except MetaPlannerLLMError as exc:
+        message = model_rejection_message(exc.__cause__, model) if exc.__cause__ else None
+        if message is None:
+            raise
+        raise MetaPlannerLLMError(message) from exc
+    plan_id = save_plan(redis_client, blueprint)
+    return PlannedBlueprint(**blueprint.model_dump(), plan_id=plan_id)
 
 
 @app.post("/api/preflight/checklist", response_model=PreflightChecklist)
 def preflight_checklist(
-    blueprint: DagBlueprint,
+    payload: PreflightChecklistRequest,
     claude_dir: Path = Depends(get_claude_dir),
+    redis_client: redis.Redis = Depends(get_redis),
 ) -> PreflightChecklist:
-    """Story 3.1a: derive the per-agent file/MCP checklist for a blueprint.
-    Saved grants are read only to pre-check matching items; nothing is
-    written."""
-    return build_checklist(blueprint, claude_dir)
+    """Story 3.1a/3.1b: derive the per-agent file/MCP checklist for a stored
+    plan. Saved grants are read only to pre-check matching items; nothing
+    is written."""
+    return build_checklist(load_plan(redis_client, payload.plan_id), claude_dir)
 
 
-@app.post("/api/preflight/approve", response_model=DagBlueprint)
-def preflight_approve(
-    payload: PreflightApproveRequest,
+@app.post("/api/runs", response_model=StartRunResponse)
+def create_run(
+    payload: StartRunRequest,
     claude_dir: Path = Depends(get_claude_dir),
-) -> DagBlueprint:
-    """Story 3.1a: apply per-run decisions and return the approved plan
-    (rejected nodes removed, flight paths and estimates recomputed). Starts
-    nothing and persists nothing -- no grant, checkpoint, or run."""
-    return apply_decisions(payload.blueprint, payload.decisions, claude_dir.parent)
+    client: anthropic.Anthropic = Depends(get_anthropic_client),
+    model: ResolvedModel = Depends(get_model),
+    redis_client: redis.Redis = Depends(get_redis),
+    checkpointer: BaseCheckpointSaver = Depends(get_checkpointer),
+    launch: Launcher = Depends(get_run_launcher),
+) -> StartRunResponse:
+    """Story 3.1b: apply the Pre-Flight decisions to the stored plan, have
+    the Engine provision the run, and dispatch its agents in the
+    background. Agents are read-only: no tools, no writes."""
+    run_id = start_run(
+        payload.plan_id,
+        payload.decisions,
+        redis_client=redis_client,
+        project_root=claude_dir.parent,
+        model=model,
+        client=client,
+        checkpointer=checkpointer,
+        launch=launch,
+    )
+    return StartRunResponse(run_id=run_id)
+
+
+@app.get("/api/runs/{run_id}", response_model=RunView)
+def read_run(run_id: str, redis_client: redis.Redis = Depends(get_redis)) -> RunView:
+    """Story 3.1b: the run's status list, read only from the Redis mirror."""
+    return get_run(redis_client, run_id)
 
 
 @app.get("/api/settings/current", response_model=CurrentConfiguration)

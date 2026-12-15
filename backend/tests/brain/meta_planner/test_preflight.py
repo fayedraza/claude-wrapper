@@ -1,5 +1,5 @@
 """Story 3.1a: Pre-Flight checklist derivation and decision application
-(`brain/meta_planner/preflight.py`), plus the two gateway endpoints."""
+(`brain/meta_planner/preflight.py`), plus the plan_id-based checklist and run-start endpoints (Story 3.1b)."""
 
 from pathlib import Path
 
@@ -15,7 +15,9 @@ from brain.meta_planner.preflight import (
     build_checklist,
 )
 from brain.settings_router.grants import add_grant, list_grants
-from gateway.main import app, get_claude_dir
+from engine.plan_store import save_plan
+from gateway.main import app, get_anthropic_client, get_checkpointer, get_claude_dir, get_run_launcher
+from langgraph.checkpoint.memory import InMemorySaver
 
 
 def _agent(node_id: str, nodes, project_root: Path, parent_id: str | None = None) -> AgentSpec:
@@ -243,18 +245,37 @@ def test_duplicate_decision_is_rejected(mixed_blueprint, claude_dir, project_roo
 
 
 @pytest.fixture
-def api_client(claude_dir: Path):
+def launched() -> list:
+    return []
+
+
+@pytest.fixture
+def api_client(claude_dir: Path, launched: list, make_fake_client):
+    # Run start is exercised here only for decision validation: the launcher
+    # records the dispatch instead of running it (see tests/engine/ for runs).
     app.dependency_overrides[get_claude_dir] = lambda: claude_dir
+    app.dependency_overrides[get_checkpointer] = lambda: InMemorySaver()
+    app.dependency_overrides[get_run_launcher] = lambda: launched.append
+    app.dependency_overrides[get_anthropic_client] = lambda: make_fake_client()
     try:
         yield TestClient(app)
     finally:
-        app.dependency_overrides.pop(get_claude_dir, None)
+        for dep in (get_claude_dir, get_checkpointer, get_run_launcher, get_anthropic_client):
+            app.dependency_overrides.pop(dep, None)
 
 
-def test_checklist_endpoint(api_client, mixed_blueprint, claude_dir) -> None:
+def _start_run(api_client, plan_id: str, decisions) -> object:
+    return api_client.post(
+        "/api/runs",
+        json={"plan_id": plan_id, "decisions": [d.model_dump() if hasattr(d, "model_dump") else d for d in decisions]},
+    )
+
+
+def test_checklist_endpoint(api_client, mixed_blueprint, claude_dir, fake_redis) -> None:
     add_grant(claude_dir, "file", "./backend/x.py")
+    plan_id = save_plan(fake_redis, mixed_blueprint)
 
-    response = api_client.post("/api/preflight/checklist", json=mixed_blueprint.model_dump())
+    response = api_client.post("/api/preflight/checklist", json={"plan_id": plan_id})
 
     assert response.status_code == 200
     groups = response.json()["agents"]
@@ -271,32 +292,52 @@ def test_checklist_endpoint(api_client, mixed_blueprint, claude_dir) -> None:
     }
 
 
-def test_approve_endpoint_returns_approved_plan(api_client, mixed_blueprint, claude_dir) -> None:
+def test_checklist_endpoint_ignores_a_browser_blueprint(api_client, mixed_blueprint) -> None:
+    # The checklist only works from the stored plan: a blueprint body is a 422.
+    response = api_client.post("/api/preflight/checklist", json=mixed_blueprint.model_dump())
+
+    assert response.status_code == 422
+
+
+def test_unknown_plan_is_404(api_client, mixed_blueprint, claude_dir) -> None:
+    checklist = api_client.post("/api/preflight/checklist", json={"plan_id": "nope"})
+    run = _start_run(api_client, "nope", [])
+
+    for response in (checklist, run):
+        assert response.status_code == 404
+        assert response.json()["error_code"] == "preflight.plan_not_found"
+
+
+def test_approve_endpoint_is_gone(api_client) -> None:
+    assert api_client.post("/api/preflight/approve", json={}).status_code == 404
+
+
+def test_run_start_applies_decisions_without_writing_grants(
+    api_client, mixed_blueprint, claude_dir, fake_redis, launched
+) -> None:
+    plan_id = save_plan(fake_redis, mixed_blueprint)
     decisions = _approve_all(mixed_blueprint, claude_dir, **{"main:code": False})
 
-    response = api_client.post(
-        "/api/preflight/approve",
-        json={"blueprint": mixed_blueprint.model_dump(), "decisions": [d.model_dump() for d in decisions]},
-    )
+    response = _start_run(api_client, plan_id, decisions)
 
     assert response.status_code == 200
-    body = response.json()
-    assert body["agents"][0]["flight_path"] == ["ctx", "gh"]
-    assert body["aggregate_estimated_tokens"] == sum(a["estimated_tokens"] for a in body["agents"])
+    assert len(launched) == 1
+    run = api_client.get(f"/api/runs/{response.json()['run_id']}").json()
+    assert [a["agent_id"] for a in run["agents"]] == ["main", "worker"]
+    assert all(a["status"] is None for a in run["agents"])
     # Per-run only: no grant was written.
     assert list_grants(claude_dir).grants == []
 
 
-def test_approve_endpoint_stale_key_is_400(api_client, mixed_blueprint, claude_dir) -> None:
+def test_run_start_stale_key_is_400(api_client, mixed_blueprint, claude_dir, fake_redis, launched) -> None:
+    plan_id = save_plan(fake_redis, mixed_blueprint)
     decisions = [*_approve_all(mixed_blueprint, claude_dir), PreflightDecision(agent_id="ghost", node_id="x", approved=True)]
 
-    response = api_client.post(
-        "/api/preflight/approve",
-        json={"blueprint": mixed_blueprint.model_dump(), "decisions": [d.model_dump() for d in decisions]},
-    )
+    response = _start_run(api_client, plan_id, decisions)
 
     assert response.status_code == 400
     assert response.json()["error_code"] == "preflight.invalid_decision"
+    assert launched == []
 
 
 # --- review follow-ups ------------------------------------------------------
@@ -394,37 +435,33 @@ def test_duplicate_ids_are_rejected(make_node, project_root, claude_dir, factory
 
 
 @pytest.mark.parametrize("factory", [_dup_agent_blueprint, _dup_node_blueprint])
-def test_gateway_duplicate_ids_is_400(api_client, make_node, project_root, factory) -> None:
-    blueprint = factory(make_node, project_root).model_dump()
+def test_gateway_duplicate_ids_is_400(api_client, make_node, project_root, factory, fake_redis) -> None:
+    plan_id = save_plan(fake_redis, factory(make_node, project_root))
 
-    checklist = api_client.post("/api/preflight/checklist", json=blueprint)
-    approve = api_client.post("/api/preflight/approve", json={"blueprint": blueprint, "decisions": []})
+    checklist = api_client.post("/api/preflight/checklist", json={"plan_id": plan_id})
+    run = _start_run(api_client, plan_id, [])
 
-    for response in (checklist, approve):
+    for response in (checklist, run):
         assert response.status_code == 400
         assert response.json()["error_code"] == "preflight.invalid_blueprint"
 
 
-def test_gateway_missing_decision_is_400(api_client, mixed_blueprint, claude_dir) -> None:
+def test_gateway_missing_decision_is_400(api_client, mixed_blueprint, claude_dir, fake_redis) -> None:
+    plan_id = save_plan(fake_redis, mixed_blueprint)
     decisions = _approve_all(mixed_blueprint, claude_dir)[1:]
 
-    response = api_client.post(
-        "/api/preflight/approve",
-        json={"blueprint": mixed_blueprint.model_dump(), "decisions": [d.model_dump() for d in decisions]},
-    )
+    response = _start_run(api_client, plan_id, decisions)
 
     assert response.status_code == 400
     assert response.json()["error_code"] == "preflight.invalid_decision"
 
 
-def test_gateway_duplicate_decision_is_400(api_client, mixed_blueprint, claude_dir) -> None:
+def test_gateway_duplicate_decision_is_400(api_client, mixed_blueprint, claude_dir, fake_redis) -> None:
+    plan_id = save_plan(fake_redis, mixed_blueprint)
     decisions = _approve_all(mixed_blueprint, claude_dir)
     decisions.append(decisions[0])
 
-    response = api_client.post(
-        "/api/preflight/approve",
-        json={"blueprint": mixed_blueprint.model_dump(), "decisions": [d.model_dump() for d in decisions]},
-    )
+    response = _start_run(api_client, plan_id, decisions)
 
     assert response.status_code == 400
     assert response.json()["error_code"] == "preflight.invalid_decision"

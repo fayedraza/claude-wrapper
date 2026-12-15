@@ -1,9 +1,10 @@
 import type { Page, Route } from '@playwright/test';
 import { test, expect, log } from '../support/merged-fixtures';
 
-// Story 3.1a: Pre-Flight checklist overlay. Decompose, checklist, and approve
-// are all intercepted with page.route() -- no real Claude call is made and
-// nothing reaches the backend's grant store.
+// Story 3.1a: Pre-Flight checklist overlay. Decompose, checklist, run start,
+// and run status are all intercepted with page.route() -- no real Claude call
+// is made and nothing reaches the backend's grant store. Story 3.1b: the
+// checklist and run start send only the stored plan's `plan_id`.
 
 function agent(node_id: string, parent_id: string | null, responsibility: string, nodes: unknown[], flight_path: string[], tokens: number) {
   return {
@@ -35,6 +36,7 @@ function node(node_id: string, source: string, source_ref: string | null) {
 }
 
 const blueprint = {
+  plan_id: 'plan-1',
   intent: 'add OAuth2 login',
   agents: [
     agent(
@@ -79,17 +81,28 @@ const checklist = {
   ],
 };
 
-// The approved plan the mocked backend returns: `code` rejected on the orchestrator.
-const approvedPlan = {
-  ...blueprint,
-  agents: [
-    agent('main-orchestrator', null, 'Coordinate the auth rollout', [node('secrets', 'local_docs', 'config/.env')], ['secrets'], 500),
-    blueprint.agents[1],
-    blueprint.agents[2],
-  ],
-  aggregate_estimated_tokens: 2000,
-  aggregate_estimated_duration_seconds: 8,
-  aggregate_estimated_cost_usd: 0.004,
+// The run the mocked backend reports after Approve & Run: already finished,
+// so the run view stops polling straight away (polling is covered in run.spec.ts).
+const finishedRun = {
+  run_id: 'run-1',
+  plan_id: 'plan-1',
+  intent: 'add OAuth2 login',
+  model: 'claude-opus-5-5',
+  status: 'completed',
+  created_at: '2026-12-15T10:00:00Z',
+  finished_at: '2026-12-15T10:00:05Z',
+  agents: blueprint.agents.map((a) => ({
+    agent_id: a.node_id,
+    responsibility: a.responsibility,
+    depends_on: [],
+    status: 'completed',
+    result: `${a.node_id} result`,
+    error: null,
+    input_tokens: 10,
+    output_tokens: 5,
+    started_at: '2026-12-15T10:00:00Z',
+    finished_at: '2026-12-15T10:00:02Z',
+  })),
 };
 
 // Tests that deliberately return 4xx/5xx opt out of the network-error monitor.
@@ -101,7 +114,7 @@ interface OpenOptions {
   approveBodies?: unknown[];
   plan?: unknown;
   list?: unknown;
-  /** Custom approve handler; defaults to recording the body and returning `approvedPlan`. */
+  /** Custom run-start handler; defaults to recording the body and returning a run id. */
   onApprove?: (route: Route) => Promise<void>;
   /** Custom checklist handler; defaults to returning `list`. */
   onChecklist?: (route: Route) => Promise<void>;
@@ -119,10 +132,11 @@ async function openChecklist(page: Page, approveBodiesOrOptions: unknown[] | Ope
   await page.route('**/api/preflight/checklist', (route: Route) =>
     options.onChecklist ? options.onChecklist(route) : route.fulfill(json(list)),
   );
-  await page.route('**/api/preflight/approve', (route: Route) => {
+  await page.route('**/api/runs', (route: Route) => {
     approveBodies.push(route.request().postDataJSON());
-    return options.onApprove ? options.onApprove(route) : route.fulfill(json(approvedPlan));
+    return options.onApprove ? options.onApprove(route) : route.fulfill(json({ run_id: 'run-1' }));
   });
+  await page.route('**/api/runs/*', (route: Route) => route.fulfill(json(finishedRun)));
 
   await page.goto('/');
   await page.getByLabel('Describe the task you want to get done').fill('add OAuth2 login');
@@ -155,7 +169,7 @@ test.describe('Pre-Flight checklist', () => {
     await expect(plainRow.getByText('Sensitive', { exact: false })).toHaveCount(0);
   });
 
-  test('[P0] unchecking an item then Approve & Run sends every decision and shows the approved plan', async ({ page }) => {
+  test('[P0] unchecking an item then Approve & Run sends every decision and starts the run', async ({ page }) => {
     const approveBodies: unknown[] = [];
     const dialog = await openChecklist(page, approveBodies);
 
@@ -167,24 +181,25 @@ test.describe('Pre-Flight checklist', () => {
 
     await expect(page.getByRole('dialog')).toHaveCount(0);
     expect(approveBodies).toHaveLength(1);
-    const body = approveBodies[0] as { blueprint: { intent: string }; decisions: unknown[] };
-    expect(body.blueprint.intent).toBe('add OAuth2 login');
+    const body = approveBodies[0] as { plan_id: string; blueprint?: unknown; decisions: unknown[] };
+    expect(body.plan_id).toBe('plan-1');
+    expect(body.blueprint).toBeUndefined();
     expect(body.decisions).toEqual([
       { agent_id: 'main-orchestrator', node_id: 'code', approved: false },
       { agent_id: 'main-orchestrator', node_id: 'secrets', approved: false },
       { agent_id: 'auth-worker', node_id: 'gh', approved: true },
     ]);
 
-    await expect(page.getByRole('heading', { name: 'Approved plan' })).toBeVisible();
-    await expect(page.getByRole('heading', { name: 'Approved plan' })).toBeFocused();
-    await expect(page.getByText('Starting the run comes next', { exact: false })).toBeVisible();
-    await expect(page.getByText('2,000 tokens')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Run', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Run', exact: true })).toBeFocused();
+    await expect(page.getByText('claude-opus-5-5')).toBeVisible();
     await expect(page.getByRole('button', { name: 'Review access', exact: true })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Review access again' })).toHaveCount(0);
 
-    await log.step('Resubmitting an intent clears the approved plan');
+    await log.step('Resubmitting an intent clears the run view');
     await page.getByRole('button', { name: 'Decompose task' }).click();
     await expect(page.getByRole('button', { name: 'Review access', exact: true })).toBeVisible();
-    await expect(page.getByRole('heading', { name: 'Approved plan' })).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: 'Run', exact: true })).toHaveCount(0);
   });
 
   test('[P1] Reject all unchecks every box and still allows Approve & Run', async ({ page }) => {
@@ -200,7 +215,7 @@ test.describe('Pre-Flight checklist', () => {
     const approve = dialog.getByRole('button', { name: 'Approve & Run' });
     await expect(approve).toBeEnabled();
     await approve.click();
-    await expect(page.getByRole('heading', { name: 'Approved plan' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Run', exact: true })).toBeVisible();
     const body = approveBodies[0] as { decisions: { approved: boolean }[] };
     expect(body.decisions.every((d) => !d.approved)).toBe(true);
   });
@@ -242,7 +257,7 @@ test.describe('Pre-Flight checklist', () => {
     await expect(close).toBeFocused();
   });
 
-  test('[P0] a 400 from approve shows the backend message and keeps the dialog open', SKIP_NETWORK_MONITORING, async ({ page }) => {
+  test('[P0] a 400 from run start shows the backend message and keeps the dialog open', SKIP_NETWORK_MONITORING, async ({ page }) => {
     const dialog = await openChecklist(page, {
       onApprove: (route) =>
         route.fulfill({
@@ -260,7 +275,7 @@ test.describe('Pre-Flight checklist', () => {
 
     await expect(dialog.getByRole('alert')).toHaveText("Unknown agent 'ghost'");
     await expect(dialog).toBeVisible();
-    await expect(page.getByRole('heading', { name: 'Approved plan' })).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: 'Run', exact: true })).toHaveCount(0);
     await expect(dialog.getByRole('button', { name: 'Approve & Run' })).toBeEnabled();
   });
 
@@ -328,37 +343,42 @@ test.describe('Pre-Flight checklist', () => {
     await expect(mainBox).not.toBeChecked();
     await expect(workerBox).toBeChecked();
     await dialog.getByRole('button', { name: 'Approve & Run' }).click();
-    await expect(page.getByRole('heading', { name: 'Approved plan' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Run', exact: true })).toBeVisible();
     expect((approveBodies[0] as { decisions: unknown[] }).decisions).toEqual([
       { agent_id: 'main-orchestrator', node_id: 'code', approved: false },
       { agent_id: 'auth-worker', node_id: 'code', approved: true },
     ]);
   });
 
-  test('[P1] Review access again reopens the checklist and re-approving replaces the plan', async ({ page }) => {
-    const approveBodies: unknown[] = [];
-    const secondPlan = { ...approvedPlan, aggregate_estimated_tokens: 1234 };
+  test('[P1] the checklist is requested by plan_id only', async ({ page }) => {
+    const checklistBodies: unknown[] = [];
+    await openChecklist(page, {
+      onChecklist: (route) => {
+        checklistBodies.push(route.request().postDataJSON());
+        return route.fulfill(json(checklist));
+      },
+    });
+
+    expect(checklistBodies.length).toBeGreaterThanOrEqual(1);
+    for (const body of checklistBodies) expect(body).toEqual({ plan_id: 'plan-1' });
+  });
+
+  test('[P0] an expired plan shows the backend message', SKIP_NETWORK_MONITORING, async ({ page }) => {
     const dialog = await openChecklist(page, {
-      approveBodies,
-      onApprove: (route) => route.fulfill(json(approveBodies.length === 1 ? approvedPlan : secondPlan)),
+      onApprove: (route) =>
+        route.fulfill({
+          status: 404,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            error_code: 'preflight.plan_not_found',
+            message: "Plan 'plan-1' was not found or has expired. Plan the task again.",
+            node_id: null,
+          }),
+        }),
     });
 
     await dialog.getByRole('button', { name: 'Approve & Run' }).click();
-    await expect(page.getByText('2,000 tokens')).toBeVisible();
 
-    await log.step('Reopen for the same proposed plan and revise');
-    await page.getByRole('button', { name: 'Review access again' }).click();
-    const reopened = page.getByRole('dialog', { name: 'Review access before this run starts' });
-    await expect(reopened.getByRole('checkbox', { name: /github_bridge/ })).toBeVisible();
-    await reopened.getByRole('checkbox', { name: /github_bridge/ }).check();
-    await reopened.getByRole('button', { name: 'Approve & Run' }).click();
-
-    await expect(page.getByRole('dialog')).toHaveCount(0);
-    await expect(page.getByText('1,234 tokens')).toBeVisible();
-    await expect(page.getByText('2,000 tokens')).toHaveCount(0);
-    // The reopened checklist is for the original plan, so every item is listed again.
-    const second = approveBodies[1] as { blueprint: { aggregate_estimated_tokens: number }; decisions: unknown[] };
-    expect(second.blueprint.aggregate_estimated_tokens).toBe(2500);
-    expect(second.decisions).toHaveLength(3);
+    await expect(dialog.getByRole('alert')).toHaveText("Plan 'plan-1' was not found or has expired. Plan the task again.");
   });
 });

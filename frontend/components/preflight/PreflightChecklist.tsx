@@ -1,15 +1,15 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { isAbortError } from "@/lib/api-fetch";
-import type { DagBlueprint } from "@/lib/meta-planner-api";
+import type { PlannedBlueprint } from "@/lib/meta-planner-api";
 import {
-  approvePreflight,
   getPreflightChecklist,
   type PreflightChecklist as PreflightChecklistData,
   type PreflightItem,
 } from "@/lib/preflight-api";
+import { startRun } from "@/lib/runs-api";
 
 type ChecklistState =
   | { phase: "loading" }
@@ -17,10 +17,14 @@ type ChecklistState =
   | { phase: "loaded"; checklist: PreflightChecklistData };
 
 interface PreflightChecklistProps {
-  blueprint: DagBlueprint;
+  /** The stored plan: the checklist and run start send only its `plan_id`. */
+  blueprint: PlannedBlueprint;
   onClose: () => void;
-  /** Called with the approved plan (rejected nodes removed, estimates recomputed). */
-  onApproved: (approved: DagBlueprint) => void;
+  /** Called with the new run's id once Approve & Run has started it. */
+  onStarted: (runId: string) => void;
+  /** Told when a run start begins and ends, so the page can block a new
+   * intent meanwhile (a run must never start invisibly). */
+  onStartingChange?: (starting: boolean) => void;
 }
 
 const DIALOG_HEADING_ID = "preflight-checklist-heading";
@@ -53,14 +57,20 @@ function sensitiveNote(item: PreflightItem): string | null {
  * approved, unchecked means rejected, so every item always has a decision.
  * Items matching a saved grant start checked; everything else starts
  * unchecked. Decisions apply to this run only -- nothing is written to
- * `.claude/`, and nothing starts running here.
+ * `.claude/`. Approve & Run (Story 3.1b) sends the decisions with the
+ * stored plan's id and starts the run.
  *
  * Dialog chrome mirrors `PermissionManagerDrawer` (focus trap, Escape,
  * backdrop close, focus restore), as a centered panel instead of a
  * right-docked one. Rendered only while open, so every opening starts from
  * a fresh checklist fetch; unmounting restores focus to the opener.
  */
-export default function PreflightChecklist({ blueprint, onClose, onApproved }: PreflightChecklistProps) {
+export default function PreflightChecklist({
+  blueprint,
+  onClose,
+  onStarted,
+  onStartingChange,
+}: PreflightChecklistProps) {
   const [checklistState, setChecklistState] = useState<ChecklistState>({ phase: "loading" });
   const [approved, setApproved] = useState<Set<string>>(new Set());
   const [submitting, setSubmitting] = useState(false);
@@ -70,15 +80,20 @@ export default function PreflightChecklist({ blueprint, onClose, onApproved }: P
 
   const dialogRef = useRef<HTMLDivElement>(null);
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
   // Set synchronously on the first Approve click, so a second click landing
-  // before the disabled re-render can't send a second approve request.
+  // before the disabled re-render can't start a second run.
   const submittingRef = useRef(false);
+
+  // While a run is starting, closing is blocked: the start request is never
+  // aborted, and its run_id must reach the page.
+  const requestClose = useCallback(() => {
+    if (!submittingRef.current) onClose();
+  }, [onClose]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
-        onClose();
+        requestClose();
         return;
       }
       if (event.key !== "Tab") return;
@@ -107,7 +122,7 @@ export default function PreflightChecklist({ blueprint, onClose, onApproved }: P
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
+  }, [requestClose]);
 
   useEffect(() => {
     previouslyFocusedRef.current = document.activeElement as HTMLElement | null;
@@ -117,16 +132,15 @@ export default function PreflightChecklist({ blueprint, onClose, onApproved }: P
     return () => {
       window.cancelAnimationFrame(frame);
       const opener = previouslyFocusedRef.current;
-      // Skip if the opener left the page (e.g. replaced by the approved plan).
+      // Skip if the opener left the page (e.g. replaced by the run view).
       if (opener?.isConnected) opener.focus();
     };
   }, []);
 
   useEffect(() => {
     const controller = new AbortController();
-    abortRef.current = controller;
 
-    getPreflightChecklist(blueprint, controller.signal)
+    getPreflightChecklist(blueprint.plan_id, controller.signal)
       .then((checklist) => {
         if (controller.signal.aborted) return;
         setApproved(
@@ -142,9 +156,9 @@ export default function PreflightChecklist({ blueprint, onClose, onApproved }: P
         });
       });
 
-    // Closing (or a new blueprint) drops any in-flight checklist/approve call.
+    // Closing (or a new plan) drops any in-flight checklist/start call.
     return () => controller.abort();
-  }, [blueprint, loadAttempt]);
+  }, [blueprint.plan_id, loadAttempt]);
 
   const groups = checklistState.phase === "loaded" ? checklistState.checklist.agents : [];
   const allItems = groups.flatMap((group) => group.items);
@@ -166,29 +180,34 @@ export default function PreflightChecklist({ blueprint, onClose, onApproved }: P
   }
 
   async function handleApprove() {
-    const controller = abortRef.current;
-    if (!controller || checklistState.phase !== "loaded" || submittingRef.current) return;
+    if (checklistState.phase !== "loaded" || submittingRef.current) return;
     submittingRef.current = true;
     setSubmitting(true);
     setSubmitError(null);
+    onStartingChange?.(true);
+    let started = false;
     try {
-      const result = await approvePreflight(
-        blueprint,
+      // Deliberately no abort signal: once sent, the start is seen through.
+      const runId = await startRun(
+        blueprint.plan_id,
         allItems.map((item) => ({
           agent_id: item.agent_id,
           node_id: item.node_id,
           approved: approved.has(itemKey(item)),
-        })),
-        controller.signal
+        }))
       );
-      if (controller.signal.aborted) return;
-      onApproved(result);
-    } catch (error) {
-      if (isAbortError(error) || controller.signal.aborted) return;
-      setSubmitError(error instanceof Error ? error.message : "Approving access failed.");
-    } finally {
+      started = true;
       submittingRef.current = false;
-      if (!controller.signal.aborted) setSubmitting(false);
+      onStartingChange?.(false);
+      onStarted(runId);
+    } catch (error) {
+      setSubmitError(error instanceof Error ? error.message : "Starting the run failed.");
+    } finally {
+      if (!started) {
+        submittingRef.current = false;
+        onStartingChange?.(false);
+        setSubmitting(false);
+      }
     }
   }
 
@@ -198,7 +217,7 @@ export default function PreflightChecklist({ blueprint, onClose, onApproved }: P
         type="button"
         aria-label="Close access review"
         tabIndex={-1}
-        onClick={onClose}
+        onClick={requestClose}
         className="fixed inset-0 bg-text1/32 dark:bg-black/50"
       />
 
@@ -224,8 +243,9 @@ export default function PreflightChecklist({ blueprint, onClose, onApproved }: P
             <button
               type="button"
               aria-label="Close access review"
-              onClick={onClose}
-              className="flex h-[30px] w-[30px] flex-shrink-0 items-center justify-center rounded-sm border border-black/10 bg-bg text-text2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 dark:border-white/10 dark:bg-bg-dark dark:text-text2-dark"
+              onClick={requestClose}
+              aria-disabled={submitting}
+              className="flex h-[30px] aria-disabled:opacity-50 w-[30px] flex-shrink-0 items-center justify-center rounded-sm border border-black/10 bg-bg text-text2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 dark:border-white/10 dark:bg-bg-dark dark:text-text2-dark"
             >
               &times;
             </button>
@@ -361,7 +381,7 @@ export default function PreflightChecklist({ blueprint, onClose, onApproved }: P
               disabled={checklistState.phase !== "loaded" || submitting}
               className="rounded-md bg-accent px-space-4 py-space-2 text-small font-semibold text-white shadow-[0_2px_8px_rgba(45,156,219,.28)] transition-transform active:scale-[0.98] focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:opacity-50"
             >
-              {submitting ? "Approving…" : "Approve & Run"}
+              {submitting ? "Starting…" : "Approve & Run"}
             </button>
           </div>
         </div>

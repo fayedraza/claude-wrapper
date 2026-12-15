@@ -26,15 +26,16 @@ from pathlib import Path
 
 import anthropic
 
+from brain.claude_model import DEFAULT_MODEL
 from brain.settings_router.router import sanitize_slug
 
 from .flight_path import select_flight_path
 from .models import AgentSpec, DagBlueprint, Node
 from .secret_files import is_secret_path
 
-MODEL = "claude-opus-5"
-# Opus 5's thinking is on by default and counts against max_tokens, and each
-# agent now carries its own `nodes` list -- 8000 truncated real responses
+# The model is whatever the user has configured (`brain.claude_model`); on
+# models where thinking is on by default it counts against max_tokens, and
+# each agent carries its own `nodes` list -- 8000 truncated real responses
 # into an unparseable 502. 16000 is the safe ceiling for a non-streaming
 # `messages.parse` call; going higher requires switching to streaming.
 MAX_TOKENS = 16000
@@ -286,7 +287,7 @@ def _check_acyclic(agents: list[AgentSpec]) -> None:
                 stack.append((dep, 0))
 
 
-def decompose_task(intent: str, project_root: Path, client: anthropic.Anthropic) -> DagBlueprint:
+def decompose_task(intent: str, project_root: Path, client: anthropic.Anthropic, *, model: str = DEFAULT_MODEL) -> DagBlueprint:
     """Decompose a developer intent into a `DagBlueprint`. Read-only,
     preview-only: no `.claude/` write, no checkpoint store, nothing executes
     (Boundaries).
@@ -307,7 +308,7 @@ def decompose_task(intent: str, project_root: Path, client: anthropic.Anthropic)
 
     try:
         response = client.messages.parse(
-            model=MODEL,
+            model=model,
             max_tokens=MAX_TOKENS,
             system=SYSTEM_PROMPT,
             messages=[{"role": "user", "content": user_content}],

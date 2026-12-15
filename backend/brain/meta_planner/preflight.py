@@ -103,6 +103,13 @@ def _item_kind_and_target(node: Node) -> tuple[PreflightItemKind, str] | None:
     return None
 
 
+def checklist_item(node: Node) -> tuple[PreflightItemKind, str] | None:
+    """Public form of the item rule: `(kind, target)` when `node` is a
+    checklist item, else `None`. Used by the Engine to pick an agent's
+    approved file and MCP nodes."""
+    return _item_kind_and_target(node)
+
+
 def _normalize_file_target(project_root: Path, target: str) -> str:
     """Lexically normalize a file path against the project root, so
     `./backend/x.py` and `backend/x.py` compare equal. An absolute path is

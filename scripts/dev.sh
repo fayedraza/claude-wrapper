@@ -94,12 +94,12 @@ EOF
 
 start_redis() {
   if ! command -v docker >/dev/null 2>&1; then
-    echo "docker not found -- skipping Redis (not required by any current feature yet)."
+    echo "warning: docker not found, so Redis was not started and planning or starting a run will fail until Redis is reachable at REDIS_URL." >&2
     return 0
   fi
   echo "Starting Redis via docker compose..."
   if ! (cd "$REPO_ROOT" && docker compose up -d redis) >"$LOG_DIR/redis.log" 2>&1; then
-    echo "warning: could not start Redis -- continuing without it (see $LOG_DIR/redis.log)." >&2
+    echo "warning: could not start Redis, so planning or starting a run will fail until it is up (see $LOG_DIR/redis.log)." >&2
   fi
 }
 

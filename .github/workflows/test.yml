@@ -81,6 +81,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
+    # Story 3.1b: Redis for the Engine integration test (plan store, run
+    # mirror, langgraph-checkpoint-redis). Unit tests use in-memory fakes.
+    services:
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    env:
+      REDIS_URL: redis://localhost:6379/0
+
     steps:
       - uses: actions/checkout@v4
 
@@ -97,6 +113,10 @@ jobs:
       - name: Run pytest
         working-directory: backend
         run: uv run pytest -v --cov=. --cov-report=term-missing
+
+      - name: Run integration tests (real Redis)
+        working-directory: backend
+        run: uv run pytest -q -m integration
 
   # E2E/API test — the root Playwright suite. playwright.config.ts's
   # webServer array starts both the frontend dev server and the backend

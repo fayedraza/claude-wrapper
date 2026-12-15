@@ -1,9 +1,142 @@
 """Shared pytest fixtures for the backend test suite."""
 
+import threading
+
 import pytest
+import redis
 from fastapi.testclient import TestClient
 
-from gateway.main import app
+from gateway.main import app, get_redis
+
+
+class _FakePipeline:
+    """Buffers commands until `execute()`. `watch()` switches to immediate
+    mode (like redis-py) until `multi()`; the fake never reports a conflict."""
+
+    def __init__(self, owner: "FakeRedis") -> None:
+        self._owner = owner
+        self._queue: list[tuple[str, tuple, dict]] = []
+        self._immediate = False
+
+    def __enter__(self) -> "_FakePipeline":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._queue.clear()
+
+    def watch(self, *keys: str) -> None:
+        self._owner._check()
+        self._immediate = True
+
+    def unwatch(self) -> None:
+        self._immediate = False
+
+    def multi(self) -> None:
+        self._immediate = False
+
+    def __getattr__(self, name: str):
+        method = getattr(self._owner, name)
+
+        def call(*args, **kwargs):
+            if self._immediate:
+                return method(*args, **kwargs)
+            self._queue.append((name, args, kwargs))
+            return self
+
+        return call
+
+    def execute(self) -> list:
+        self._owner._check()
+        queued, self._queue = self._queue, []
+        return [getattr(self._owner, name)(*args, **kwargs) for name, args, kwargs in queued]
+
+
+class FakeRedis:
+    """Dict-backed stand-in for the `redis.Redis` calls the Engine makes.
+    `down=True` makes every call raise a connection error, like an
+    unreachable server."""
+
+    def __init__(self, down: bool = False) -> None:
+        self.down = down
+        self.strings: dict[str, str] = {}
+        self.ttls: dict[str, int] = {}
+        self.hashes: dict[str, dict[str, str]] = {}
+        self._lock = threading.RLock()
+
+    def _check(self) -> None:
+        if self.down:
+            raise redis.exceptions.ConnectionError("Error 61 connecting to localhost:6379. Connection refused.")
+
+    def ping(self) -> bool:
+        self._check()
+        return True
+
+    def set(self, key: str, value: str, ex: int | None = None, nx: bool = False) -> bool | None:
+        self._check()
+        with self._lock:
+            if nx and key in self.strings:
+                return None
+            self.strings[key] = value
+            if ex is not None:
+                self.ttls[key] = ex
+        return True
+
+    def get(self, key: str) -> str | None:
+        self._check()
+        return self.strings.get(key)
+
+    def delete(self, *keys: str) -> int:
+        self._check()
+        with self._lock:
+            removed = 0
+            for key in keys:
+                removed += int(self.strings.pop(key, None) is not None or self.hashes.pop(key, None) is not None)
+                self.ttls.pop(key, None)
+        return removed
+
+    def expire(self, key: str, seconds: int) -> bool:
+        self._check()
+        with self._lock:
+            self.ttls[key] = seconds
+        return True
+
+    def hset(self, key: str, mapping: dict[str, str]) -> int:
+        self._check()
+        with self._lock:
+            self.hashes.setdefault(key, {}).update(mapping)
+        return len(mapping)
+
+    def hget(self, key: str, field: str) -> str | None:
+        self._check()
+        with self._lock:
+            return self.hashes.get(key, {}).get(field)
+
+    def hgetall(self, key: str) -> dict[str, str]:
+        self._check()
+        with self._lock:
+            return dict(self.hashes.get(key, {}))
+
+    def pipeline(self, transaction: bool = True) -> _FakePipeline:
+        return _FakePipeline(self)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_claude_config(tmp_path_factory, monkeypatch) -> None:
+    """Keep the developer's own ANTHROPIC_MODEL / ~/.claude/settings.json
+    out of every test's model resolution."""
+    monkeypatch.delenv("ANTHROPIC_MODEL", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+
+
+@pytest.fixture(autouse=True)
+def fake_redis() -> FakeRedis:
+    """Every gateway test gets an in-memory Redis instead of a real one."""
+    fake = FakeRedis()
+    app.dependency_overrides[get_redis] = lambda: fake
+    try:
+        yield fake
+    finally:
+        app.dependency_overrides.pop(get_redis, None)
 
 
 @pytest.fixture
