@@ -89,6 +89,12 @@ graph TD
 - **Prevents:** the Engine team building on LangGraph's opaque native checkpointer while the Gateway team assumes flat, directly-addressable per-node keys (or vice versa) — two incompatible Redis data models sharing one store, where either FR-17 Undo replay breaks or the live-status read path has no data source.
 - **Rule:** LangGraph's native Redis checkpointer (`langgraph-checkpoint-redis`) is the **sole source of truth** for replay/undo — full graph state, opaque-serialized per checkpoint, keyed by `thread_id`/checkpoint id. On every write, node-level live fields (`status`, `telemetry`, `live_stream`) are **additionally mirrored** to a flat, directly-addressable key (example shape: `node:<run_id>:<node_id>`) purely for cheap reads. The Gateway reads **only the mirror**, never the checkpoint blob, for WS/SSE streaming (FR-13–FR-15) — it never re-implements LangGraph's deserialization. Persistence mode: AOF with `appendfsync everysec` (not RDB-only, not `always`) — accepts a sub-second data-loss window on an unclean crash as the stated residual risk, in exchange for not serializing every write to disk.
 
+### AD-11 — Saved runs are exported snapshots, never a second live store
+
+- **Binds:** FR-31, FR-32, AD-9
+- **Prevents:** live run state split between Redis and files; a run shared from another machine being able to execute code or carry its author's approvals.
+- **Rule:** while a run is active, Redis (AD-9) is the only place its state is read or written. A saved run is written from the mirror in this app's own versioned schema, never as LangGraph checkpoint data, which is tied to its library version and unsafe to load from someone else. Resuming always provisions a new run in Redis with finished agents' results pre-filled, after a fresh Pre-Flight approval. (AD-10 is reserved by the draft Epic 4 change proposal.)
+
 ## Consistency Conventions
 
 | Concern | Convention |
@@ -189,6 +195,7 @@ claude-wrapper/
 | Post-Run Audit (FR-19–FR-22) | `frontend/app/` (audit view), `backend/engine/checkpoint/` | AD-2, AD-9, Data/formats convention |
 | Dynamic Tools (FR-23–FR-25) | `backend/dynamic_tools/` | AD-6, AD-8 (closed node graph) |
 | Usage Telemetry (FR-26) | `backend/telemetry/`, `telemetry-collector/` | AD-4 |
+| Resume & Share Runs (FR-31–FR-32) | `backend/engine/`, `frontend/app/` (run list), `claude-wrapper-output/` in the user's project | AD-9, AD-11 |
 
 ## Deferred
 
