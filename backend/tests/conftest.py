@@ -18,6 +18,7 @@ class _FakePipeline:
         self._owner = owner
         self._queue: list[tuple[str, tuple, dict]] = []
         self._immediate = False
+        self._watching = False
 
     def __enter__(self) -> "_FakePipeline":
         return self
@@ -27,7 +28,7 @@ class _FakePipeline:
 
     def watch(self, *keys: str) -> None:
         self._owner._check()
-        self._immediate = True
+        self._immediate = self._watching = True
 
     def unwatch(self) -> None:
         self._immediate = False
@@ -49,7 +50,13 @@ class _FakePipeline:
     def execute(self) -> list:
         self._owner._check()
         queued, self._queue = self._queue, []
-        return [getattr(self._owner, name)(*args, **kwargs) for name, args, kwargs in queued]
+        results = [getattr(self._owner, name)(*args, **kwargs) for name, args, kwargs in queued]
+        watching, self._watching = self._watching, False
+        if watching and self._owner.lost_replies:
+            # Applied, but the reply never arrived: redis-py reports a conflict.
+            self._owner.lost_replies -= 1
+            raise redis.exceptions.WatchError("connection lost while watching")
+        return results
 
 
 class _FakePubSub:
@@ -89,6 +96,8 @@ class FakeRedis:
         self.hashes: dict[str, dict[str, str]] = {}
         self._lock = threading.RLock()
         self.subscribers: list[_FakePubSub] = []
+        # How many upcoming watched transactions are applied but lose their reply.
+        self.lost_replies = 0
         # True makes announcements fail while ordinary writes still work.
         self.publish_fails = False
 

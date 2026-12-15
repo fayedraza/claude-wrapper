@@ -42,6 +42,10 @@ class RunAgentView(BaseModel):
     error: str | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
+    # Spent on work that was stopped and discarded; never part of the totals
+    # above. Output is a lower bound when the reply was cut short.
+    cancelled_input_tokens: int | None = None
+    cancelled_output_tokens: int | None = None
     started_at: str | None = None
     finished_at: str | None = None
 

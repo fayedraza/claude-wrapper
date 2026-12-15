@@ -208,6 +208,9 @@ const row = (page: Page, id: string) => page.getByTestId(`run-agent-${id}`);
 // Scoped to the run view: Next.js has its own (empty) route-announcer alert.
 const runAlert = (page: Page) => page.getByRole('region', { name: 'Run' }).getByRole('alert');
 
+// Tests that deliberately return 5xx opt out of the network-error monitor.
+const SKIP_NETWORK_MONITORING = { annotation: [{ type: 'skipNetworkMonitoring' }] };
+
 const summary = (page: Page, id: string) => row(page, id).getByTestId('agent-summary');
 
 const allDone = view({ main: 'completed', 'api-worker': 'completed', 'docs-worker': 'completed' }, 'completed');
@@ -301,6 +304,89 @@ test.describe('Live task list', () => {
 
     await live.send(view({ main: 'executing', 'docs-worker': 'executing' }, 'executing'));
     await expect(page.getByText('? Question')).toHaveCount(0);
+  });
+
+  test('[P0] stopping one agent, by keyboard, cancels what depends on it', async ({ page }) => {
+    const live = await startRun(page, view({ main: 'executing', 'docs-worker': 'executing' }, 'executing'));
+    const posts: string[] = [];
+    await page.route('**/api/runs/run-1/agents/*/stop', (route: Route) => {
+      posts.push(new URL(route.request().url()).pathname);
+      return route.fulfill(json({}));
+    });
+
+    await page.getByRole('button', { name: 'Stop main', exact: true }).focus();
+    await page.keyboard.press('Enter');
+    const stopping = page.getByRole('button', { name: 'Stopping main' });
+    await expect(stopping).toHaveText('Stopping…');
+    // A second press does nothing.
+    await page.keyboard.press('Enter');
+
+    await live.send(
+      view({ main: 'cancelled', 'api-worker': 'cancelled', 'docs-worker': 'executing' }, 'executing', {
+        main: { error: 'Stopped by you', cancelled_input_tokens: 1200, cancelled_output_tokens: 34 },
+        'api-worker': { error: 'Not run because you stopped main.' },
+      }),
+    );
+    await expect(summary(page, 'main')).toHaveText('Stopped by you');
+    await expect(row(page, 'main').getByText('at least 1,234 tokens cancelled')).toBeVisible();
+    await expect(summary(page, 'api-worker')).toHaveText('Not run because you stopped main.');
+    await expect(row(page, 'main').getByRole('button', { name: /^Stop/ })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'View graph for main' })).toBeFocused();
+    await expect(page.getByRole('button', { name: 'Stop docs-worker' })).toBeVisible();
+    expect(posts).toEqual(['/api/runs/run-1/agents/main/stop']);
+  });
+
+  test('[P0] Stop run ends everything', async ({ page }) => {
+    const live = await startRun(page, view({ main: 'completed', 'docs-worker': 'executing' }, 'executing'));
+    let posts = 0;
+    await page.route('**/api/runs/run-1/stop', (route: Route) => {
+      posts += 1;
+      return route.fulfill(json({}));
+    });
+    // Finished agents have nothing to stop; one that hasn't started does.
+    await expect(row(page, 'main').getByText('Finished, nothing to stop')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Stop main', exact: true })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Stop api-worker' })).toBeVisible();
+
+    await page.getByRole('button', { name: 'Stop run' }).click();
+    await expect(page.getByRole('button', { name: 'Stopping run…' })).toBeVisible();
+    await live.send(view({ main: 'completed', 'api-worker': 'cancelled', 'docs-worker': 'cancelled' }, 'cancelled'), { end: true });
+
+    await expect(page.getByText('Run finished: 1 completed, 0 failed, 2 cancelled.')).toBeFocused();
+    await expect(page.getByRole('button', { name: /^Stop/ })).toHaveCount(0);
+    expect(posts).toBe(1);
+  });
+
+  test('[P1] focus survives a Stop button going away without being pressed', async ({ page }) => {
+    const live = await startRun(page, view({ main: 'executing' }, 'executing'));
+
+    await page.getByRole('button', { name: 'Stop main', exact: true }).focus();
+    await live.send(view({ main: 'completed', 'docs-worker': 'executing' }, 'executing'));
+    await expect(page.getByRole('button', { name: 'View graph for main' })).toBeFocused();
+
+    await page.getByRole('button', { name: 'Stop run' }).focus();
+    await live.send(allDone, { end: true });
+    await expect(page.getByText('Run finished: 3 completed, 0 failed, 0 cancelled.')).toBeFocused();
+  });
+
+  test('[P0] a stop that fails says so and can be pressed again', SKIP_NETWORK_MONITORING, async ({ page }) => {
+    await startRun(page, view({ main: 'executing' }, 'executing'));
+    await page.route('**/stop', (route: Route) =>
+      route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        body: JSON.stringify({ error_code: 'runs.store_unavailable', message: 'Redis is not reachable.', node_id: null }),
+      }),
+    );
+
+    await page.getByRole('button', { name: 'Stop main', exact: true }).click();
+    await expect(row(page, 'main').getByRole('alert')).toHaveText('Not stopped. Redis is not reachable.');
+    await expect(row(page, 'main')).toHaveAttribute('data-status', 'executing');
+    await expect(page.getByRole('button', { name: 'Stop main', exact: true })).toBeEnabled();
+
+    await page.getByRole('button', { name: 'Stop run' }).click();
+    await expect(page.getByText('Run not stopped. Redis is not reachable.')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Stop run' })).toBeEnabled();
   });
 
   test('[P1] a new intent closes the live updates', async ({ page }) => {

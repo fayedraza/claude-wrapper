@@ -72,12 +72,14 @@ from brain.settings_router.models import (
 )
 from brain.settings_router.router import SettingsPathError, classify_request
 from brain.settings_router.summary import get_current_configuration
+from engine.agent_call import AgentClientFactory
 from engine.errors import PlanNotFoundError, RunCorruptError, RunNotFoundError, StoreUnavailableError
 from engine.models import PlannedBlueprint, RunView, StartRunRequest, StartRunResponse
 from engine.plan_store import load_plan, save_plan
 from engine.recovery import recover_interrupted_runs
 from engine.runs import Launcher, get_run, launch_in_thread, start_run
 from engine.mirror import MIRROR_TTL_SECONDS
+from engine.stop import stop_agent, stop_run
 from engine.stream import RunSubscription, stream_run
 from engine.store import STORE_UNAVAILABLE_MESSAGE, redis_call
 from gateway.errors import ErrorEnvelope
@@ -134,6 +136,13 @@ def get_anthropic_client() -> anthropic.Anthropic:
     """FastAPI dependency for the Anthropic client (env-based auth). Overridden in tests
     so no test ever calls the live API."""
     return anthropic.Anthropic()
+
+
+def get_agent_client() -> AgentClientFactory:
+    """FastAPI dependency for the clients agents use in the background: one
+    async client per call, so a stop can close its connection. Overridden in
+    tests."""
+    return anthropic.AsyncAnthropic
 
 
 REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
@@ -424,7 +433,7 @@ def preflight_checklist(
 def create_run(
     payload: StartRunRequest,
     claude_dir: Path = Depends(get_claude_dir),
-    client: anthropic.Anthropic = Depends(get_anthropic_client),
+    make_client: AgentClientFactory = Depends(get_agent_client),
     model: ResolvedModel = Depends(get_model),
     redis_client: redis.Redis = Depends(get_redis),
     checkpointer: BaseCheckpointSaver = Depends(get_checkpointer),
@@ -439,7 +448,7 @@ def create_run(
         redis_client=redis_client,
         project_root=claude_dir.parent,
         model=model,
-        client=client,
+        make_client=make_client,
         checkpointer=checkpointer,
         launch=launch,
     )
@@ -463,6 +472,19 @@ def run_events(run_id: str, redis_client: redis.Redis = Depends(get_redis)) -> S
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@app.post("/api/runs/{run_id}/agents/{agent_id}/stop", response_model=RunView)
+def stop_run_agent(run_id: str, agent_id: str, redis_client: redis.Redis = Depends(get_redis)) -> RunView:
+    """Story 3.6: stop one agent now and cancel everything that depends on
+    it. Does nothing to an agent that already finished."""
+    return stop_agent(redis_client, run_id, agent_id)
+
+
+@app.post("/api/runs/{run_id}/stop", response_model=RunView)
+def stop_whole_run(run_id: str, redis_client: redis.Redis = Depends(get_redis)) -> RunView:
+    """Story 3.6: stop every agent that hasn't finished."""
+    return stop_run(redis_client, run_id)
 
 
 @app.get("/api/settings/current", response_model=CurrentConfiguration)
