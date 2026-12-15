@@ -53,4 +53,6 @@ class RunView(BaseModel):
     status: AgentStatus
     created_at: str
     finished_at: str | None = None
+    # Why the run ended early, when the engine (not an agent) ended it.
+    error: str | None = None
     agents: list[RunAgentView]

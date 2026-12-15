@@ -242,6 +242,11 @@ export default function RunStatusList({ runId, headingRef }: RunStatusListProps)
                 ? "Starting…"
                 : "Running. This list updates every 2 seconds."}
       </p>
+      {run?.error && (
+        <p className="mt-space-2 text-small font-semibold text-status-failed dark:text-status-failed-dark">
+          {run.error}
+        </p>
+      )}
       {error && (
         <div className="mt-space-2 flex flex-wrap items-center gap-space-3">
           <p role="alert" className="text-small text-status-failed dark:text-status-failed-dark">

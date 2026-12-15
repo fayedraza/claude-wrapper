@@ -24,6 +24,7 @@ stories -- see
 `_bmad-output/planning-artifacts/architecture/architecture-claude-wrapper-2026-08-30/ARCHITECTURE-SPINE.md`.
 """
 
+import logging
 import os
 import threading
 from collections.abc import AsyncIterator
@@ -74,16 +75,28 @@ from brain.settings_router.summary import get_current_configuration
 from engine.errors import PlanNotFoundError, RunCorruptError, RunNotFoundError, StoreUnavailableError
 from engine.models import PlannedBlueprint, RunView, StartRunRequest, StartRunResponse
 from engine.plan_store import load_plan, save_plan
+from engine.recovery import recover_interrupted_runs
 from engine.runs import Launcher, get_run, launch_in_thread, start_run
 from engine.mirror import MIRROR_TTL_SECONDS
 from engine.store import STORE_UNAVAILABLE_MESSAGE, redis_call
 from gateway.errors import ErrorEnvelope
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+async def lifespan(app_: FastAPI) -> AsyncIterator[None]:
+    # Before serving: runs a previous process left `executing` can never
+    # finish, so mark them interrupted. Never blocks startup on Redis.
+    redis_provider = app_.dependency_overrides.get(get_redis, get_redis)
+    try:
+        settled = recover_interrupted_runs(redis_provider())
+        if settled:
+            logger.warning("Marked %d run(s) interrupted by a backend restart: %s", len(settled), ", ".join(settled))
+    except Exception as exc:  # noqa: BLE001 -- startup must not depend on Redis
+        logger.warning("Could not check for interrupted runs at startup: %s", exc)
     yield
     close_checkpointer()
 
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Claude Wrapper Gateway", version="0.1.0", lifespan=lifespan)
 

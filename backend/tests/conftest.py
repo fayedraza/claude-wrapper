@@ -116,6 +116,20 @@ class FakeRedis:
         with self._lock:
             return dict(self.hashes.get(key, {}))
 
+    def type(self, key: str) -> str:
+        self._check()
+        if key in self.hashes:
+            return "hash"
+        return "string" if key in self.strings else "none"
+
+    def scan_iter(self, match: str = "*", count: int | None = None):
+        import fnmatch
+
+        self._check()
+        with self._lock:
+            keys = list(self.strings) + list(self.hashes)
+        return iter([k for k in keys if fnmatch.fnmatchcase(k, match)])
+
     def pipeline(self, transaction: bool = True) -> _FakePipeline:
         return _FakePipeline(self)
 
@@ -123,9 +137,15 @@ class FakeRedis:
 @pytest.fixture(autouse=True)
 def _isolate_claude_config(tmp_path_factory, monkeypatch) -> None:
     """Keep the developer's own ANTHROPIC_MODEL / ~/.claude/settings.json
-    out of every test's model resolution."""
-    monkeypatch.delenv("ANTHROPIC_MODEL", raising=False)
+    out of every test's model resolution, along with any machine-wide
+    Claude Code managed settings."""
+    import brain.claude_model as claude_model
+
+    for name in ("ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_MODEL", "CLAUDE_CONFIG_DIR"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+    no_managed = tmp_path_factory.mktemp("no-managed-settings")
+    monkeypatch.setattr(claude_model, "default_managed_dir", lambda: no_managed)
 
 
 @pytest.fixture(autouse=True)

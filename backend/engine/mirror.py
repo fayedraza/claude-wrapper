@@ -153,6 +153,7 @@ class Mirror:
                 status=run["status"],
                 created_at=run["created_at"],
                 finished_at=run.get("finished_at"),
+                error=run.get("error"),
                 agents=views,
             )
         except (ValueError, KeyError, TypeError, ValidationError) as exc:

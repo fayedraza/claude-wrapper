@@ -258,4 +258,27 @@ test.describe('Run status list', () => {
     await expect(page.getByRole('heading', { name: 'Run', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Decompose task' })).toBeEnabled();
   });
+
+  test('[P1] a run interrupted by a backend restart shows why and stops polling', async ({ page }) => {
+    const interrupted = {
+      ...view(
+        { main: 'completed', 'api-worker': 'failed', 'docs-worker': 'cancelled' },
+        'failed',
+        {
+          'api-worker': { error: 'Interrupted by a backend restart' },
+          'docs-worker': { error: 'Interrupted by a backend restart' },
+        },
+      ),
+      finished_at: '2026-12-15T10:00:09Z',
+      error: 'Interrupted by a backend restart',
+    };
+    const counter = await startRun(page, [interrupted]);
+
+    await expect(page.getByRole('region', { name: 'Run' }).getByText('Interrupted by a backend restart').first()).toBeVisible();
+    await expect(page.getByText('Run finished: 1 completed, 1 failed, 1 cancelled.')).toBeVisible();
+    const gets = counter.gets;
+    await page.clock.runFor(10_000);
+    await expect(row(page, 'docs-worker')).toHaveAttribute('data-status', 'cancelled');
+    expect(counter.gets).toBe(gets);
+  });
 });

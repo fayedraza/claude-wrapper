@@ -40,6 +40,8 @@ export interface RunView {
   status: AgentStatus;
   created_at: string;
   finished_at: string | null;
+  /** Why the run ended early when the engine ended it, e.g. a backend restart. */
+  error?: string | null;
   agents: RunAgentView[];
 }
 

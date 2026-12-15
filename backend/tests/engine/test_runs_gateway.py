@@ -166,15 +166,20 @@ def _not_found(message: str):
 
 def test_real_checkpointer_setup_failure_is_503_and_not_cached(claude_dir, fake_redis, project_root, monkeypatch) -> None:
     import gateway.main as gateway_main
-    from langgraph.checkpoint.redis import RedisSaver
+    import langgraph.checkpoint.redis as checkpoint_redis
 
     calls = {"setup": 0}
 
-    def failing_setup(self) -> None:
-        calls["setup"] += 1
-        raise ConnectionError("Error 61 connecting to localhost:6379. Connection refused.")
+    class FailingSaver:
+        # Stands in for RedisSaver whether or not a real Redis is running.
+        def __init__(self, *args, **kwargs) -> None:
+            pass
 
-    monkeypatch.setattr(RedisSaver, "setup", failing_setup)
+        def setup(self) -> None:
+            calls["setup"] += 1
+            raise ConnectionError("Error 61 connecting to localhost:6379. Connection refused.")
+
+    monkeypatch.setattr(checkpoint_redis, "RedisSaver", FailingSaver)
     monkeypatch.setattr(gateway_main, "_checkpointer", None)
     app.dependency_overrides[get_claude_dir] = lambda: claude_dir
     try:
