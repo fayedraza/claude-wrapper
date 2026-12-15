@@ -1,5 +1,6 @@
 """Shared pytest fixtures for the backend test suite."""
 
+import queue
 import threading
 
 import pytest
@@ -51,6 +52,31 @@ class _FakePipeline:
         return [getattr(self._owner, name)(*args, **kwargs) for name, args, kwargs in queued]
 
 
+class _FakePubSub:
+    def __init__(self, owner: "FakeRedis") -> None:
+        self._owner = owner
+        self._channels: set[str] = set()
+        self.messages: queue.Queue[str] = queue.Queue()
+        self.closed = False
+
+    def subscribe(self, channel: str) -> None:
+        self._owner._check()
+        self._channels.add(channel)
+        self._owner.subscribers.append(self)
+
+    def get_message(self, timeout: float = 0) -> dict | None:
+        self._owner._check()
+        try:
+            return {"type": "message", "data": self.messages.get(timeout=min(timeout, 0.02)) if timeout else self.messages.get_nowait()}
+        except queue.Empty:
+            return None
+
+    def close(self) -> None:
+        self.closed = True
+        if self in self._owner.subscribers:
+            self._owner.subscribers.remove(self)
+
+
 class FakeRedis:
     """Dict-backed stand-in for the `redis.Redis` calls the Engine makes.
     `down=True` makes every call raise a connection error, like an
@@ -62,6 +88,21 @@ class FakeRedis:
         self.ttls: dict[str, int] = {}
         self.hashes: dict[str, dict[str, str]] = {}
         self._lock = threading.RLock()
+        self.subscribers: list[_FakePubSub] = []
+        # True makes announcements fail while ordinary writes still work.
+        self.publish_fails = False
+
+    def pubsub(self, ignore_subscribe_messages: bool = False) -> _FakePubSub:
+        return _FakePubSub(self)
+
+    def publish(self, channel: str, message: str) -> int:
+        self._check()
+        if self.publish_fails:
+            raise redis.exceptions.ResponseError("NOPERM")
+        listening = [s for s in list(self.subscribers) if channel in s._channels]
+        for subscriber in listening:
+            subscriber.messages.put(message)
+        return len(listening)
 
     def _check(self) -> None:
         if self.down:

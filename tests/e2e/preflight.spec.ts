@@ -82,7 +82,7 @@ const checklist = {
 };
 
 // The run the mocked backend reports after Approve & Run: already finished,
-// so the run view stops polling straight away (polling is covered in run.spec.ts).
+// so the live updates end straight away (they are covered in run.spec.ts).
 const finishedRun = {
   run_id: 'run-1',
   plan_id: 'plan-1',
@@ -95,6 +95,7 @@ const finishedRun = {
     agent_id: a.node_id,
     responsibility: a.responsibility,
     depends_on: [],
+    nodes: [],
     status: 'completed',
     result: `${a.node_id} result`,
     error: null,
@@ -136,7 +137,13 @@ async function openChecklist(page: Page, approveBodiesOrOptions: unknown[] | Ope
     approveBodies.push(route.request().postDataJSON());
     return options.onApprove ? options.onApprove(route) : route.fulfill(json({ run_id: 'run-1' }));
   });
-  await page.route('**/api/runs/*', (route: Route) => route.fulfill(json(finishedRun)));
+  await page.route('**/api/runs/*/events', (route: Route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'text/event-stream',
+      body: `event: run\ndata: ${JSON.stringify(finishedRun)}\n\n`,
+    }),
+  );
 
   await page.goto('/');
   await page.getByLabel('Describe the task you want to get done').fill('add OAuth2 login');

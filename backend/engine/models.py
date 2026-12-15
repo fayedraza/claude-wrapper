@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from brain.meta_planner.models import DagBlueprint
+from brain.meta_planner.models import DagBlueprint, Node
 from brain.meta_planner.preflight import PreflightDecision
 
 # Architecture status enum. Only the Engine writes it. An agent that hasn't
@@ -34,6 +34,9 @@ class RunAgentView(BaseModel):
     agent_id: str
     responsibility: str
     depends_on: list[str]
+    # The approved context the agent uses. Empty for runs started before
+    # Story 3.2.
+    nodes: list[Node] = []
     status: AgentStatus | None = None
     result: str | None = None
     error: str | None = None

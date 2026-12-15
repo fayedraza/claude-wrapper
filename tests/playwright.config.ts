@@ -50,7 +50,7 @@ export default defineConfig({
       timeout: 60_000,
     },
     {
-      command: 'uv run uvicorn gateway.main:app --port 8000',
+      command: 'uv run uvicorn gateway.main:app --timeout-graceful-shutdown 2 --port 8000',
       cwd: path.join(__dirname, '../backend'),
       url: `${API_URL}/health`,
       reuseExistingServer: !process.env.CI,

@@ -9,23 +9,27 @@ reads only these (never checkpoint blobs):
 - `node:<run_id>:<agent_id>`: status, result, error, token usage, and
   timestamps. Absent until the agent is first touched ("planned").
 
-Every key expires `MIRROR_TTL_SECONDS` after its last write.
+Every key expires `MIRROR_TTL_SECONDS` after its last write. Each write is
+also announced on the run's channel, which live streams follow (Story 3.2).
 """
 
 from __future__ import annotations
 
 import json
+import logging
 from datetime import UTC, datetime
 from typing import Any
 
 import redis
 from pydantic import ValidationError
 
-from brain.meta_planner.models import DagBlueprint
+from brain.meta_planner.models import AgentSpec, DagBlueprint
 
 from .errors import RunCorruptError, RunNotFoundError
 from .models import TERMINAL_STATUSES, RunAgentView, RunView
 from .store import redis_call
+
+logger = logging.getLogger(__name__)
 
 MIRROR_TTL_SECONDS = 7 * 24 * 60 * 60
 
@@ -42,6 +46,20 @@ def node_key(run_id: str, agent_id: str) -> str:
     return f"node:{run_id}:{agent_id}"
 
 
+def run_channel(run_id: str) -> str:
+    return f"run-events:{run_id}"
+
+
+def _used_nodes(agent: AgentSpec) -> list[dict[str, Any]]:
+    """The approved context an agent actually uses, for the run view."""
+    used = [node for node in agent.nodes if node.required]
+    ids = {node.node_id for node in used}
+    return [
+        node.model_copy(update={"neighbors": [n for n in node.neighbors if n in ids]}).model_dump(mode="json")
+        for node in used
+    ]
+
+
 def _encode(fields: dict[str, Any]) -> dict[str, str]:
     return {k: str(v) for k, v in fields.items() if v is not None}
 
@@ -54,21 +72,36 @@ class Mirror:
     def __init__(self, client: redis.Redis) -> None:
         self._client = client
 
-    def _write(self, key: str, fields: dict[str, Any]) -> None:
+    def _announce(self, run_id: str) -> None:
+        """Tell live streams the run changed. Best effort: the write already
+        happened, and streams re-read on their own every few seconds."""
+        try:
+            self._client.publish(run_channel(run_id), "changed")
+        except redis.exceptions.RedisError as exc:
+            logger.warning("could not announce a change to run %s: %s", run_id, exc)
+
+    def _write(self, run_id: str, key: str, fields: dict[str, Any]) -> None:
         with redis_call():
             pipe = self._client.pipeline()
             pipe.hset(key, mapping=_encode(fields))
             pipe.expire(key, MIRROR_TTL_SECONDS)
             pipe.execute()
+        self._announce(run_id)
 
     def provision_run(
         self, run_id: str, plan_id: str, blueprint: DagBlueprint, model: str, model_source: str = ""
     ) -> None:
         agents = [
-            {"agent_id": a.node_id, "responsibility": a.responsibility, "depends_on": list(a.depends_on)}
+            {
+                "agent_id": a.node_id,
+                "responsibility": a.responsibility,
+                "depends_on": list(a.depends_on),
+                "nodes": _used_nodes(a),
+            }
             for a in blueprint.agents
         ]
         self._write(
+            run_id,
             run_key(run_id),
             {
                 "plan_id": plan_id,
@@ -82,10 +115,10 @@ class Mirror:
         )
 
     def write_run(self, run_id: str, **fields: Any) -> None:
-        self._write(run_key(run_id), fields)
+        self._write(run_id, run_key(run_id), fields)
 
     def write_node(self, run_id: str, agent_id: str, **fields: Any) -> None:
-        self._write(node_key(run_id, agent_id), fields)
+        self._write(run_id, node_key(run_id, agent_id), fields)
 
     def read_node(self, run_id: str, agent_id: str) -> dict[str, str]:
         with redis_call():
@@ -113,9 +146,11 @@ class Mirror:
                         )
                         pipe.expire(key, MIRROR_TTL_SECONDS)
                         pipe.execute()
-                        return new_status
+                        break
                     except redis.exceptions.WatchError:
                         continue
+        self._announce(run_id)
+        return new_status
 
     def read_run(self, run_id: str) -> RunView:
         with redis_call():
@@ -134,6 +169,7 @@ class Mirror:
                     agent_id=agent["agent_id"],
                     responsibility=agent["responsibility"],
                     depends_on=agent["depends_on"],
+                    nodes=agent.get("nodes", []),
                     status=node.get("status"),
                     result=node.get("result"),
                     error=node.get("error"),
