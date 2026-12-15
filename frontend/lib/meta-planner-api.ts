@@ -7,6 +7,7 @@
  * logic (same precedent `permission-grants-api.ts` follows).
  */
 
+import { apiFetch, LLM_TIMEOUT_MS } from "@/lib/api-fetch";
 import { readErrorMessage } from "@/lib/settings-api";
 
 /** A subtopic node in an agent's context graph (Story 2.2). Execution/
@@ -68,12 +69,16 @@ export interface DagBlueprint {
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
 /** Decompose a submitted intent into a `DagBlueprint` preview. Read-only: nothing executes or persists. */
-export async function decomposeTask(intent: string): Promise<DagBlueprint> {
-  const response = await fetch(`${API_BASE_URL}/api/meta-planner/decompose`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ intent }),
-  });
+export async function decomposeTask(intent: string, signal?: AbortSignal): Promise<DagBlueprint> {
+  const response = await apiFetch(
+    `${API_BASE_URL}/api/meta-planner/decompose`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ intent }),
+    },
+    { timeoutMs: LLM_TIMEOUT_MS, signal, mutates: false }
+  );
 
   if (!response.ok) {
     throw new Error(await readErrorMessage(response, `Decomposing the task failed (${response.status}).`));

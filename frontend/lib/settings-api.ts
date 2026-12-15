@@ -7,6 +7,8 @@
  * only ever talks to these two gateway endpoints.
  */
 
+import { apiFetch, LLM_TIMEOUT_MS } from "./api-fetch";
+
 // The 8 PRD target_category values verbatim -- rendered as-is in the UI,
 // never relabeled (spec Boundaries: "Category chip renders the literal
 // target_category string").
@@ -70,12 +72,16 @@ export async function readErrorMessage(response: Response, fallback: string): Pr
 }
 
 /** FR-1: classify a natural-language request into proposed `.claude/` changes. Writes nothing. */
-export async function proposeSettingsChange(request: string): Promise<SettingsRouterOutput> {
-  const response = await fetch(`${API_BASE_URL}/api/settings/propose`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ request }),
-  });
+export async function proposeSettingsChange(request: string, signal?: AbortSignal): Promise<SettingsRouterOutput> {
+  const response = await apiFetch(
+    `${API_BASE_URL}/api/settings/propose`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ request }),
+    },
+    { timeoutMs: LLM_TIMEOUT_MS, signal, mutates: false }
+  );
 
   if (!response.ok) {
     throw new Error(await readErrorMessage(response, `Settings request failed (${response.status}).`));
@@ -86,7 +92,8 @@ export async function proposeSettingsChange(request: string): Promise<SettingsRo
 
 /** FR-2: write/update/revoke exactly one approved change. Call only after explicit user approval. */
 export async function applySettingsChange(action: SettingAction): Promise<void> {
-  const response = await fetch(`${API_BASE_URL}/api/settings/apply`, {
+  // Write: timeout only, never caller-abortable (aborting can't undo a server-side write).
+  const response = await apiFetch(`${API_BASE_URL}/api/settings/apply`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(action),
@@ -98,8 +105,8 @@ export async function applySettingsChange(action: SettingAction): Promise<void> 
 }
 
 /** FR-3: read-only summary of what's already configured in `.claude/`. Never writes anything. */
-export async function getCurrentConfiguration(): Promise<CurrentConfiguration> {
-  const response = await fetch(`${API_BASE_URL}/api/settings/current`);
+export async function getCurrentConfiguration(signal?: AbortSignal): Promise<CurrentConfiguration> {
+  const response = await apiFetch(`${API_BASE_URL}/api/settings/current`, {}, { signal });
 
   if (!response.ok) {
     throw new Error(await readErrorMessage(response, `Loading current configuration failed (${response.status}).`));
