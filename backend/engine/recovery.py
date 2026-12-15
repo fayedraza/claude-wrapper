@@ -16,6 +16,8 @@ import logging
 import redis
 
 from .mirror import Mirror, utc_now
+from .models import TERMINAL_STATUSES
+from .stop import overall_status
 from .store import redis_call
 
 logger = logging.getLogger(__name__)
@@ -42,6 +44,12 @@ def recover_interrupted_runs(client: redis.Redis) -> list[str]:
         except (ValueError, TypeError, KeyError):
             logger.warning("run %s has unreadable agents; marking only the run as interrupted", run_id)
             agent_ids = []
+        statuses = [mirror.read_node(run_id, agent_id).get("status") for agent_id in agent_ids]
+        if statuses and all(status in TERMINAL_STATUSES for status in statuses):
+            # Nothing was cut off: only the run's own final write was missing.
+            mirror.write_run(run_id, status=overall_status(statuses), finished_at=utc_now())
+            settled.append(run_id)
+            continue
         for agent_id in agent_ids:
             mirror.settle_node(run_id, agent_id, INTERRUPTED_MESSAGE)
         mirror.write_run(run_id, status="failed", error=INTERRUPTED_MESSAGE, finished_at=utc_now())

@@ -23,15 +23,16 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any, TypedDict
 
-import anthropic
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 
 from brain.claude_model import ResolvedModel
 from brain.meta_planner.models import AgentSpec, DagBlueprint
 
-from .agent_call import AgentCallError, call_agent
+from .agent_call import AgentCallError, AgentClientFactory, AgentStopped, call_agent
 from .mirror import Mirror, utc_now
+from .models import TERMINAL_STATUSES
+from .stop import RunControl, overall_status
 
 logger = logging.getLogger(__name__)
 
@@ -92,8 +93,9 @@ def build_graph(
     *,
     model: ResolvedModel,
     project_root: Path,
-    client: anthropic.Anthropic,
+    make_client: AgentClientFactory,
     mirror: Mirror,
+    control: RunControl,
 ) -> StateGraph:
     known = {a.node_id for a in blueprint.agents}
     deps_by_agent = {a.node_id: _dependencies(a, known) for a in blueprint.agents}
@@ -102,39 +104,78 @@ def build_graph(
     def make_node(agent: AgentSpec) -> Callable[[RunState], dict[str, Any]]:
         agent_id = agent.node_id
         deps = deps_by_agent[agent_id]
+        stop = control.signal(agent_id)
 
         def run_agent(state: RunState) -> dict[str, Any]:
-            def write(description: str, **fields: Any) -> None:
-                _guarded(f"{run_id}/{agent_id} {description}", lambda: mirror.write_node(run_id, agent_id, **fields))
+            def write(description: str, **fields: Any) -> bool:
+                """False only when the agent already has a final status,
+                which means the user stopped it. The mirror is best effort
+                here: a failed write never aborts the graph."""
+                try:
+                    return mirror.transition(run_id, agent_id, **fields)
+                except Exception:  # noqa: BLE001
+                    logger.exception("mirror write failed: %s/%s %s", run_id, agent_id, description)
+                    return not stop.stopped
+
+            def stopped(input_tokens: int = 0, output_tokens: int = 0) -> dict[str, Any]:
+                """Discard the work: nothing but the status is saved."""
+                write("stopped", status="cancelled", error=stop.reason, finished_at=utc_now())
+
+                def record_tokens() -> None:
+                    if mirror.read_node(run_id, agent_id).get("status") == "cancelled":
+                        mirror.write_node(
+                            run_id,
+                            agent_id,
+                            cancelled_input_tokens=input_tokens,
+                            cancelled_output_tokens=output_tokens,
+                        )
+
+                if input_tokens or output_tokens:
+                    _guarded(f"{run_id}/{agent_id} cancelled tokens", record_tokens)
+                return {"statuses": {agent_id: "cancelled"}}
 
             statuses = state.get("statuses", {})
+            if stop.stopped:
+                return stopped()
             if any(statuses.get(dep) != "completed" for dep in deps):
                 write("cancelled", status="cancelled", error=CANCELLED_MESSAGE, finished_at=utc_now())
                 return {"statuses": {agent_id: "cancelled"}}
 
-            write("executing", status="executing", started_at=utc_now())
+            if not write("executing", status="executing", started_at=utc_now()):
+                return stopped()
             results = state.get("results", {})
             try:
                 outcome = call_agent(
-                    client, model, blueprint.intent, agent, {dep: results.get(dep, "") for dep in deps}, project_root
+                    make_client,
+                    model,
+                    blueprint.intent,
+                    agent,
+                    {dep: results.get(dep, "") for dep in deps},
+                    project_root,
+                    stop,
                 )
+            except AgentStopped as exc:
+                return stopped(exc.input_tokens, exc.output_tokens)
             except AgentCallError as exc:
-                write("failed", status="failed", error=str(exc), finished_at=utc_now())
-                return {"statuses": {agent_id: "failed"}}
+                message = str(exc)
             except Exception as exc:  # noqa: BLE001 -- any agent error fails only this agent
                 logger.exception("agent %s in run %s failed", agent_id, run_id)
-                write("failed", status="failed", error=f"Unexpected error: {exc}", finished_at=utc_now())
-                return {"statuses": {agent_id: "failed"}}
+                message = f"Unexpected error: {exc}"
+            else:
+                if write(
+                    "completed",
+                    status="completed",
+                    result=outcome.text,
+                    input_tokens=outcome.input_tokens,
+                    output_tokens=outcome.output_tokens,
+                    finished_at=utc_now(),
+                ):
+                    return {"statuses": {agent_id: "completed"}, "results": {agent_id: outcome.text}}
+                return stopped(outcome.input_tokens, outcome.output_tokens)
 
-            write(
-                "completed",
-                status="completed",
-                result=outcome.text,
-                input_tokens=outcome.input_tokens,
-                output_tokens=outcome.output_tokens,
-                finished_at=utc_now(),
-            )
-            return {"statuses": {agent_id: "completed"}, "results": {agent_id: outcome.text}}
+            if write("failed", status="failed", error=message, finished_at=utc_now()):
+                return {"statuses": {agent_id: "failed"}}
+            return stopped()
 
         return run_agent
 
@@ -159,16 +200,23 @@ def execute_run(
     *,
     model: ResolvedModel,
     project_root: Path,
-    client: anthropic.Anthropic,
+    make_client: AgentClientFactory,
     mirror: Mirror,
     checkpointer: BaseCheckpointSaver,
+    control: RunControl,
 ) -> str:
     """Run every agent to a terminal status and record the overall run
     status in the mirror. Returns that status."""
     statuses: dict[str, str] = {}
     try:
         graph = build_graph(
-            run_id, blueprint, model=model, project_root=project_root, client=client, mirror=mirror
+            run_id,
+            blueprint,
+            model=model,
+            project_root=project_root,
+            make_client=make_client,
+            mirror=mirror,
+            control=control,
         ).compile(checkpointer=checkpointer)
         final = graph.invoke(
             {"statuses": {}, "results": {}},
@@ -177,13 +225,28 @@ def execute_run(
         )
         statuses = dict(final.get("statuses", {}))
         _reconcile_mirror(run_id, blueprint, mirror, statuses, dict(final.get("results", {})))
-        overall = "completed" if all(statuses.get(a.node_id) == "completed" for a in blueprint.agents) else "failed"
+        overall = overall_status(_final_statuses(run_id, blueprint, mirror, statuses))
     except Exception as exc:  # noqa: BLE001 -- the run must always reach a terminal status
         logger.exception("run %s stopped unexpectedly", run_id)
         overall = "failed"
         settle_unfinished(run_id, blueprint, mirror, f"The run stopped unexpectedly: {exc}")
     _with_retry(f"final status of run {run_id}", lambda: mirror.write_run(run_id, status=overall, finished_at=utc_now()))
     return overall
+
+
+def _final_statuses(
+    run_id: str, blueprint: DagBlueprint, mirror: Mirror, statuses: dict[str, str]
+) -> list[str | None]:
+    """Each agent's final status as the user sees it. The mirror and the
+    checkpoint differ only if an agent was stopped after its finish could
+    not be saved; the run's status must agree with the rows shown."""
+    try:
+        shown = [mirror.read_node(run_id, a.node_id).get("status") for a in blueprint.agents]
+    except Exception:  # noqa: BLE001
+        shown = []
+    if shown and all(status in TERMINAL_STATUSES for status in shown):
+        return shown
+    return [statuses.get(a.node_id) for a in blueprint.agents]
 
 
 def settle_unfinished(run_id: str, blueprint: DagBlueprint, mirror: Mirror, message: str) -> None:
@@ -214,5 +277,5 @@ def _reconcile_mirror(
         fields = {"status": status, "result": results.get(agent.node_id), "finished_at": utc_now()}
         _with_retry(
             f"reconcile {run_id}/{agent.node_id}",
-            lambda agent_id=agent.node_id, fields=fields: mirror.write_node(run_id, agent_id, **fields),
+            lambda agent_id=agent.node_id, fields=fields: mirror.transition(run_id, agent_id, **fields),
         )

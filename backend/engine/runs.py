@@ -14,17 +14,18 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 
-import anthropic
 import redis
 from langgraph.checkpoint.base import BaseCheckpointSaver
 
 from brain.claude_model import ResolvedModel
 from brain.meta_planner.preflight import PreflightDecision, apply_decisions
 
+from .agent_call import AgentClientFactory
 from .dispatch import execute_run, settle_unfinished
 from .mirror import MIRROR_TTL_SECONDS, Mirror, utc_now
 from .models import RunView
 from .plan_store import load_plan
+from .stop import RunControl, register, unregister
 from .store import redis_call
 
 Launcher = Callable[[Callable[[], object]], None]
@@ -54,7 +55,7 @@ def start_run(
     redis_client: redis.Redis,
     project_root: Path,
     model: ResolvedModel,
-    client: anthropic.Anthropic,
+    make_client: AgentClientFactory,
     checkpointer: BaseCheckpointSaver,
     launch: Launcher = launch_in_thread,
 ) -> str:
@@ -85,19 +86,28 @@ def start_run(
             pass
         raise
 
-    try:
-        launch(
-            lambda: execute_run(
+    control = RunControl(a.node_id for a in approved.agents)
+
+    def execute() -> None:
+        try:
+            execute_run(
                 run_id,
                 approved,
                 model=model,
                 project_root=project_root,
-                client=client,
+                make_client=make_client,
                 mirror=mirror,
                 checkpointer=checkpointer,
+                control=control,
             )
-        )
+        finally:
+            unregister(run_id)
+
+    register(run_id, control)
+    try:
+        launch(execute)
     except Exception as exc:
+        unregister(run_id)
         message = f"{LAUNCH_FAILED_MESSAGE}: {exc}"
         settle_unfinished(run_id, approved, mirror, message)
         try:

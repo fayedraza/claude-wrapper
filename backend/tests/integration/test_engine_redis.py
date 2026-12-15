@@ -10,6 +10,7 @@ import os
 import re
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -39,16 +40,29 @@ def real_redis() -> redis.Redis:
 
 
 class _Client:
-    def __init__(self) -> None:
-        self.messages = SimpleNamespace(create=self._create)
+    """One agent call's async client, and its message stream."""
 
-    def _create(self, **kwargs):
+    def __init__(self) -> None:
+        self.messages = SimpleNamespace(stream=self._stream)
+
+    def _stream(self, **kwargs) -> "_Client":
+        self._kwargs = kwargs
+        return self
+
+    async def __aenter__(self) -> "_Client":
+        return self
+
+    async def __aexit__(self, *exc) -> None: ...
+
+    async def get_final_message(self):
+        kwargs = self._kwargs
         agent_id = re.search(r"Your agent id: (\S+)", kwargs["messages"][0]["content"]).group(1)
         if agent_id == "a":
             raise TypeError("Could not resolve authentication method")
         return SimpleNamespace(
             content=[SimpleNamespace(type="text", text=f"{agent_id} done")],
             usage=SimpleNamespace(input_tokens=3, output_tokens=2),
+            stop_reason="end_turn",
         )
 
 
@@ -78,7 +92,7 @@ def test_run_against_real_redis(real_redis, tmp_path: Path) -> None:
             redis_client=real_redis,
             project_root=tmp_path,
             model=ResolvedModel("claude-opus-5-5", "test"),
-            client=_Client(),
+            make_client=_Client,
             checkpointer=saver,
             launch=lambda task: task(),
         )
@@ -101,7 +115,7 @@ def test_run_against_real_redis(real_redis, tmp_path: Path) -> None:
             redis_client=real_redis,
             project_root=tmp_path,
             model=ResolvedModel("claude-opus-5-5", "test"),
-            client=_Client(),
+            make_client=_Client,
             checkpointer=saver,
             launch=lambda task: task(),
         )
@@ -139,3 +153,21 @@ def test_a_status_change_reaches_the_stream_in_under_a_second(real_redis) -> Non
         assert real_redis.pubsub_numsub(f"run-events:{run_id}")[0][1] == 0
     finally:
         real_redis.delete(f"run:{run_id}", f"node:{run_id}:main")
+
+
+def test_exactly_one_of_a_stop_and_a_finish_wins(real_redis) -> None:
+    """The mirror's WATCH/MULTI compare-and-set, with genuine contention."""
+    run_id = f"test-{uuid.uuid4().hex}"
+    mirror = Mirror(real_redis)
+    statuses = ["completed", "cancelled"] * 4
+    try:
+        with ThreadPoolExecutor(len(statuses)) as pool:
+            for i in range(25):
+                agent_id = f"a{i}"
+                mirror.write_node(run_id, agent_id, status="executing")
+                won = list(pool.map(lambda s, a=agent_id: mirror.transition(run_id, a, status=s, result=s), statuses))
+                assert won.count(True) == 1
+                node = mirror.read_node(run_id, agent_id)
+                assert node["status"] == node["result"] == statuses[won.index(True)]
+    finally:
+        real_redis.delete(*[f"node:{run_id}:a{i}" for i in range(25)])

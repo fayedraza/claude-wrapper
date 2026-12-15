@@ -13,9 +13,9 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from brain.meta_planner.models import AgentSpec, DagBlueprint
 from engine.plan_store import load_plan, save_plan
-from gateway.main import app, get_anthropic_client, get_checkpointer, get_claude_dir, get_run_launcher
+from gateway.main import app, get_agent_client, get_anthropic_client, get_checkpointer, get_claude_dir, get_run_launcher
 
-from .conftest import agent, blueprint
+from .conftest import agent, agent_client_factory, blueprint
 
 
 class _ParseAndCreateClient:
@@ -46,12 +46,13 @@ def api(claude_dir: Path):
     try:
         yield TestClient(app)
     finally:
-        for dep in (get_claude_dir, get_checkpointer, get_run_launcher, get_anthropic_client):
+        for dep in (get_claude_dir, get_checkpointer, get_run_launcher, get_anthropic_client, get_agent_client):
             app.dependency_overrides.pop(dep, None)
 
 
 def _use_client(client) -> None:
     app.dependency_overrides[get_anthropic_client] = lambda: client
+    app.dependency_overrides[get_agent_client] = lambda: agent_client_factory(client)
 
 
 def _planner_output(kwargs) -> DagBlueprint:

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import uuid
 from datetime import UTC, datetime
 from typing import Any
 
@@ -120,6 +121,48 @@ class Mirror:
     def write_node(self, run_id: str, agent_id: str, **fields: Any) -> None:
         self._write(run_id, node_key(run_id, agent_id), fields)
 
+    def transitions(
+        self, run_id: str, changes: dict[str, dict[str, Any]], *, only_if_open: str | None = None
+    ) -> list[str]:
+        """Write to several agents in one transaction, skipping any that
+        already have a terminal status, and return the ones written. With
+        `only_if_open`, write nothing at all if that agent is terminal.
+
+        A compare-and-set (WATCH/MULTI), so of a stop and a finish at the
+        same moment exactly one wins. Each call leaves its own `write_id`:
+        if the connection drops after Redis applied the write, redis-py
+        reports a conflict, and the retry must recognise its own write
+        instead of taking it for someone else's."""
+        keys = {agent_id: node_key(run_id, agent_id) for agent_id in changes}
+        write_id = uuid.uuid4().hex
+        with redis_call():
+            with self._client.pipeline() as pipe:
+                while True:
+                    try:
+                        pipe.watch(*keys.values())
+                        written = [a for a, key in keys.items() if pipe.hget(key, "write_id") == write_id]
+                        if written:
+                            pipe.unwatch()
+                            break
+                        written = [a for a, key in keys.items() if pipe.hget(key, "status") not in TERMINAL_STATUSES]
+                        if not written or (only_if_open is not None and only_if_open not in written):
+                            pipe.unwatch()
+                            return []
+                        pipe.multi()
+                        for agent_id in written:
+                            pipe.hset(keys[agent_id], mapping=_encode({**changes[agent_id], "write_id": write_id}))
+                            pipe.expire(keys[agent_id], MIRROR_TTL_SECONDS)
+                        pipe.execute()
+                        break
+                    except redis.exceptions.WatchError:
+                        continue
+        self._announce(run_id)
+        return written
+
+    def transition(self, run_id: str, agent_id: str, **fields: Any) -> bool:
+        """`transitions` for one agent: False if it was already terminal."""
+        return bool(self.transitions(run_id, {agent_id: fields}))
+
     def read_node(self, run_id: str, agent_id: str) -> dict[str, str]:
         with redis_call():
             return self._client.hgetall(node_key(run_id, agent_id))
@@ -175,6 +218,8 @@ class Mirror:
                     error=node.get("error"),
                     input_tokens=_optional_int(node.get("input_tokens")),
                     output_tokens=_optional_int(node.get("output_tokens")),
+                    cancelled_input_tokens=_optional_int(node.get("cancelled_input_tokens")),
+                    cancelled_output_tokens=_optional_int(node.get("cancelled_output_tokens")),
                     started_at=node.get("started_at"),
                     finished_at=node.get("finished_at"),
                 )

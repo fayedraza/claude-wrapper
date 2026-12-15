@@ -28,6 +28,10 @@ export interface RunAgentView {
   error: string | null;
   input_tokens: number | null;
   output_tokens: number | null;
+  /** Spent on work that was stopped and discarded; never part of the totals
+   * above. Output is a lower bound: Claude reports it only at the end. */
+  cancelled_input_tokens?: number | null;
+  cancelled_output_tokens?: number | null;
   started_at: string | null;
   finished_at: string | null;
 }
@@ -71,6 +75,22 @@ export async function startRun(
   }
 
   return ((await response.json()) as { run_id: string }).run_id;
+}
+
+async function postStop(path: string): Promise<void> {
+  const response = await apiFetch(`${API_BASE_URL}/api/runs/${path}`, { method: "POST" });
+  if (!response.ok) throw new Error(await readErrorMessage(response, `Stopping failed (${response.status}).`));
+}
+
+/** Stop one agent now, and cancel everything that depends on it. Resolves
+ * once the stop is saved; the new statuses arrive through `followRun`. */
+export function stopAgent(runId: string, agentId: string): Promise<void> {
+  return postStop(`${encodeURIComponent(runId)}/agents/${encodeURIComponent(agentId)}/stop`);
+}
+
+/** Stop every agent that hasn't finished. */
+export function stopRun(runId: string): Promise<void> {
+  return postStop(`${encodeURIComponent(runId)}/stop`);
 }
 
 /** The backend sends something at least every 5 s; silence for this long

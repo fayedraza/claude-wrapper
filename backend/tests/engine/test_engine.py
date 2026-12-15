@@ -21,7 +21,7 @@ from engine.mirror import MIRROR_TTL_SECONDS, Mirror
 from engine.plan_store import PLAN_TTL_SECONDS, load_plan, save_plan
 from engine.runs import get_run, start_run
 
-from .conftest import agent, blueprint, node
+from .conftest import agent, agent_client_factory, blueprint, node
 
 
 def _inline(task) -> None:
@@ -45,7 +45,7 @@ def _run(bp, fake_redis, client, project_root, *, decisions=None, model="claude-
         redis_client=fake_redis,
         project_root=project_root,
         model=resolved,
-        client=client,
+        make_client=agent_client_factory(client),
         checkpointer=checkpointer or InMemorySaver(),
         launch=_inline,
     )
@@ -391,7 +391,7 @@ def test_mirror_write_failure_does_not_abort_the_run(fake_redis, fake_agent_clie
             redis_client=fake_redis,
             project_root=project_root,
             model=ResolvedModel("m", "test"),
-            client=fake_agent_client,
+            make_client=agent_client_factory(fake_agent_client),
             checkpointer=InMemorySaver(),
             launch=_inline,
         )
@@ -451,7 +451,7 @@ def test_duplicate_start_returns_same_run(fake_redis, fake_agent_client, project
         redis_client=fake_redis,
         project_root=project_root,
         model=ResolvedModel("m", "test"),
-        client=fake_agent_client,
+        make_client=agent_client_factory(fake_agent_client),
         checkpointer=InMemorySaver(),
         launch=_inline,
     )
@@ -477,7 +477,7 @@ def test_launch_failure_marks_run_failed(fake_redis, project_root, fake_agent_cl
             redis_client=fake_redis,
             project_root=project_root,
             model=ResolvedModel("m", "test"),
-            client=fake_agent_client,
+            make_client=agent_client_factory(fake_agent_client),
             checkpointer=InMemorySaver(),
             launch=broken_launch,
         )

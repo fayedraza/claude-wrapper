@@ -1,9 +1,9 @@
 "use client";
 
-import { useCallback, useEffect, useId, useState, type Ref } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type Ref, type RefObject } from "react";
 
 import AgentContextGraph from "@/components/task-list/AgentContextGraph";
-import { followRun, isRunFinished, TERMINAL_STATUSES, type AgentStatus, type RunAgentView, type RunView } from "@/lib/runs-api";
+import { followRun, isRunFinished, stopAgent, stopRun, TERMINAL_STATUSES, type AgentStatus, type RunAgentView, type RunView } from "@/lib/runs-api";
 
 /** Waits before reconnecting after live updates drop; after these, the
  * error and "Try again" are shown. */
@@ -78,14 +78,21 @@ function agentMeta(agent: RunAgentView): string[] {
     const total = (agent.input_tokens ?? 0) + (agent.output_tokens ?? 0);
     meta.push(`${total.toLocaleString()} tokens`);
   }
+  if (agent.cancelled_input_tokens || agent.cancelled_output_tokens) {
+    const total = (agent.cancelled_input_tokens ?? 0) + (agent.cancelled_output_tokens ?? 0);
+    meta.push(`at least ${total.toLocaleString()} tokens cancelled`);
+  }
   if (agent.status === null) {
     meta.push("not started");
   } else if (agent.started_at && agent.finished_at) {
     const seconds = (Date.parse(agent.finished_at) - Date.parse(agent.started_at)) / 1000;
-    if (Number.isFinite(seconds)) meta.push(`done in ${formatSeconds(seconds)}`);
+    if (Number.isFinite(seconds)) {
+      meta.push(`${agent.status === "cancelled" ? "stopped after" : "done in"} ${formatSeconds(seconds)}`);
+    };
   } else if (agent.status === "executing") {
     meta.push("running");
   }
+  if (agent.status === "completed" || agent.status === "failed") meta.push("Finished, nothing to stop");
   return meta;
 }
 
@@ -121,7 +128,56 @@ function summaryLine(agent: RunAgentView): string {
 const ROW_BUTTON =
   "rounded-sm border border-black/10 bg-bg px-space-3 py-[5px] text-label font-semibold text-text1 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 dark:border-white/10 dark:bg-bg-dark dark:text-text1-dark";
 
-function RunAgentRow({ agent }: { agent: RunAgentView }) {
+const STOP_BUTTON =
+  "rounded-sm border border-status-failed/40 bg-surface px-space-3 py-[5px] text-label font-semibold text-[#B03A2E] focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 aria-disabled:opacity-60 dark:border-status-failed-dark/50 dark:bg-bg-dark dark:text-status-failed-dark";
+
+/** State of one Stop button. It stays "stopping" after the request succeeds,
+ * until the live update removes the button. */
+function useStop(stop: () => Promise<void>) {
+  const [stopping, setStopping] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const press = () => {
+    if (stopping) return;
+    setStopping(true);
+    setError(null);
+    stop().catch((err: unknown) => {
+      setStopping(false);
+      setError(err instanceof Error ? err.message : "Stopping failed.");
+    });
+  };
+  return { stopping, error, press };
+}
+
+interface StopButtonProps {
+  stopping: boolean;
+  onPress: () => void;
+  label?: string;
+  /** Takes keyboard focus if the button disappears while focused. */
+  focusAfter: RefObject<HTMLElement | null>;
+  children: string;
+}
+
+/** Present only while there is something to stop. It goes away as soon as
+ * there isn't, pressed or not, which would otherwise drop keyboard focus to
+ * the top of the page. */
+function StopButton({ stopping, onPress, label, focusAfter, children }: StopButtonProps) {
+  const ref = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    const button = ref.current;
+    const target = focusAfter.current;
+    return () => {
+      // Runs just before the button leaves the page, while it still has focus.
+      if (document.activeElement === button) target?.focus();
+    };
+  }, [focusAfter]);
+  return (
+    <button ref={ref} type="button" aria-label={label} aria-disabled={stopping} onClick={onPress} className={STOP_BUTTON}>
+      {children}
+    </button>
+  );
+}
+
+function RunAgentRow({ runId, agent }: { runId: string; agent: RunAgentView }) {
   const [contextOpen, setContextOpen] = useState(false);
   const [resultOpen, setResultOpen] = useState(false);
   const id = useId();
@@ -131,6 +187,9 @@ function RunAgentRow({ agent }: { agent: RunAgentView }) {
   const stopped = agent.status === "failed" || agent.status === "cancelled";
   const summary = summaryLine(agent);
   const meta = agentMeta(agent);
+  const finished = agent.status !== null && TERMINAL_STATUSES.has(agent.status);
+  const stop = useStop(() => stopAgent(runId, agent.agent_id));
+  const graphButtonRef = useRef<HTMLButtonElement>(null);
   return (
     <li
       data-testid={`run-agent-${agent.agent_id}`}
@@ -172,6 +231,7 @@ function RunAgentRow({ agent }: { agent: RunAgentView }) {
               </button>
             )}
             <button
+              ref={graphButtonRef}
               type="button"
               aria-expanded={contextOpen}
               aria-controls={`${id}-context`}
@@ -181,6 +241,16 @@ function RunAgentRow({ agent }: { agent: RunAgentView }) {
             >
               {contextOpen ? "Hide graph" : "View graph"}
             </button>
+            {!finished && (
+              <StopButton
+                stopping={stop.stopping}
+                onPress={stop.press}
+                label={`${stop.stopping ? "Stopping" : "Stop"} ${agent.agent_id}`}
+                focusAfter={graphButtonRef}
+              >
+                {stop.stopping ? "Stopping…" : "Stop"}
+              </StopButton>
+            )}
           </div>
         </div>
         {/* An error is shown in full; everything else keeps to one line. */}
@@ -195,6 +265,11 @@ function RunAgentRow({ agent }: { agent: RunAgentView }) {
         >
           {summary}
         </p>
+        {stop.error && !finished && (
+          <p role="alert" className="mt-space-1 text-small text-status-failed dark:text-status-failed-dark">
+            Not stopped. {stop.error}
+          </p>
+        )}
         {meta.length > 0 && (
           <div className="mt-space-2 flex flex-wrap gap-space-4 text-label text-text2 dark:text-text2-dark">
             {meta.map((item) => (
@@ -316,6 +391,8 @@ export default function RunStatusList({ runId, headingRef }: RunStatusListProps)
   }, []);
 
   const finished = run !== null && isRunFinished(run);
+  const stop = useStop(() => stopRun(runId));
+  const statusRef = useRef<HTMLParagraphElement>(null);
   const counts = run
     ? {
         completed: run.agents.filter((a) => a.status === "completed").length,
@@ -341,17 +418,34 @@ export default function RunStatusList({ runId, headingRef }: RunStatusListProps)
           they read the files you approved and reply with text. Nothing is written.
         </p>
       )}
-      <p aria-live="polite" className="mt-space-2 text-small text-text2 dark:text-text2-dark">
-        {finished && counts
-          ? `Run finished: ${counts.completed} completed, ${counts.failed} failed, ${counts.cancelled} cancelled.`
-          : error
-            ? "Live updates stopped. This list may be out of date."
-            : reconnecting
-              ? "Live updates dropped. Reconnecting…"
-              : run === null
-                ? "Starting…"
-                : `Running: ${run.agents.filter((a) => a.status !== null && TERMINAL_STATUSES.has(a.status)).length} of ${run.agents.length} agents finished.`}
-      </p>
+      <div className="mt-space-2 flex flex-wrap items-center justify-between gap-space-3">
+        <p
+          ref={statusRef}
+          tabIndex={-1}
+          aria-live="polite"
+          className="text-small text-text2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 dark:text-text2-dark"
+        >
+          {finished && counts
+            ? `Run finished: ${counts.completed} completed, ${counts.failed} failed, ${counts.cancelled} cancelled.`
+            : error
+              ? "Live updates stopped. This list may be out of date."
+              : reconnecting
+                ? "Live updates dropped. Reconnecting…"
+                : run === null
+                  ? "Starting…"
+                  : `Running: ${run.agents.filter((a) => a.status !== null && TERMINAL_STATUSES.has(a.status)).length} of ${run.agents.length} agents finished.`}
+        </p>
+        {run && !finished && (
+          <StopButton stopping={stop.stopping} onPress={stop.press} focusAfter={statusRef}>
+            {stop.stopping ? "Stopping run…" : "Stop run"}
+          </StopButton>
+        )}
+      </div>
+      {stop.error && !finished && (
+        <p role="alert" className="mt-space-2 text-small text-status-failed dark:text-status-failed-dark">
+          Run not stopped. {stop.error}
+        </p>
+      )}
       {run?.error && (
         <p className="mt-space-2 text-small font-semibold text-status-failed dark:text-status-failed-dark">
           {run.error}
@@ -374,7 +468,7 @@ export default function RunStatusList({ runId, headingRef }: RunStatusListProps)
       {run && (
         <ul className="mt-space-3 flex flex-col gap-space-3">
           {run.agents.map((agent) => (
-            <RunAgentRow key={agent.agent_id} agent={agent} />
+            <RunAgentRow key={agent.agent_id} runId={runId} agent={agent} />
           ))}
         </ul>
       )}

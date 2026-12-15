@@ -49,6 +49,37 @@ class FakeAgentClient:
         return [c for c in self.calls if agent_id_of(c) == agent_id]
 
 
+class _FakeStream:
+    """The parts of the SDK's async message stream the Engine uses, backed
+    by a fake's blocking `messages.create`."""
+
+    def __init__(self, create: Callable, kwargs: dict) -> None:
+        self._create, self._kwargs = create, kwargs
+
+    async def __aenter__(self) -> "_FakeStream":
+        return self
+
+    async def __aexit__(self, *exc) -> None: ...
+
+    async def get_final_message(self):
+        return self._create(**self._kwargs)
+
+
+class _AsyncFake:
+    def __init__(self, client) -> None:
+        self.messages = SimpleNamespace(stream=lambda **kwargs: _FakeStream(client.messages.create, kwargs))
+
+    async def __aenter__(self) -> "_AsyncFake":
+        return self
+
+    async def __aexit__(self, *exc) -> None: ...
+
+
+def agent_client_factory(client) -> Callable:
+    """A fake client in the form agents use: a factory of async clients."""
+    return lambda: _AsyncFake(client)
+
+
 @pytest.fixture
 def fake_agent_client() -> FakeAgentClient:
     return FakeAgentClient()
