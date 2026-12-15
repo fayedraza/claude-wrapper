@@ -22,7 +22,6 @@ though the fields exist in the same `output_format` schema.
 
 from __future__ import annotations
 
-import fnmatch
 from pathlib import Path
 
 import anthropic
@@ -31,6 +30,7 @@ from brain.settings_router.router import sanitize_slug
 
 from .flight_path import select_flight_path
 from .models import AgentSpec, DagBlueprint, Node
+from .secret_files import is_secret_path
 
 MODEL = "claude-opus-5"
 # Opus 5's thinking is on by default and counts against max_tokens, and each
@@ -45,27 +45,6 @@ MAX_TOKENS = 16000
 _MAX_CHARS_PER_FILE = 4000
 _MAX_CONTEXT_CHARS = 60000
 _SKIP_DIR_NAMES = {".git", ".claude", "node_modules", "__pycache__", ".venv", "venv"}
-
-# Filenames that commonly hold secrets -- never read these into the context
-# sent to Claude's API, even though they aren't in a skipped directory.
-# Matched against the filename only (fnmatch, case-sensitive), not the full
-# path.
-_SECRET_FILE_PATTERNS = (
-    ".env",
-    ".env.*",
-    "*.pem",
-    "*.key",
-    "id_rsa*",
-    "*.p12",
-    "*credentials*.json",
-    ".npmrc",
-    ".netrc",
-)
-
-
-def _is_secret_file(name: str) -> bool:
-    return any(fnmatch.fnmatch(name, pattern) for pattern in _SECRET_FILE_PATTERNS)
-
 
 SYSTEM_PROMPT = """\
 You are the Meta-Planner for Claude Wrapper, a tool that runs a main
@@ -143,8 +122,9 @@ def _read_project_context(project_root: Path) -> str:
     """Read a bounded snapshot of the project root as decomposition context.
 
     Skips `.claude/`, `.git/`, and common build/dependency directories, plus
-    well-known secret-bearing filenames (`.env`, `*.pem`, `id_rsa*`, etc. --
-    see `_SECRET_FILE_PATTERNS`) so credentials are never sent to Claude's
+    well-known secret-bearing filenames (`.env`, `*.pem`, `id_rsa*`, etc.,
+    case-insensitive) and anything under a secret directory (`.ssh/`,
+    `.aws/`, `.gnupg/`) -- see `secret_files.py` -- so credentials are never sent to Claude's
     API as decomposition context. If nothing else exists, says so explicitly
     so the LLM scopes agents for a greenfield/new codebase rather than
     assuming existing code.
@@ -159,9 +139,9 @@ def _read_project_context(project_root: Path) -> str:
             continue
         if any(part in _SKIP_DIR_NAMES for part in path.parts):
             continue
-        if _is_secret_file(path.name):
-            continue
         relative = path.relative_to(project_root).as_posix()
+        if is_secret_path(relative):
+            continue
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:

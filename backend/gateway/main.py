@@ -14,6 +14,10 @@ half of FR-5): `GET/POST /api/permission-grants`,
 in. Story 2.1 adds the Meta-Planner surface: `POST /api/meta-planner/decompose`
 asks Claude to decompose a submitted intent into a `DagBlueprint` (main
 orchestrator + subagents) -- read-only preview, nothing written or executed.
+Story 3.1a adds the Pre-Flight surface: `POST /api/preflight/checklist`
+derives per-agent file/MCP access items from a blueprint, and
+`POST /api/preflight/approve` returns the approved plan for per-run
+decisions -- neither persists anything nor starts a run.
 WebSocket/SSE handlers and Redis-mirror reads (AD-9) are built in later
 stories -- see
 `_bmad-output/planning-artifacts/architecture/architecture-claude-wrapper-2026-08-30/ARCHITECTURE-SPINE.md`.
@@ -34,6 +38,14 @@ from brain.meta_planner.decompose import (
     decompose_task,
 )
 from brain.meta_planner.models import DagBlueprint
+from brain.meta_planner.preflight import (
+    PreflightBlueprintError,
+    PreflightChecklist,
+    PreflightDecision,
+    PreflightValidationError,
+    apply_decisions,
+    build_checklist,
+)
 from brain.settings_router.apply import apply_action
 from brain.settings_router.grants import (
     PermissionGrantNotFoundError,
@@ -101,6 +113,11 @@ class DecomposeRequest(BaseModel):
     intent: str
 
 
+class PreflightApproveRequest(BaseModel):
+    blueprint: DagBlueprint
+    decisions: list[PreflightDecision]
+
+
 @app.exception_handler(SettingsPathError)
 async def handle_settings_path_error(request: Request, exc: SettingsPathError) -> JSONResponse:
     return JSONResponse(
@@ -163,6 +180,30 @@ async def handle_meta_planner_llm_error(request: Request, exc: MetaPlannerLLMErr
     )
 
 
+@app.exception_handler(PreflightBlueprintError)
+async def handle_preflight_blueprint_error(request: Request, exc: PreflightBlueprintError) -> JSONResponse:
+    # Story 3.1a: the submitted blueprint has duplicate ids (two agents share
+    # a node_id, or one agent repeats a node id), so item identity is
+    # ambiguous. Subclasses PreflightValidationError; Starlette matches this
+    # more specific handler first via the exception's MRO.
+    return JSONResponse(
+        status_code=400,
+        content=ErrorEnvelope(error_code="preflight.invalid_blueprint", message=str(exc)).model_dump(),
+    )
+
+
+@app.exception_handler(PreflightValidationError)
+async def handle_preflight_validation_error(request: Request, exc: PreflightValidationError) -> JSONResponse:
+    # Story 3.1a: a decision is rejected when it references an unknown agent
+    # or node (stale keys, I/O matrix), names a node that isn't a checklist
+    # item (claude_context or non-required), duplicates another decision for
+    # the same item, or when any item has no decision at all.
+    return JSONResponse(
+        status_code=400,
+        content=ErrorEnvelope(error_code="preflight.invalid_decision", message=str(exc)).model_dump(),
+    )
+
+
 @app.exception_handler(PermissionGrantNotFoundError)
 async def handle_permission_grant_not_found_error(request: Request, exc: PermissionGrantNotFoundError) -> JSONResponse:
     # I/O matrix: "Revoke unknown/already-revoked id -- Error shown, list re-fetches", 404 envelope.
@@ -207,6 +248,28 @@ def decompose(
     """
     project_root = claude_dir.parent
     return decompose_task(payload.intent, project_root, client)
+
+
+@app.post("/api/preflight/checklist", response_model=PreflightChecklist)
+def preflight_checklist(
+    blueprint: DagBlueprint,
+    claude_dir: Path = Depends(get_claude_dir),
+) -> PreflightChecklist:
+    """Story 3.1a: derive the per-agent file/MCP checklist for a blueprint.
+    Saved grants are read only to pre-check matching items; nothing is
+    written."""
+    return build_checklist(blueprint, claude_dir)
+
+
+@app.post("/api/preflight/approve", response_model=DagBlueprint)
+def preflight_approve(
+    payload: PreflightApproveRequest,
+    claude_dir: Path = Depends(get_claude_dir),
+) -> DagBlueprint:
+    """Story 3.1a: apply per-run decisions and return the approved plan
+    (rejected nodes removed, flight paths and estimates recomputed). Starts
+    nothing and persists nothing -- no grant, checkpoint, or run."""
+    return apply_decisions(payload.blueprint, payload.decisions, claude_dir.parent)
 
 
 @app.get("/api/settings/current", response_model=CurrentConfiguration)

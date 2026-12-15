@@ -1,0 +1,255 @@
+"""Pre-Flight checklist (Story 3.1a): per-agent file/MCP access items derived
+from a `DagBlueprint`, and the approved plan produced from the user's
+per-item decisions.
+
+Pure and read-only. Nothing here starts a run, calls Claude, writes a
+checkpoint, or writes a `.claude/` grant -- saved grants are only *read* to
+pre-check matching items, and decisions apply to this run only.
+
+Items come only from `required` nodes:
+- file: a `codebase_file` node, or a `local_docs` node with a `source_ref`.
+- mcp: an `mcp` node, labelled by its `source_ref` or else its `topic`
+  (or "unnamed MCP server" when both are blank).
+- `claude_context` nodes are never items.
+
+An item's identity is `(agent node_id, node node_id)`: node ids are only
+unique within one agent. Every item is a read (agents are read-only).
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel
+
+from brain.settings_router.grants import list_grants
+
+from .flight_path import select_flight_path
+from .models import AgentSpec, DagBlueprint, Node
+from .secret_files import is_secret_path
+
+PreflightItemKind = Literal["file", "mcp"]
+
+UNNAMED_MCP_LABEL = "unnamed MCP server"
+
+
+class PreflightItem(BaseModel):
+    agent_id: str
+    node_id: str
+    kind: PreflightItemKind
+    target: str
+    # True for a secret-looking file, or any file outside the project root.
+    sensitive: bool
+    # The file resolves outside the project root (absolute path or `..`).
+    outside_project: bool = False
+    # An MCP item with no source_ref or topic; `target` is a placeholder.
+    unnamed: bool = False
+    pre_approved: bool
+
+
+class PreflightAgentGroup(BaseModel):
+    agent_id: str
+    items: list[PreflightItem]
+
+
+class PreflightChecklist(BaseModel):
+    agents: list[PreflightAgentGroup]
+
+
+class PreflightDecision(BaseModel):
+    agent_id: str
+    node_id: str
+    approved: bool
+
+
+class PreflightValidationError(ValueError):
+    """A decision references an unknown agent or a non-item node, an item
+    has no decision, or one item has two decisions."""
+
+
+class PreflightBlueprintError(PreflightValidationError):
+    """The blueprint itself is ambiguous: two agents share a node_id, or one
+    agent has duplicate node ids, so item identity isn't well defined."""
+
+
+def _check_unique_ids(blueprint: DagBlueprint) -> None:
+    seen_agents: set[str] = set()
+    for agent in blueprint.agents:
+        if agent.node_id in seen_agents:
+            raise PreflightBlueprintError(f"More than one agent has node_id {agent.node_id!r}")
+        seen_agents.add(agent.node_id)
+        seen_nodes: set[str] = set()
+        for node in agent.nodes:
+            if node.node_id in seen_nodes:
+                raise PreflightBlueprintError(
+                    f"Agent {agent.node_id!r} has more than one node with node_id {node.node_id!r}"
+                )
+            seen_nodes.add(node.node_id)
+
+
+def _item_kind_and_target(node: Node) -> tuple[PreflightItemKind, str] | None:
+    """The checklist item for `node` as `(kind, target)`, or `None` when it
+    isn't one. An MCP item with no usable label gets an empty target here;
+    the caller substitutes the placeholder label."""
+    if not node.required:
+        return None
+    source_ref = (node.source_ref or "").strip()
+    if node.source in ("codebase_file", "local_docs") and source_ref:
+        return "file", source_ref
+    if node.source == "mcp":
+        return "mcp", source_ref or node.topic.strip()
+    return None
+
+
+def _normalize_file_target(project_root: Path, target: str) -> str:
+    """Lexically normalize a file path against the project root, so
+    `./backend/x.py` and `backend/x.py` compare equal. An absolute path is
+    kept as-is (before normalizing). No filesystem access."""
+    path = Path(target.strip())
+    absolute = path if path.is_absolute() else project_root / path
+    return os.path.normpath(str(absolute))
+
+
+def _is_outside_project(project_root: Path, target: str) -> bool:
+    """True when `target` resolves outside `project_root`, lexically (`..`,
+    absolute paths) or through a symlink. The file need not exist. A
+    malformed path counts as outside."""
+    try:
+        root = project_root.resolve()
+        resolved = Path(_normalize_file_target(project_root, target)).resolve()
+        resolved.relative_to(root)
+    except (OSError, ValueError, RuntimeError):
+        return True
+    return False
+
+
+def build_checklist(blueprint: DagBlueprint, claude_dir: Path) -> PreflightChecklist:
+    """Derive the per-agent checklist. An item starts approved only when a
+    saved grant of the same kind matches it (file: same normalized
+    project-relative path; mcp: exact trimmed string). An unnamed MCP item
+    never starts approved.
+
+    Raises `PreflightBlueprintError` on duplicate agent or node ids.
+    """
+    _check_unique_ids(blueprint)
+    project_root = claude_dir.parent
+    grants = list_grants(claude_dir).grants
+    granted_files = {_normalize_file_target(project_root, g.target) for g in grants if g.kind == "file"}
+    granted_mcp = {g.target.strip() for g in grants if g.kind == "mcp"}
+
+    groups: list[PreflightAgentGroup] = []
+    for agent in blueprint.agents:
+        items: list[PreflightItem] = []
+        for node in agent.nodes:
+            resolved = _item_kind_and_target(node)
+            if resolved is None:
+                continue
+            kind, target = resolved
+            outside = False
+            unnamed = False
+            if kind == "file":
+                outside = _is_outside_project(project_root, target)
+                sensitive = outside or is_secret_path(target)
+                pre_approved = _normalize_file_target(project_root, target) in granted_files
+            elif target:
+                sensitive = False
+                pre_approved = target in granted_mcp
+            else:
+                target = UNNAMED_MCP_LABEL
+                unnamed = True
+                sensitive = False
+                pre_approved = False
+            items.append(
+                PreflightItem(
+                    agent_id=agent.node_id,
+                    node_id=node.node_id,
+                    kind=kind,
+                    target=target,
+                    sensitive=sensitive,
+                    outside_project=outside,
+                    unnamed=unnamed,
+                    pre_approved=pre_approved,
+                )
+            )
+        groups.append(PreflightAgentGroup(agent_id=agent.node_id, items=items))
+    return PreflightChecklist(agents=groups)
+
+
+def _item_keys(blueprint: DagBlueprint) -> set[tuple[str, str]]:
+    return {
+        (agent.node_id, node.node_id)
+        for agent in blueprint.agents
+        for node in agent.nodes
+        if _item_kind_and_target(node) is not None
+    }
+
+
+def _remove_nodes(agent: AgentSpec, rejected: set[str], project_root: Path) -> AgentSpec:
+    """Drop `rejected` nodes (and any neighbor references to them) from one
+    agent, then recompute its flight path and estimates. No re-planning."""
+    kept = [
+        node.model_copy(update={"neighbors": [n for n in node.neighbors if n not in rejected]})
+        for node in agent.nodes
+        if node.node_id not in rejected
+    ]
+    return select_flight_path(agent.model_copy(update={"nodes": kept}), project_root)
+
+
+def apply_decisions(
+    blueprint: DagBlueprint, decisions: list[PreflightDecision], project_root: Path
+) -> DagBlueprint:
+    """Return the approved plan: every rejected item's node is removed from
+    its agent, that agent's flight path and estimates are recomputed, and
+    the aggregates are re-summed. Agents with no rejected items are left
+    unchanged.
+
+    Raises `PreflightBlueprintError` on duplicate agent or node ids, and
+    `PreflightValidationError` when a decision references an unknown agent
+    or a node that isn't a checklist item, when one item has more than one
+    decision, or when an item has no decision.
+    """
+    _check_unique_ids(blueprint)
+    agent_ids = {agent.node_id for agent in blueprint.agents}
+    item_keys = _item_keys(blueprint)
+
+    seen: set[tuple[str, str]] = set()
+    rejected_by_agent: dict[str, set[str]] = {}
+    for decision in decisions:
+        key = (decision.agent_id, decision.node_id)
+        if decision.agent_id not in agent_ids:
+            raise PreflightValidationError(f"Unknown agent {decision.agent_id!r}")
+        if key not in item_keys:
+            raise PreflightValidationError(
+                f"Agent {decision.agent_id!r} has no checklist item {decision.node_id!r}"
+            )
+        if key in seen:
+            raise PreflightValidationError(
+                f"More than one decision for item {decision.node_id!r} on agent {decision.agent_id!r}"
+            )
+        seen.add(key)
+        if not decision.approved:
+            rejected_by_agent.setdefault(decision.agent_id, set()).add(decision.node_id)
+
+    missing = item_keys - seen
+    if missing:
+        agent_id, node_id = sorted(missing)[0]
+        raise PreflightValidationError(
+            f"Item {node_id!r} on agent {agent_id!r} has no decision ({len(missing)} missing in total)"
+        )
+
+    agents = [
+        _remove_nodes(agent, rejected_by_agent[agent.node_id], project_root)
+        if agent.node_id in rejected_by_agent
+        else agent
+        for agent in blueprint.agents
+    ]
+    return blueprint.model_copy(
+        update={
+            "agents": agents,
+            "aggregate_estimated_tokens": sum(a.estimated_tokens for a in agents),
+            "aggregate_estimated_duration_seconds": sum(a.estimated_duration_seconds for a in agents),
+            "aggregate_estimated_cost_usd": sum(a.estimated_cost_usd for a in agents),
+        }
+    )

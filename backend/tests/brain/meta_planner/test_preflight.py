@@ -1,0 +1,430 @@
+"""Story 3.1a: Pre-Flight checklist derivation and decision application
+(`brain/meta_planner/preflight.py`), plus the two gateway endpoints."""
+
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from brain.meta_planner.flight_path import select_flight_path
+from brain.meta_planner.models import AgentSpec, DagBlueprint
+from brain.meta_planner.preflight import (
+    PreflightDecision,
+    PreflightValidationError,
+    apply_decisions,
+    build_checklist,
+)
+from brain.settings_router.grants import add_grant, list_grants
+from gateway.main import app, get_claude_dir
+
+
+def _agent(node_id: str, nodes, project_root: Path, parent_id: str | None = None) -> AgentSpec:
+    return select_flight_path(
+        AgentSpec(node_id=node_id, parent_id=parent_id, responsibility=f"{node_id} work", nodes=nodes),
+        project_root,
+    )
+
+
+def _blueprint(agents: list[AgentSpec]) -> DagBlueprint:
+    return DagBlueprint(
+        intent="add OAuth2 login",
+        agents=agents,
+        aggregate_estimated_tokens=sum(a.estimated_tokens for a in agents),
+        aggregate_estimated_duration_seconds=sum(a.estimated_duration_seconds for a in agents),
+        aggregate_estimated_cost_usd=sum(a.estimated_cost_usd for a in agents),
+    )
+
+
+@pytest.fixture
+def mixed_blueprint(make_node, project_root: Path) -> DagBlueprint:
+    (project_root / "backend").mkdir()
+    (project_root / "backend" / "x.py").write_text("x" * 400, encoding="utf-8")
+    orchestrator = _agent(
+        "main",
+        [
+            make_node("ctx", source="claude_context", required=True, neighbors=["code"]),
+            make_node("code", source="codebase_file", source_ref="backend/x.py", required=True, neighbors=["gh"]),
+            make_node("gh", source="mcp", source_ref="github_bridge", required=True),
+            make_node("extra", source="codebase_file", source_ref="backend/other.py", required=False),
+        ],
+        project_root,
+    )
+    worker = _agent(
+        "worker",
+        [
+            make_node("docs", source="local_docs", source_ref="docs/arch.md", required=True),
+            make_node("docs_noref", source="local_docs", source_ref=None, required=True),
+            make_node("search", source="mcp", topic="Web search", required=True),
+        ],
+        project_root,
+        parent_id="main",
+    )
+    return _blueprint([orchestrator, worker])
+
+
+def _items(checklist, agent_id: str):
+    return next(g for g in checklist.agents if g.agent_id == agent_id).items
+
+
+def _approve_all(blueprint: DagBlueprint, claude_dir: Path, **overrides: bool) -> list[PreflightDecision]:
+    checklist = build_checklist(blueprint, claude_dir)
+    return [
+        PreflightDecision(
+            agent_id=item.agent_id,
+            node_id=item.node_id,
+            approved=overrides.get(f"{item.agent_id}:{item.node_id}", True),
+        )
+        for group in checklist.agents
+        for item in group.items
+    ]
+
+
+# --- build_checklist --------------------------------------------------------
+
+
+def test_mixed_items_lists_only_required_file_and_mcp(mixed_blueprint, claude_dir) -> None:
+    checklist = build_checklist(mixed_blueprint, claude_dir)
+
+    main_items = _items(checklist, "main")
+    assert [(i.node_id, i.kind, i.target) for i in main_items] == [
+        ("code", "file", "backend/x.py"),
+        ("gh", "mcp", "github_bridge"),
+    ]
+    worker_items = _items(checklist, "worker")
+    # local_docs with a source_ref is a file item; without one it isn't. An
+    # mcp node with no source_ref is labelled by its topic.
+    assert [(i.node_id, i.kind, i.target) for i in worker_items] == [
+        ("docs", "file", "docs/arch.md"),
+        ("search", "mcp", "Web search"),
+    ]
+    assert all(not i.pre_approved for i in main_items + worker_items)
+
+
+def test_saved_file_grant_pre_checks_normalized_path(mixed_blueprint, claude_dir) -> None:
+    add_grant(claude_dir, "file", "./backend/x.py")
+
+    items = _items(build_checklist(mixed_blueprint, claude_dir), "main")
+
+    assert next(i for i in items if i.node_id == "code").pre_approved is True
+    assert next(i for i in items if i.node_id == "gh").pre_approved is False
+
+
+def test_saved_mcp_grant_pre_checks_exact_trimmed(mixed_blueprint, claude_dir) -> None:
+    add_grant(claude_dir, "mcp", "  github_bridge  ", scope="team")
+
+    items = _items(build_checklist(mixed_blueprint, claude_dir), "main")
+
+    assert next(i for i in items if i.node_id == "gh").pre_approved is True
+
+
+def test_saved_grant_of_other_kind_does_not_pre_check(make_node, project_root, claude_dir) -> None:
+    add_grant(claude_dir, "mcp", "x.py")
+    blueprint = _blueprint(
+        [_agent("main", [make_node("f", source="codebase_file", source_ref="x.py", required=True)], project_root)]
+    )
+
+    items = _items(build_checklist(blueprint, claude_dir), "main")
+
+    assert items[0].pre_approved is False
+
+
+def test_sensitive_file_is_flagged(make_node, project_root, claude_dir) -> None:
+    blueprint = _blueprint(
+        [
+            _agent(
+                "main",
+                [
+                    make_node("env", source="local_docs", source_ref="config/.env", required=True),
+                    make_node("plain", source="local_docs", source_ref="config/app.toml", required=True),
+                ],
+                project_root,
+            )
+        ]
+    )
+
+    items = _items(build_checklist(blueprint, claude_dir), "main")
+
+    assert [(i.node_id, i.sensitive) for i in items] == [("env", True), ("plain", False)]
+
+
+def test_agent_with_only_claude_context_has_no_items(make_node, project_root, claude_dir) -> None:
+    blueprint = _blueprint(
+        [_agent("main", [make_node("ctx", source="claude_context", required=True)], project_root)]
+    )
+
+    checklist = build_checklist(blueprint, claude_dir)
+
+    assert checklist.agents[0].agent_id == "main"
+    assert checklist.agents[0].items == []
+
+
+def test_build_checklist_never_writes_grants(mixed_blueprint, claude_dir) -> None:
+    build_checklist(mixed_blueprint, claude_dir)
+
+    assert list(claude_dir.iterdir()) == []
+    assert list_grants(claude_dir).grants == []
+
+
+# --- apply_decisions --------------------------------------------------------
+
+
+def test_reject_one_item_removes_node_and_recomputes(mixed_blueprint, claude_dir, project_root) -> None:
+    decisions = _approve_all(mixed_blueprint, claude_dir, **{"main:code": False})
+
+    approved = apply_decisions(mixed_blueprint, decisions, project_root)
+
+    main_before = mixed_blueprint.agents[0]
+    main_after = approved.agents[0]
+    assert "code" not in [n.node_id for n in main_after.nodes]
+    assert main_after.flight_path == ["ctx", "gh"]
+    # Dangling neighbor reference to the rejected node is dropped.
+    assert all("code" not in n.neighbors for n in main_after.nodes)
+    assert main_after.estimated_tokens < main_before.estimated_tokens
+    assert main_after == select_flight_path(main_after, project_root)
+    # Other agents unchanged.
+    assert approved.agents[1] == mixed_blueprint.agents[1]
+    # Aggregates equal the sum of per-agent estimates.
+    assert approved.aggregate_estimated_tokens == sum(a.estimated_tokens for a in approved.agents)
+    assert approved.aggregate_estimated_duration_seconds == pytest.approx(
+        sum(a.estimated_duration_seconds for a in approved.agents)
+    )
+    assert approved.aggregate_estimated_cost_usd == pytest.approx(sum(a.estimated_cost_usd for a in approved.agents))
+
+
+def test_approve_all_keeps_plan(mixed_blueprint, claude_dir, project_root) -> None:
+    approved = apply_decisions(mixed_blueprint, _approve_all(mixed_blueprint, claude_dir), project_root)
+
+    assert approved == mixed_blueprint
+
+
+def test_reject_all_still_returns_a_plan(mixed_blueprint, claude_dir, project_root) -> None:
+    decisions = [d.model_copy(update={"approved": False}) for d in _approve_all(mixed_blueprint, claude_dir)]
+
+    approved = apply_decisions(mixed_blueprint, decisions, project_root)
+
+    assert approved.agents[0].flight_path == ["ctx"]
+    assert approved.agents[1].flight_path == ["docs_noref"]
+    assert approved.aggregate_estimated_tokens == sum(a.estimated_tokens for a in approved.agents)
+
+
+@pytest.mark.parametrize(
+    ("agent_id", "node_id"),
+    [
+        ("ghost", "code"),  # unknown agent
+        ("main", "ghost"),  # unknown node
+        ("worker", "code"),  # node exists, but on another agent
+        ("main", "ctx"),  # claude_context: never an item
+        ("main", "extra"),  # non-required: never an item
+    ],
+)
+def test_stale_decision_keys_are_rejected(mixed_blueprint, claude_dir, project_root, agent_id, node_id) -> None:
+    decisions = [*_approve_all(mixed_blueprint, claude_dir), PreflightDecision(agent_id=agent_id, node_id=node_id, approved=True)]
+
+    with pytest.raises(PreflightValidationError):
+        apply_decisions(mixed_blueprint, decisions, project_root)
+
+
+def test_missing_decision_is_rejected(mixed_blueprint, claude_dir, project_root) -> None:
+    decisions = _approve_all(mixed_blueprint, claude_dir)[1:]
+
+    with pytest.raises(PreflightValidationError):
+        apply_decisions(mixed_blueprint, decisions, project_root)
+
+
+def test_duplicate_decision_is_rejected(mixed_blueprint, claude_dir, project_root) -> None:
+    decisions = _approve_all(mixed_blueprint, claude_dir)
+    decisions.append(decisions[0].model_copy(update={"approved": False}))
+
+    with pytest.raises(PreflightValidationError):
+        apply_decisions(mixed_blueprint, decisions, project_root)
+
+
+# --- gateway ----------------------------------------------------------------
+
+
+@pytest.fixture
+def api_client(claude_dir: Path):
+    app.dependency_overrides[get_claude_dir] = lambda: claude_dir
+    try:
+        yield TestClient(app)
+    finally:
+        app.dependency_overrides.pop(get_claude_dir, None)
+
+
+def test_checklist_endpoint(api_client, mixed_blueprint, claude_dir) -> None:
+    add_grant(claude_dir, "file", "./backend/x.py")
+
+    response = api_client.post("/api/preflight/checklist", json=mixed_blueprint.model_dump())
+
+    assert response.status_code == 200
+    groups = response.json()["agents"]
+    assert [g["agent_id"] for g in groups] == ["main", "worker"]
+    assert groups[0]["items"][0] == {
+        "agent_id": "main",
+        "node_id": "code",
+        "kind": "file",
+        "target": "backend/x.py",
+        "sensitive": False,
+        "outside_project": False,
+        "unnamed": False,
+        "pre_approved": True,
+    }
+
+
+def test_approve_endpoint_returns_approved_plan(api_client, mixed_blueprint, claude_dir) -> None:
+    decisions = _approve_all(mixed_blueprint, claude_dir, **{"main:code": False})
+
+    response = api_client.post(
+        "/api/preflight/approve",
+        json={"blueprint": mixed_blueprint.model_dump(), "decisions": [d.model_dump() for d in decisions]},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["agents"][0]["flight_path"] == ["ctx", "gh"]
+    assert body["aggregate_estimated_tokens"] == sum(a["estimated_tokens"] for a in body["agents"])
+    # Per-run only: no grant was written.
+    assert list_grants(claude_dir).grants == []
+
+
+def test_approve_endpoint_stale_key_is_400(api_client, mixed_blueprint, claude_dir) -> None:
+    decisions = [*_approve_all(mixed_blueprint, claude_dir), PreflightDecision(agent_id="ghost", node_id="x", approved=True)]
+
+    response = api_client.post(
+        "/api/preflight/approve",
+        json={"blueprint": mixed_blueprint.model_dump(), "decisions": [d.model_dump() for d in decisions]},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error_code"] == "preflight.invalid_decision"
+
+
+# --- review follow-ups ------------------------------------------------------
+
+
+def test_same_node_id_on_two_agents_rejects_only_one(make_node, project_root, claude_dir) -> None:
+    (project_root / "shared.py").write_text("y" * 800, encoding="utf-8")
+    shared = dict(source="codebase_file", source_ref="shared.py", required=True)
+    blueprint = _blueprint(
+        [
+            _agent("main", [make_node("code", **shared), make_node("ctx", source="claude_context", required=True)], project_root),
+            _agent("worker", [make_node("code", **shared)], project_root, parent_id="main"),
+        ]
+    )
+    decisions = [
+        PreflightDecision(agent_id="main", node_id="code", approved=False),
+        PreflightDecision(agent_id="worker", node_id="code", approved=True),
+    ]
+
+    approved = apply_decisions(blueprint, decisions, project_root)
+
+    assert [n.node_id for n in approved.agents[0].nodes] == ["ctx"]
+    assert approved.agents[0].flight_path == ["ctx"]
+    assert approved.agents[1] == blueprint.agents[1]
+    assert approved.agents[1].flight_path == ["code"]
+
+
+@pytest.mark.parametrize("source_ref", ["../outside.py", "sub/../../outside.py", "/etc/passwd"])
+def test_file_outside_project_is_sensitive(make_node, project_root, claude_dir, source_ref) -> None:
+    blueprint = _blueprint(
+        [_agent("main", [make_node("f", source="local_docs", source_ref=source_ref, required=True)], project_root)]
+    )
+
+    item = _items(build_checklist(blueprint, claude_dir), "main")[0]
+
+    assert item.sensitive is True
+    assert item.outside_project is True
+
+
+def test_file_inside_project_via_dotdot_is_not_outside(make_node, project_root, claude_dir) -> None:
+    blueprint = _blueprint(
+        [_agent("main", [make_node("f", source="local_docs", source_ref="a/../b.md", required=True)], project_root)]
+    )
+
+    item = _items(build_checklist(blueprint, claude_dir), "main")[0]
+
+    assert (item.sensitive, item.outside_project) == (False, False)
+
+
+@pytest.mark.parametrize(
+    "source_ref", ["config/.ENV", "certs/KEY.PEM", ".ssh/config", "home/.aws/config", "x/.GnuPG/pubring.kbx"]
+)
+def test_secret_names_and_dirs_are_sensitive(make_node, project_root, claude_dir, source_ref) -> None:
+    blueprint = _blueprint(
+        [_agent("main", [make_node("f", source="local_docs", source_ref=source_ref, required=True)], project_root)]
+    )
+
+    item = _items(build_checklist(blueprint, claude_dir), "main")[0]
+
+    assert item.sensitive is True
+    assert item.outside_project is False
+
+
+def test_unnamed_mcp_gets_placeholder_and_is_never_pre_checked(make_node, project_root, claude_dir) -> None:
+    add_grant(claude_dir, "mcp", "unnamed MCP server")
+    blueprint = _blueprint(
+        [_agent("main", [make_node("m", source="mcp", source_ref=None, topic="   ", required=True)], project_root)]
+    )
+
+    item = _items(build_checklist(blueprint, claude_dir), "main")[0]
+
+    assert item.target == "unnamed MCP server"
+    assert item.unnamed is True
+    assert item.pre_approved is False
+
+
+def _dup_agent_blueprint(make_node, project_root) -> DagBlueprint:
+    node = make_node("code", source="local_docs", source_ref="a.md", required=True)
+    return _blueprint([_agent("main", [node], project_root), _agent("main", [node], project_root, parent_id="main")])
+
+
+def _dup_node_blueprint(make_node, project_root) -> DagBlueprint:
+    node = make_node("code", source="local_docs", source_ref="a.md", required=True)
+    return _blueprint([_agent("main", [node, node], project_root)])
+
+
+@pytest.mark.parametrize("factory", [_dup_agent_blueprint, _dup_node_blueprint])
+def test_duplicate_ids_are_rejected(make_node, project_root, claude_dir, factory) -> None:
+    blueprint = factory(make_node, project_root)
+
+    with pytest.raises(PreflightValidationError):
+        build_checklist(blueprint, claude_dir)
+    with pytest.raises(PreflightValidationError):
+        apply_decisions(blueprint, [], project_root)
+
+
+@pytest.mark.parametrize("factory", [_dup_agent_blueprint, _dup_node_blueprint])
+def test_gateway_duplicate_ids_is_400(api_client, make_node, project_root, factory) -> None:
+    blueprint = factory(make_node, project_root).model_dump()
+
+    checklist = api_client.post("/api/preflight/checklist", json=blueprint)
+    approve = api_client.post("/api/preflight/approve", json={"blueprint": blueprint, "decisions": []})
+
+    for response in (checklist, approve):
+        assert response.status_code == 400
+        assert response.json()["error_code"] == "preflight.invalid_blueprint"
+
+
+def test_gateway_missing_decision_is_400(api_client, mixed_blueprint, claude_dir) -> None:
+    decisions = _approve_all(mixed_blueprint, claude_dir)[1:]
+
+    response = api_client.post(
+        "/api/preflight/approve",
+        json={"blueprint": mixed_blueprint.model_dump(), "decisions": [d.model_dump() for d in decisions]},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error_code"] == "preflight.invalid_decision"
+
+
+def test_gateway_duplicate_decision_is_400(api_client, mixed_blueprint, claude_dir) -> None:
+    decisions = _approve_all(mixed_blueprint, claude_dir)
+    decisions.append(decisions[0])
+
+    response = api_client.post(
+        "/api/preflight/approve",
+        json={"blueprint": mixed_blueprint.model_dump(), "decisions": [d.model_dump() for d in decisions]},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error_code"] == "preflight.invalid_decision"

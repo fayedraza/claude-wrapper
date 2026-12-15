@@ -189,6 +189,7 @@ Findings surfaced incidentally during review that are pre-existing or out of sco
   summary: Cancelling a decompose or Settings propose request in the browser (resubmit, drawer close, timeout) doesn't stop the backend's Claude call, so the tokens are still spent and the result is discarded.
   evidence: `backend/gateway/main.py:196` (`decompose`) and the Settings propose endpoint are sync `def` handlers using the sync `anthropic.Anthropic` client, so a client disconnect is never observed. Saving tokens needs async endpoints with `AsyncAnthropic`, watching `request.is_disconnected()` and cancelling the in-flight call. The human asked to log this rather than expand the current spec (they want cancellation specifically to save tokens).
 
+- **RESOLVED (2026-12-14, human decision during Story 3.1 planning):** only `depends_on` edges order execution; `parent_id` is hierarchy only (who dispatches whom), so a mixed parent/depends_on loop cannot deadlock and the separate checks are sufficient.
 - source_spec: `_bmad-output/implementation-artifacts/spec-epic-2-followups-pre-epic-3.md`
   summary: `_check_acyclic` checks the `parent_id` tree and the `depends_on` graph separately, so a mixed cycle (e.g. a parent that `depends_on` one of its own descendants) is accepted.
   evidence: Raised by the blind-hunter review. Whether a mixed cycle actually deadlocks depends on how the Epic 3 Engine dispatches children relative to their parent (not yet designed). Revisit in Story 3.1 when the dispatch order is defined, and extend the check to the combined graph if parents wait on children's dependencies.
@@ -196,3 +197,11 @@ Findings surfaced incidentally during review that are pre-existing or out of sco
 - source_spec: `_bmad-output/implementation-artifacts/spec-epic-2-followups-pre-epic-3.md`
   summary: The frontend's 300 s LLM timeout is shorter than the backend Anthropic client's (SDK default 10 min, with 2 retries), so the UI can report a timeout while the backend is still running, and billing, the Claude call.
   evidence: Raised by the blind-hunter review. The timeouts were never aligned. Fix alongside the backend-cancellation follow-up above: set an explicit backend client timeout below the frontend's, or cancel the backend call on client disconnect.
+
+- source_spec: none
+  summary: Story 3.1b: start the run after Pre-Flight approval. The Engine ingests the approved blueprint, dispatches agents in `depends_on` order (parent_id is hierarchy only), and runs each agent as one real, read-only Claude call limited to its approved context. Includes the Redis checkpointer, durable status writes, and the flat-key mirror.
+  evidence: Split from Story 3.1 by the human (2026-12-14) so the Pre-Flight checklist (3.1a) ships and is reviewed first. Decisions already made: agents do a real Claude call with read-only access to approved files only (no file writes); only depends_on edges order execution.
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-3-1a-preflight-checklist.md`
+  summary: `POST /api/preflight/approve` trusts the whole blueprint the browser sends back. Only the rejected agents' estimates and the aggregates are recomputed, and nothing ties the approved plan to the checklist the user saw. Story 3.1b must not run a client-supplied plan as-is.
+  evidence: Raised by the blind-hunter review. A client could, for example, flip a sensitive node to `required: false` so it never appears as a checklist item yet stays in the plan. Storing the plan server-side was deliberately left to 3.1b ("Ask First" in the 3.1a spec). 3.1b should persist the decomposed blueprint server-side (e.g. keyed by a plan id), build the checklist and apply decisions against that stored copy, and have the Engine ingest only that copy.
