@@ -1,0 +1,17 @@
+"""Engine error types, mapped to the error envelope by the Gateway."""
+
+
+class StoreUnavailableError(RuntimeError):
+    """Redis (plan store, mirror, or checkpointer) could not be reached."""
+
+
+class PlanNotFoundError(LookupError):
+    """No stored plan for this `plan_id` (never existed or expired)."""
+
+
+class RunNotFoundError(LookupError):
+    """No run mirror for this `run_id`."""
+
+
+class RunCorruptError(RuntimeError):
+    """The run's mirror records exist but can't be read (malformed data)."""

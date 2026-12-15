@@ -3,16 +3,18 @@
 import { useEffect, useRef, useState } from "react";
 
 import PermissionManagerDrawer from "@/components/permission-manager/PermissionManagerDrawer";
+import PreflightChecklist from "@/components/preflight/PreflightChecklist";
 import SettingsDrawer from "@/components/settings/SettingsDrawer";
+import RunStatusList from "@/components/run/RunStatusList";
 import ProposedAgentList from "@/components/task-list/ProposedAgentList";
 import { isAbortError } from "@/lib/api-fetch";
-import { decomposeTask, type DagBlueprint } from "@/lib/meta-planner-api";
+import { decomposeTask, type PlannedBlueprint } from "@/lib/meta-planner-api";
 
 type DecomposeState =
   | { phase: "idle" }
   | { phase: "loading" }
   | { phase: "error"; message: string }
-  | { phase: "result"; blueprint: DagBlueprint };
+  | { phase: "result"; blueprint: PlannedBlueprint; runId: string | null };
 
 /**
  * App shell (Story 1.2's first real frontend surface). A persistent header
@@ -21,14 +23,21 @@ type DecomposeState =
  * persistent header entry next to Settings). Story 2.1 replaces the
  * placeholder `<main>` with the Meta-Planner preview (EXPERIENCE.md "Task
  * List (planned)"): submit an intent, see the proposed agent breakdown --
- * read-only, nothing executes. The full two-pane task-list/canvas live-run
- * layout belongs to later Epic 2/3 stories.
+ * nothing executes until the user approves. Story 3.1b: Approve & Run in the
+ * Pre-Flight checklist starts the run, and the proposed plan is replaced by
+ * the run's status list. The full two-pane task-list/canvas live-run layout
+ * belongs to later Epic 3 stories.
  */
 export default function Home() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   const [intent, setIntent] = useState("");
   const [decomposeState, setDecomposeState] = useState<DecomposeState>({ phase: "idle" });
+  const [preflightOpen, setPreflightOpen] = useState(false);
+  // True while Approve & Run's start request is in flight: a new intent is
+  // blocked so the run can never start invisibly.
+  const [runStarting, setRunStarting] = useState(false);
+  const runHeadingRef = useRef<HTMLHeadingElement>(null);
   // The in-flight decompose request, if any -- aborted on resubmit (so only
   // the latest result is ever shown) and on unmount (decompose is read-only,
   // so aborting it never leaves a half-applied server-side write).
@@ -40,9 +49,16 @@ export default function Home() {
 
   useEffect(() => () => decomposeAbortRef.current?.abort(), []);
 
+  function openPreflight() {
+    // One overlay at a time: each has its own Escape/Tab listener.
+    setSettingsOpen(false);
+    setPermissionsOpen(false);
+    setPreflightOpen(true);
+  }
+
   async function handleSubmit() {
     const trimmed = intent.trim();
-    if (!trimmed) return;
+    if (!trimmed || runStarting) return;
     if (inFlightIntentRef.current === trimmed) return; // same intent already in flight
 
     decomposeAbortRef.current?.abort();
@@ -50,11 +66,13 @@ export default function Home() {
     decomposeAbortRef.current = controller;
     inFlightIntentRef.current = trimmed;
 
+    // Resubmitting clears any open review and stops showing (and polling) any run.
+    setPreflightOpen(false);
     setDecomposeState({ phase: "loading" });
     try {
       const blueprint = await decomposeTask(trimmed, controller.signal);
       if (controller.signal.aborted) return;
-      setDecomposeState({ phase: "result", blueprint });
+      setDecomposeState({ phase: "result", blueprint, runId: null });
     } catch (error) {
       if (isAbortError(error) || controller.signal.aborted) return; // superseded or unmounted
       setDecomposeState({
@@ -82,6 +100,7 @@ export default function Home() {
               // must never both be mounted together.
               setPermissionsOpen(true);
               setSettingsOpen(false);
+              setPreflightOpen(false);
             }}
             className="rounded-sm border border-black/10 bg-surface px-space-4 py-space-2 text-small font-semibold text-text1 transition-colors hover:bg-bg focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 dark:border-white/10 dark:bg-surface-dark dark:text-text1-dark dark:hover:bg-bg-dark"
           >
@@ -92,6 +111,7 @@ export default function Home() {
             onClick={() => {
               setSettingsOpen(true);
               setPermissionsOpen(false);
+              setPreflightOpen(false);
             }}
             className="rounded-sm border border-black/10 bg-surface px-space-4 py-space-2 text-small font-semibold text-text1 transition-colors hover:bg-bg focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 dark:border-white/10 dark:bg-surface-dark dark:text-text1-dark dark:hover:bg-bg-dark"
           >
@@ -124,7 +144,7 @@ export default function Home() {
           onClick={() => void handleSubmit()}
           // Deliberately NOT disabled while loading: resubmitting aborts the
           // in-flight decompose (handleSubmit) and only the latest result is shown.
-          disabled={!intent.trim()}
+          disabled={!intent.trim() || runStarting}
           className="mt-space-3 self-start rounded-sm bg-accent px-space-4 py-space-2 text-small font-semibold text-white shadow-[0_2px_8px_rgba(45,156,219,.28)] transition-transform active:scale-[0.98] focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:opacity-50"
         >
           {decomposeState.phase === "loading" ? "Decomposing…" : "Decompose task"}
@@ -136,7 +156,7 @@ export default function Home() {
           </p>
         )}
 
-        {decomposeState.phase === "result" && (
+        {decomposeState.phase === "result" && decomposeState.runId === null && (
           <div className="mt-space-5">
             <p className="mb-space-2 text-label font-bold uppercase tracking-wide text-text2 dark:text-text2-dark">
               Proposed agents
@@ -147,7 +167,20 @@ export default function Home() {
               aggregateEstimatedDurationSeconds={decomposeState.blueprint.aggregate_estimated_duration_seconds}
               aggregateEstimatedCostUsd={decomposeState.blueprint.aggregate_estimated_cost_usd}
             />
+            {decomposeState.blueprint.agents.length > 0 && (
+              <button
+                type="button"
+                onClick={openPreflight}
+                className="mt-space-4 rounded-sm bg-accent px-space-4 py-space-2 text-small font-semibold text-white shadow-[0_2px_8px_rgba(45,156,219,.28)] transition-transform active:scale-[0.98] focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+              >
+                Review access
+              </button>
+            )}
           </div>
+        )}
+
+        {decomposeState.phase === "result" && decomposeState.runId !== null && (
+          <RunStatusList key={decomposeState.runId} runId={decomposeState.runId} headingRef={runHeadingRef} />
         )}
 
         {decomposeState.phase === "idle" && (
@@ -159,6 +192,20 @@ export default function Home() {
         )}
       </main>
 
+      {decomposeState.phase === "result" && preflightOpen && (
+        <PreflightChecklist
+          blueprint={decomposeState.blueprint}
+          onClose={() => setPreflightOpen(false)}
+          onStartingChange={setRunStarting}
+          onStarted={(runId) => {
+            setPreflightOpen(false);
+            setDecomposeState((prev) => (prev.phase === "result" ? { ...prev, runId } : prev));
+            // The "Review access" button is replaced by the run view, so
+            // move focus to its heading instead of losing it to <body>.
+            window.requestAnimationFrame(() => runHeadingRef.current?.focus());
+          }}
+        />
+      )}
       <SettingsDrawer open={settingsOpen} onClose={() => setSettingsOpen(false)} />
       <PermissionManagerDrawer open={permissionsOpen} onClose={() => setPermissionsOpen(false)} />
     </div>

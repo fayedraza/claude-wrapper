@@ -25,6 +25,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from brain.json_files import read_json_object
+
 from .models import GrantScope, PermissionGrant, PermissionGrantKind, PermissionGrantsList
 
 _SCOPE_FILENAMES: dict[GrantScope, str] = {
@@ -53,24 +55,9 @@ def _settings_path(claude_dir: Path, scope: GrantScope) -> Path:
 
 
 def _read_settings(path: Path) -> dict[str, Any]:
-    """Read a settings file as a dict, tolerating a missing or malformed file.
-
-    A missing file (no `.claude/` yet, or this specific file doesn't exist)
-    is "no grants yet" (I/O matrix) -- an empty dict, not an error. A
-    malformed (non-JSON, or JSON that isn't an object) file is treated the
-    same way rather than crashing; a genuine filesystem-level failure
-    (permission denied, ...) is left unguarded here so it propagates to the
-    gateway's global `@app.exception_handler(OSError)`, same as the rest of
-    this app.
-    """
-    if not path.is_file():
-        return {}
-    text = path.read_text(encoding="utf-8", errors="replace")
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError:
-        return {}
-    return data if isinstance(data, dict) else {}
+    """Read a settings file as a dict, tolerating a missing or malformed file
+    ("no grants yet", I/O matrix). See `brain.json_files.read_json_object`."""
+    return read_json_object(path)
 
 
 def _write_settings(path: Path, data: dict[str, Any]) -> None:

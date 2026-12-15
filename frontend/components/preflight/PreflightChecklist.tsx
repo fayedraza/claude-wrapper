@@ -1,0 +1,413 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+
+import { isAbortError } from "@/lib/api-fetch";
+import type { PlannedBlueprint } from "@/lib/meta-planner-api";
+import {
+  getPreflightChecklist,
+  type PreflightChecklist as PreflightChecklistData,
+  type PreflightItem,
+} from "@/lib/preflight-api";
+import { startRun } from "@/lib/runs-api";
+
+type ChecklistState =
+  | { phase: "loading" }
+  | { phase: "error"; message: string }
+  | { phase: "loaded"; checklist: PreflightChecklistData };
+
+interface PreflightChecklistProps {
+  /** The stored plan: the checklist and run start send only its `plan_id`. */
+  blueprint: PlannedBlueprint;
+  onClose: () => void;
+  /** Called with the new run's id once Approve & Run has started it. */
+  onStarted: (runId: string) => void;
+  /** Told when a run start begins and ends, so the page can block a new
+   * intent meanwhile (a run must never start invisibly). */
+  onStartingChange?: (starting: boolean) => void;
+}
+
+const DIALOG_HEADING_ID = "preflight-checklist-heading";
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select, textarea, [tabindex]:not([tabindex="-1"])';
+
+/** Item identity is `(agent_id, node_id)` -- node ids are only unique per agent. */
+function itemKey(item: Pick<PreflightItem, "agent_id" | "node_id">): string {
+  return `${item.agent_id}\u0000${item.node_id}`;
+}
+
+function itemNote(item: PreflightItem): string {
+  if (item.unnamed) return "Read-only MCP access. The plan did not name this server.";
+  if (item.kind === "mcp") {
+    return item.saved_grant ? "Read-only MCP access. Matches a saved grant." : "Read-only MCP access.";
+  }
+  return item.saved_grant ? "Read access only. Matches a saved grant." : "Read access only.";
+}
+
+/** The text that goes with the trouble-colour flag (never colour alone). */
+function sensitiveNote(item: PreflightItem): string | null {
+  if (item.outside_project) return "Outside this project — this file is not under the project folder. Read access only.";
+  if (item.sensitive) return "Sensitive — this file likely contains secrets. Read access only.";
+  return null;
+}
+
+/**
+ * Pre-Flight checklist overlay (Story 3.1a, `key-preflight-checklist.html`):
+ * one checkbox per file/MCP item, grouped by agent. Checked means approved,
+ * unchecked means rejected, so every item always has a decision. The backend
+ * picks the initial state (`pre_approved`): items the agent needs start
+ * checked unless sensitive, outside the project or unnamed; optional items
+ * start unchecked; a saved grant also checks its item. Decisions apply to this run only -- nothing is written to
+ * `.claude/`. Approve & Run (Story 3.1b) sends the decisions with the
+ * stored plan's id and starts the run.
+ *
+ * Dialog chrome mirrors `PermissionManagerDrawer` (focus trap, Escape,
+ * backdrop close, focus restore), as a centered panel instead of a
+ * right-docked one. Rendered only while open, so every opening starts from
+ * a fresh checklist fetch; unmounting restores focus to the opener.
+ */
+export default function PreflightChecklist({
+  blueprint,
+  onClose,
+  onStarted,
+  onStartingChange,
+}: PreflightChecklistProps) {
+  const [checklistState, setChecklistState] = useState<ChecklistState>({ phase: "loading" });
+  const [approved, setApproved] = useState<Set<string>>(new Set());
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  // Bumped by "Try again" to refetch the checklist after a load error.
+  const [loadAttempt, setLoadAttempt] = useState(0);
+
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const previouslyFocusedRef = useRef<HTMLElement | null>(null);
+  // Set synchronously on the first Approve click, so a second click landing
+  // before the disabled re-render can't start a second run.
+  const submittingRef = useRef(false);
+
+  // While a run is starting, closing is blocked: the start request is never
+  // aborted, and its run_id must reach the page.
+  const requestClose = useCallback(() => {
+    if (!submittingRef.current) onClose();
+  }, [onClose]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        requestClose();
+        return;
+      }
+      if (event.key !== "Tab") return;
+
+      const dialog = dialogRef.current;
+      if (!dialog) return;
+      const focusable = Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+      if (focusable.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const active = document.activeElement;
+
+      if (!dialog.contains(active)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      } else if (event.shiftKey && active === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [requestClose]);
+
+  useEffect(() => {
+    previouslyFocusedRef.current = document.activeElement as HTMLElement | null;
+    const frame = window.requestAnimationFrame(() => {
+      dialogRef.current?.querySelector<HTMLElement>(FOCUSABLE_SELECTOR)?.focus();
+    });
+    return () => {
+      window.cancelAnimationFrame(frame);
+      const opener = previouslyFocusedRef.current;
+      // Skip if the opener left the page (e.g. replaced by the run view).
+      if (opener?.isConnected) opener.focus();
+    };
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+
+    getPreflightChecklist(blueprint.plan_id, controller.signal)
+      .then((checklist) => {
+        if (controller.signal.aborted) return;
+        setApproved(
+          new Set(checklist.agents.flatMap((group) => group.items.filter((i) => i.pre_approved).map(itemKey)))
+        );
+        setChecklistState({ phase: "loaded", checklist });
+      })
+      .catch((error: unknown) => {
+        if (isAbortError(error) || controller.signal.aborted) return;
+        setChecklistState({
+          phase: "error",
+          message: error instanceof Error ? error.message : "Failed to load the access checklist.",
+        });
+      });
+
+    // Closing (or a new plan) drops any in-flight checklist/start call.
+    return () => controller.abort();
+  }, [blueprint.plan_id, loadAttempt]);
+
+  const groups = checklistState.phase === "loaded" ? checklistState.checklist.agents : [];
+  const allItems = groups.flatMap((group) => group.items);
+  const approvedCount = allItems.filter((item) => approved.has(itemKey(item))).length;
+  const agentsById = new Map(blueprint.agents.map((agent) => [agent.node_id, agent]));
+
+  function toggle(item: PreflightItem, checked: boolean) {
+    setApproved((prev) => {
+      const next = new Set(prev);
+      if (checked) next.add(itemKey(item));
+      else next.delete(itemKey(item));
+      return next;
+    });
+  }
+
+  function handleRetry() {
+    setChecklistState({ phase: "loading" });
+    setLoadAttempt((n) => n + 1);
+  }
+
+  async function handleApprove() {
+    if (checklistState.phase !== "loaded" || submittingRef.current) return;
+    submittingRef.current = true;
+    setSubmitting(true);
+    setSubmitError(null);
+    onStartingChange?.(true);
+    let started = false;
+    try {
+      // Deliberately no abort signal: once sent, the start is seen through.
+      const runId = await startRun(
+        blueprint.plan_id,
+        allItems.map((item) => ({
+          agent_id: item.agent_id,
+          node_id: item.node_id,
+          approved: approved.has(itemKey(item)),
+        }))
+      );
+      started = true;
+      submittingRef.current = false;
+      onStartingChange?.(false);
+      onStarted(runId);
+    } catch (error) {
+      setSubmitError(error instanceof Error ? error.message : "Starting the run failed.");
+    } finally {
+      if (!started) {
+        submittingRef.current = false;
+        onStartingChange?.(false);
+        setSubmitting(false);
+      }
+    }
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto px-space-5 py-space-6">
+      <button
+        type="button"
+        aria-label="Close access review"
+        tabIndex={-1}
+        onClick={requestClose}
+        className="fixed inset-0 bg-text1/32 dark:bg-black/50"
+      />
+
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={DIALOG_HEADING_ID}
+        className="relative flex max-h-full w-full max-w-[760px] flex-col overflow-hidden rounded-lg bg-surface shadow-[0_6px_24px_rgba(45,156,219,.10),0_12px_40px_rgba(26,26,46,.18)] dark:bg-surface-dark"
+      >
+        <div className="border-b border-black/5 px-space-5 py-space-5 dark:border-white/10">
+          <div className="flex items-start justify-between gap-space-3">
+            <div>
+              <h2 id={DIALOG_HEADING_ID} className="text-heading-sm font-bold text-text1 dark:text-text1-dark">
+                Review access before this run starts
+              </h2>
+              <p className="mt-space-1 text-small leading-relaxed text-text2 dark:text-text2-dark">
+                These agents are requesting access to run{" "}
+                <strong className="font-semibold text-text1 dark:text-text1-dark">{blueprint.intent}</strong>.
+                Approve or reject each item individually. Only checked items are granted, for this run only.
+              </p>
+            </div>
+            <button
+              type="button"
+              aria-label="Close access review"
+              onClick={requestClose}
+              aria-disabled={submitting}
+              className="flex h-[30px] aria-disabled:opacity-50 w-[30px] flex-shrink-0 items-center justify-center rounded-sm border border-black/10 bg-bg text-text2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 dark:border-white/10 dark:bg-bg-dark dark:text-text2-dark"
+            >
+              &times;
+            </button>
+          </div>
+        </div>
+
+        <div className="flex-1 overflow-y-auto px-space-5 py-space-2">
+          {checklistState.phase === "loading" && (
+            <p className="py-space-4 text-small text-text2 dark:text-text2-dark">Loading…</p>
+          )}
+
+          {checklistState.phase === "error" && (
+            <div className="flex flex-wrap items-center gap-space-3 py-space-4">
+              <p role="alert" className="text-small text-status-failed dark:text-status-failed-dark">
+                {checklistState.message}
+              </p>
+              <button
+                type="button"
+                onClick={handleRetry}
+                className="rounded-md border border-black/15 bg-surface px-space-3 py-space-1 text-small font-semibold text-text1 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 dark:border-white/15 dark:bg-surface-dark dark:text-text1-dark"
+              >
+                Try again
+              </button>
+            </div>
+          )}
+
+          {checklistState.phase === "loaded" && allItems.length === 0 && (
+            <p className="py-space-4 text-small text-text2 dark:text-text2-dark">
+              This plan doesn&apos;t need access to any of your files or MCP servers, so there&apos;s nothing to
+              approve.
+            </p>
+          )}
+
+          {allItems.length > 0 && groups.map((group) => {
+            const agent = agentsById.get(group.agent_id);
+            const selected = group.items.filter((item) => approved.has(itemKey(item))).length;
+            return (
+              <section
+                key={group.agent_id}
+                aria-label={`Access for ${group.agent_id}`}
+                className="border-b border-black/5 py-space-4 last:border-b-0 dark:border-white/10"
+              >
+                <div className="mb-space-3 flex items-center justify-between gap-space-3">
+                  <div className="flex min-w-0 flex-wrap items-baseline gap-space-2">
+                    <span className="text-body font-bold text-text1 dark:text-text1-dark">{group.agent_id}</span>
+                    <span className="text-label text-text2 dark:text-text2-dark">
+                      {agent?.parent_id === null ? "Orchestrator" : agent?.responsibility}
+                    </span>
+                  </div>
+                  {group.items.length > 0 && (
+                    <span className="flex-shrink-0 rounded-full border border-black/10 bg-bg px-space-3 py-[3px] text-label font-semibold text-text2 dark:border-white/10 dark:bg-bg-dark dark:text-text2-dark">
+                      {selected} of {group.items.length} selected
+                    </span>
+                  )}
+                </div>
+
+                {group.items.length === 0 ? (
+                  <p className="text-small text-text2 dark:text-text2-dark">No file or MCP access requested</p>
+                ) : (
+                  <div className="flex flex-col gap-[2px]">
+                    {group.items.map((item) => {
+                      const key = itemKey(item);
+                      const checked = approved.has(key);
+                      return (
+                        <label
+                          key={key}
+                          className="flex cursor-pointer items-start gap-space-3 rounded-md px-space-2 py-space-2 hover:bg-bg dark:hover:bg-bg-dark"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(event) => toggle(item, event.target.checked)}
+                            className="mt-[2px] h-[18px] w-[18px] flex-shrink-0 cursor-pointer rounded-sm accent-accent focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                          />
+                          <span className="min-w-0 flex-1">
+                            <span className="flex flex-wrap items-center gap-space-2">
+                              <span
+                                className={
+                                  item.unnamed
+                                    ? "text-[13px] font-semibold italic text-text2 dark:text-text2-dark"
+                                    : "break-all font-mono text-[13px] font-semibold text-text1 dark:text-text1-dark"
+                                }
+                              >
+                                {item.target}
+                              </span>
+                              <span
+                                className={
+                                  item.kind === "mcp"
+                                    ? "rounded-full bg-status-completed/15 px-space-2 py-[2px] text-[10px] font-bold uppercase tracking-wide text-[#1F7A45] dark:text-status-completed-dark"
+                                    : "rounded-full bg-accent/12 px-space-2 py-[2px] text-[10px] font-bold uppercase tracking-wide text-[#1D6FA0] dark:text-status-executing-dark"
+                                }
+                              >
+                                {item.kind === "mcp" ? "mcp server" : "read"}
+                              </span>
+                              {!item.required && (
+                                <span className="rounded-full border border-black/15 px-space-2 py-[1px] text-label text-text2 dark:border-white/15 dark:text-text2-dark">
+                                  optional
+                                </span>
+                              )}
+                            </span>
+                            {sensitiveNote(item) && (
+                              <span className="mt-[3px] block text-label font-semibold text-status-trouble dark:text-status-trouble-dark">
+                                {sensitiveNote(item)}
+                              </span>
+                            )}
+                            <span className="mt-[3px] block text-label text-text2 dark:text-text2-dark">
+                              {itemNote(item)}
+                            </span>
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            );
+          })}
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-space-3 border-t border-black/5 bg-bg px-space-5 py-space-4 dark:border-white/10 dark:bg-bg-dark">
+          <p className="text-small text-text2 dark:text-text2-dark">
+            {checklistState.phase === "loaded" ? (
+              <>
+                <strong className="text-text1 dark:text-text1-dark">
+                  {approvedCount} of {allItems.length}
+                </strong>{" "}
+                items approved across {groups.length} agent{groups.length === 1 ? "" : "s"}
+              </>
+            ) : (
+              " "
+            )}
+          </p>
+          <div className="flex gap-space-2">
+            <button
+              type="button"
+              onClick={() => setApproved(new Set())}
+              disabled={checklistState.phase !== "loaded" || submitting}
+              className="rounded-md border border-black/15 bg-surface px-space-4 py-space-2 text-small font-semibold text-text1 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:opacity-50 dark:border-white/15 dark:bg-surface-dark dark:text-text1-dark"
+            >
+              Reject all
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleApprove()}
+              disabled={checklistState.phase !== "loaded" || submitting}
+              className="rounded-md bg-accent px-space-4 py-space-2 text-small font-semibold text-white shadow-[0_2px_8px_rgba(45,156,219,.28)] transition-transform active:scale-[0.98] focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:opacity-50"
+            >
+              {submitting ? "Starting…" : "Approve & Run"}
+            </button>
+          </div>
+        </div>
+
+        {submitError && (
+          <p
+            role="alert"
+            className="border-t border-black/5 px-space-5 py-space-3 text-small text-status-failed dark:border-white/10 dark:text-status-failed-dark"
+          >
+            {submitError}
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}

@@ -110,6 +110,26 @@ def test_decompose_task_never_sends_env_file_contents(project_root: Path, make_f
     assert "app.py" in sent_context
 
 
+def test_decompose_task_skips_uppercase_secrets_and_secret_dirs(project_root: Path, make_fake_client) -> None:
+    """Secret detection is case-insensitive and covers secret directories."""
+    (project_root / "KEY.PEM").write_text("UPPER_PEM_SECRET", encoding="utf-8")
+    (project_root / ".ssh").mkdir()
+    (project_root / ".ssh" / "config").write_text("SSH_DIR_SECRET", encoding="utf-8")
+    (project_root / "app.py").write_text("print('hello')", encoding="utf-8")
+    fake_output = DagBlueprint(
+        intent="x",
+        agents=[AgentSpec(node_id="main_orchestrator", parent_id=None, responsibility="x", depends_on=[])],
+    )
+    client = make_fake_client(output=fake_output)
+
+    decompose_task("x", project_root, client)
+
+    sent_context = client.messages.calls[0]["messages"][0]["content"]
+    assert "UPPER_PEM_SECRET" not in sent_context
+    assert "SSH_DIR_SECRET" not in sent_context
+    assert "app.py" in sent_context
+
+
 # ---- blank intent ----------------------------------------------------------
 
 

@@ -1,0 +1,62 @@
+# Manual app test -- a reminder gate, not an automated test.
+#
+# Every PR gets a "Manual app test" check that fails until the PR carries the
+# `manually-tested` label. Run the app locally (scripts/dev.sh), try the
+# change end to end, then add the label. Any new push to the PR removes the
+# label again, so new code always needs a fresh manual test.
+#
+# To make this block merging, mark "Manual app test" as a required status
+# check in the branch protection rules for `main`.
+
+name: Manual app test
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, labeled, unlabeled]
+
+concurrency:
+  group: manual-test-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  manual-test:
+    name: Manual app test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+      issues: write
+
+    steps:
+      - name: Clear the label when new commits are pushed
+        if: github.event.action == 'synchronize' && contains(github.event.pull_request.labels.*.name, 'manually-tested')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          gh pr edit "$PR" --repo "$REPO" --remove-label manually-tested
+          echo "New commits were pushed, so the manually-tested label was removed."
+
+      - name: Check for the manually-tested label
+        env:
+          HAS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'manually-tested') && github.event.action != 'synchronize' }}
+        run: |
+          if [ "$HAS_LABEL" = "true" ]; then
+            echo "Manual app test confirmed by the manually-tested label."
+            exit 0
+          fi
+          {
+            echo "## Manual app test needed"
+            echo ""
+            echo "Before merging, run the app and try this change yourself:"
+            echo ""
+            echo '1. `scripts/dev.sh` (starts Redis, the backend and the frontend)'
+            echo "2. Open http://localhost:3000 and exercise the change end to end"
+            echo '3. `scripts/dev.sh --stop`'
+            echo '4. Add the `manually-tested` label to this PR'
+            echo ""
+            echo "New pushes remove the label, so re-test after every change."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::Manual app test not confirmed. Run the app (scripts/dev.sh), try the change, then add the 'manually-tested' label to this PR."
+          exit 1

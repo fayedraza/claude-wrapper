@@ -61,7 +61,7 @@ _MCP_ROUND_TRIP_SECONDS = 1.5
 _USD_PER_TOKEN = 2.0 / 1_000_000
 
 
-def _resolve_under_project(project_root: Path, source_ref: str) -> Path | None:
+def resolve_under_project(project_root: Path, source_ref: str) -> Path | None:
     """Resolve `source_ref` against `project_root` and return it only if it
     is a real file *and* actually lives under `project_root` -- never trust
     an LLM-proposed `source_ref` as a safe, in-bounds path (mirrors
@@ -102,7 +102,7 @@ def _node_token_cost(node: Node, project_root: Path) -> int:
     estimated straight from its on-disk byte size instead (also rounded up).
     """
     if node.source == "codebase_file" and node.source_ref:
-        resolved = _resolve_under_project(project_root, node.source_ref)
+        resolved = resolve_under_project(project_root, node.source_ref)
         if resolved is not None:
             try:
                 size = resolved.stat().st_size

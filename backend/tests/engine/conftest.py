@@ -1,0 +1,95 @@
+"""Fixtures for Engine tests: a fake Anthropic client whose `messages.create`
+behaves per agent, and blueprint builders. Redis is the shared `fake_redis`
+(tests/conftest.py); the checkpointer is LangGraph's in-memory saver."""
+
+from __future__ import annotations
+
+import re
+import threading
+from collections.abc import Callable
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from brain.meta_planner.flight_path import select_flight_path
+from brain.meta_planner.models import AgentSpec, DagBlueprint, Node
+
+_AGENT_ID = re.compile(r"Your agent id: (\S+)")
+
+
+def agent_id_of(kwargs: dict) -> str:
+    return _AGENT_ID.search(kwargs["messages"][0]["content"]).group(1)
+
+
+class FakeAgentClient:
+    """`messages.create(**kwargs)` records kwargs, then runs the behavior
+    registered for the calling agent: return a string (the reply text) or
+    raise. Unregistered agents reply "<id> done"."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+        self.behaviors: dict[str, Callable[[dict], str]] = {}
+        self._lock = threading.Lock()
+        self.messages = SimpleNamespace(create=self._create)
+
+    def _create(self, **kwargs):
+        with self._lock:
+            self.calls.append(kwargs)
+        agent_id = agent_id_of(kwargs)
+        behavior = self.behaviors.get(agent_id, lambda _kw: f"{agent_id} done")
+        text = behavior(kwargs)
+        return SimpleNamespace(
+            content=[SimpleNamespace(type="text", text=text)],
+            usage=SimpleNamespace(input_tokens=11, output_tokens=7),
+            stop_reason="end_turn",
+        )
+
+    def calls_for(self, agent_id: str) -> list[dict]:
+        return [c for c in self.calls if agent_id_of(c) == agent_id]
+
+
+@pytest.fixture
+def fake_agent_client() -> FakeAgentClient:
+    return FakeAgentClient()
+
+
+@pytest.fixture
+def project_root(tmp_path: Path) -> Path:
+    root = tmp_path / "project"
+    (root / ".claude").mkdir(parents=True)
+    return root
+
+
+@pytest.fixture
+def claude_dir(project_root: Path) -> Path:
+    return project_root / ".claude"
+
+
+def node(node_id: str, **overrides) -> Node:
+    fields = {"node_id": node_id, "topic": node_id, "source": "claude_context", "required": True}
+    fields.update(overrides)
+    return Node(**fields)
+
+
+def agent(node_id: str, project_root: Path, *, depends_on=(), nodes=(), parent_id: str | None = "main") -> AgentSpec:
+    return select_flight_path(
+        AgentSpec(
+            node_id=node_id,
+            parent_id=parent_id,
+            responsibility=f"{node_id} work",
+            depends_on=list(depends_on),
+            nodes=list(nodes),
+        ),
+        project_root,
+    )
+
+
+def blueprint(agents: list[AgentSpec]) -> DagBlueprint:
+    return DagBlueprint(
+        intent="add OAuth2 login",
+        agents=agents,
+        aggregate_estimated_tokens=sum(a.estimated_tokens for a in agents),
+        aggregate_estimated_duration_seconds=sum(a.estimated_duration_seconds for a in agents),
+        aggregate_estimated_cost_usd=sum(a.estimated_cost_usd for a in agents),
+    )

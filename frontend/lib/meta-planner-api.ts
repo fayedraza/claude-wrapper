@@ -66,10 +66,18 @@ export interface DagBlueprint {
   aggregate_estimated_cost_usd: number;
 }
 
+/** Story 3.1b: a decomposed blueprint plus the id it is stored under
+ * server-side. The checklist and run start send only `plan_id`; the backend
+ * never trusts a blueprint sent back by the browser. */
+export interface PlannedBlueprint extends DagBlueprint {
+  plan_id: string;
+}
+
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
-/** Decompose a submitted intent into a `DagBlueprint` preview. Read-only: nothing executes or persists. */
-export async function decomposeTask(intent: string, signal?: AbortSignal): Promise<DagBlueprint> {
+/** Decompose a submitted intent into a `DagBlueprint` preview, stored
+ * server-side under its `plan_id` (24 h). Nothing executes. */
+export async function decomposeTask(intent: string, signal?: AbortSignal): Promise<PlannedBlueprint> {
   const response = await apiFetch(
     `${API_BASE_URL}/api/meta-planner/decompose`,
     {
@@ -84,5 +92,5 @@ export async function decomposeTask(intent: string, signal?: AbortSignal): Promi
     throw new Error(await readErrorMessage(response, `Decomposing the task failed (${response.status}).`));
   }
 
-  return (await response.json()) as DagBlueprint;
+  return (await response.json()) as PlannedBlueprint;
 }

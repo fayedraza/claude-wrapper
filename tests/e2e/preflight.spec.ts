@@ -1,0 +1,416 @@
+import type { Page, Route } from '@playwright/test';
+import { test, expect, log } from '../support/merged-fixtures';
+
+// Story 3.1a: Pre-Flight checklist overlay. Decompose, checklist, run start,
+// and run status are all intercepted with page.route() -- no real Claude call
+// is made and nothing reaches the backend's grant store. Story 3.1b: the
+// checklist and run start send only the stored plan's `plan_id`.
+
+function agent(node_id: string, parent_id: string | null, responsibility: string, nodes: unknown[], flight_path: string[], tokens: number) {
+  return {
+    node_id,
+    parent_id,
+    responsibility,
+    depends_on: [],
+    nodes,
+    flight_path,
+    estimated_tokens: tokens,
+    estimated_duration_seconds: tokens / 250,
+    estimated_cost_usd: tokens * 2e-6,
+  };
+}
+
+function node(node_id: string, source: string, source_ref: string | null) {
+  return {
+    node_id,
+    topic: node_id,
+    source,
+    source_ref,
+    neighbors: [],
+    required: true,
+    status: null,
+    telemetry: null,
+    live_stream: null,
+    checkpoint_ref: null,
+  };
+}
+
+const blueprint = {
+  plan_id: 'plan-1',
+  intent: 'add OAuth2 login',
+  agents: [
+    agent(
+      'main-orchestrator',
+      null,
+      'Coordinate the auth rollout',
+      [node('code', 'codebase_file', 'backend/x.py'), node('secrets', 'local_docs', 'config/.env')],
+      ['code', 'secrets'],
+      1000,
+    ),
+    agent(
+      'auth-worker',
+      'main-orchestrator',
+      'Scaffold JWT auth',
+      [node('gh', 'mcp', 'github_bridge'), node('ctx', 'claude_context', null)],
+      ['gh', 'ctx'],
+      1000,
+    ),
+    agent('docs-worker', 'main-orchestrator', 'Write the docs', [node('ctx', 'claude_context', null)], ['ctx'], 500),
+  ],
+  aggregate_estimated_tokens: 2500,
+  aggregate_estimated_duration_seconds: 10,
+  aggregate_estimated_cost_usd: 0.005,
+};
+
+const checklist = {
+  agents: [
+    {
+      agent_id: 'main-orchestrator',
+      items: [
+        { agent_id: 'main-orchestrator', node_id: 'code', kind: 'file', target: 'backend/x.py', sensitive: false, outside_project: false, unnamed: false, required: true, saved_grant: true, pre_approved: true },
+        { agent_id: 'main-orchestrator', node_id: 'secrets', kind: 'file', target: 'config/.env', sensitive: true, outside_project: false, unnamed: false, required: true, saved_grant: false, pre_approved: false },
+      ],
+    },
+    {
+      agent_id: 'auth-worker',
+      items: [
+        { agent_id: 'auth-worker', node_id: 'gh', kind: 'mcp', target: 'github_bridge', sensitive: false, outside_project: false, unnamed: false, required: false, saved_grant: false, pre_approved: false },
+      ],
+    },
+    { agent_id: 'docs-worker', items: [] },
+  ],
+};
+
+// The run the mocked backend reports after Approve & Run: already finished,
+// so the run view stops polling straight away (polling is covered in run.spec.ts).
+const finishedRun = {
+  run_id: 'run-1',
+  plan_id: 'plan-1',
+  intent: 'add OAuth2 login',
+  model: 'claude-opus-5-5',
+  status: 'completed',
+  created_at: '2026-12-15T10:00:00Z',
+  finished_at: '2026-12-15T10:00:05Z',
+  agents: blueprint.agents.map((a) => ({
+    agent_id: a.node_id,
+    responsibility: a.responsibility,
+    depends_on: [],
+    status: 'completed',
+    result: `${a.node_id} result`,
+    error: null,
+    input_tokens: 10,
+    output_tokens: 5,
+    started_at: '2026-12-15T10:00:00Z',
+    finished_at: '2026-12-15T10:00:02Z',
+  })),
+};
+
+// Tests that deliberately return 4xx/5xx opt out of the network-error monitor.
+const SKIP_NETWORK_MONITORING = { annotation: [{ type: 'skipNetworkMonitoring' }] };
+
+const json = (body: unknown) => ({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
+
+interface OpenOptions {
+  approveBodies?: unknown[];
+  plan?: unknown;
+  list?: unknown;
+  /** Custom run-start handler; defaults to recording the body and returning a run id. */
+  onApprove?: (route: Route) => Promise<void>;
+  /** Custom checklist handler; defaults to returning `list`. */
+  onChecklist?: (route: Route) => Promise<void>;
+  expectFooter?: string | null;
+}
+
+async function openChecklist(page: Page, approveBodiesOrOptions: unknown[] | OpenOptions = []) {
+  const options: OpenOptions = Array.isArray(approveBodiesOrOptions)
+    ? { approveBodies: approveBodiesOrOptions }
+    : approveBodiesOrOptions;
+  const approveBodies = options.approveBodies ?? [];
+  const plan = options.plan ?? blueprint;
+  const list = options.list ?? checklist;
+  await page.route('**/api/meta-planner/decompose', (route: Route) => route.fulfill(json(plan)));
+  await page.route('**/api/preflight/checklist', (route: Route) =>
+    options.onChecklist ? options.onChecklist(route) : route.fulfill(json(list)),
+  );
+  await page.route('**/api/runs', (route: Route) => {
+    approveBodies.push(route.request().postDataJSON());
+    return options.onApprove ? options.onApprove(route) : route.fulfill(json({ run_id: 'run-1' }));
+  });
+  await page.route('**/api/runs/*', (route: Route) => route.fulfill(json(finishedRun)));
+
+  await page.goto('/');
+  await page.getByLabel('Describe the task you want to get done').fill('add OAuth2 login');
+  await page.getByRole('button', { name: 'Decompose task' }).click();
+  await page.getByRole('button', { name: 'Review access', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Review access before this run starts' });
+  await expect(dialog).toBeVisible();
+  const footer = options.expectFooter === undefined ? '1 of 3' : options.expectFooter;
+  if (footer !== null) await expect(dialog.getByText(footer, { exact: false })).toBeVisible();
+  return dialog;
+}
+
+test.describe('Pre-Flight checklist', () => {
+  test('[P0] needed items start checked; sensitive and optional items start unchecked', async ({ page }) => {
+    const dialog = await openChecklist(page);
+
+    await expect(dialog.getByRole('checkbox', { name: /backend\/x\.py/ })).toBeChecked();
+    await expect(dialog.getByRole('checkbox', { name: /config\/\.env/ })).not.toBeChecked();
+    await expect(dialog.getByRole('checkbox', { name: /github_bridge/ })).not.toBeChecked();
+    await expect(dialog.getByText('items approved across 3 agents')).toBeVisible();
+    await expect(dialog.getByText('No file or MCP access requested')).toBeVisible();
+  });
+
+  test('[P0] an optional item is labelled and can be opted into', async ({ page }) => {
+    const approveBodies: unknown[] = [];
+    const dialog = await openChecklist(page, approveBodies);
+
+    await expect(dialog.locator('label', { hasText: 'github_bridge' }).getByText('optional', { exact: true })).toBeVisible();
+    await expect(dialog.locator('label', { hasText: 'backend/x.py' }).getByText('optional', { exact: true })).toHaveCount(0);
+    await dialog.getByRole('checkbox', { name: /github_bridge/ }).check();
+    await dialog.getByRole('button', { name: 'Approve & Run' }).click();
+
+    await expect(page.getByRole('heading', { name: 'Run', exact: true })).toBeVisible();
+    expect((approveBodies[0] as { decisions: unknown[] }).decisions).toContainEqual({
+      agent_id: 'auth-worker',
+      node_id: 'gh',
+      approved: true,
+    });
+  });
+
+  test('[P0] a plan with no items says there is nothing to approve and can still run', async ({ page }) => {
+    const approveBodies: unknown[] = [];
+    const list = { agents: checklist.agents.map((group) => ({ ...group, items: [] })) };
+    const dialog = await openChecklist(page, { list, approveBodies, expectFooter: '0 of 0' });
+
+    await expect(dialog.getByText("so there's nothing to approve", { exact: false })).toBeVisible();
+    await expect(dialog.getByText('No file or MCP access requested')).toHaveCount(0);
+    await dialog.getByRole('button', { name: 'Approve & Run' }).click();
+
+    await expect(page.getByRole('heading', { name: 'Run', exact: true })).toBeVisible();
+    expect((approveBodies[0] as { decisions: unknown[] }).decisions).toEqual([]);
+  });
+
+  test('[P0] a sensitive file is flagged with a text note', async ({ page }) => {
+    const dialog = await openChecklist(page);
+
+    const sensitiveRow = dialog.locator('label', { hasText: 'config/.env' });
+    await expect(sensitiveRow.getByText('Sensitive — this file likely contains secrets', { exact: false })).toBeVisible();
+    const plainRow = dialog.locator('label', { hasText: 'backend/x.py' });
+    await expect(plainRow.getByText('Sensitive', { exact: false })).toHaveCount(0);
+  });
+
+  test('[P0] unchecking an item then Approve & Run sends every decision and starts the run', async ({ page }) => {
+    const approveBodies: unknown[] = [];
+    const dialog = await openChecklist(page, approveBodies);
+
+    await log.step('Reject the pre-checked file, approve the MCP server');
+    await dialog.getByRole('checkbox', { name: /backend\/x\.py/ }).uncheck();
+    await dialog.getByRole('checkbox', { name: /github_bridge/ }).check();
+    await expect(dialog.getByText('1 of 3', { exact: false })).toBeVisible();
+    await dialog.getByRole('button', { name: 'Approve & Run' }).click();
+
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    expect(approveBodies).toHaveLength(1);
+    const body = approveBodies[0] as { plan_id: string; blueprint?: unknown; decisions: unknown[] };
+    expect(body.plan_id).toBe('plan-1');
+    expect(body.blueprint).toBeUndefined();
+    expect(body.decisions).toEqual([
+      { agent_id: 'main-orchestrator', node_id: 'code', approved: false },
+      { agent_id: 'main-orchestrator', node_id: 'secrets', approved: false },
+      { agent_id: 'auth-worker', node_id: 'gh', approved: true },
+    ]);
+
+    await expect(page.getByRole('heading', { name: 'Run', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Run', exact: true })).toBeFocused();
+    await expect(page.getByText('claude-opus-5-5')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Review access', exact: true })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Review access again' })).toHaveCount(0);
+
+    await log.step('Resubmitting an intent clears the run view');
+    await page.getByRole('button', { name: 'Decompose task' }).click();
+    await expect(page.getByRole('button', { name: 'Review access', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Run', exact: true })).toHaveCount(0);
+  });
+
+  test('[P1] Reject all unchecks every box and still allows Approve & Run', async ({ page }) => {
+    const approveBodies: unknown[] = [];
+    const dialog = await openChecklist(page, approveBodies);
+
+    await dialog.getByRole('button', { name: 'Reject all' }).click();
+
+    for (const box of await dialog.getByRole('checkbox').all()) {
+      await expect(box).not.toBeChecked();
+    }
+    await expect(dialog.getByText('0 of 3', { exact: false })).toBeVisible();
+    const approve = dialog.getByRole('button', { name: 'Approve & Run' });
+    await expect(approve).toBeEnabled();
+    await approve.click();
+    await expect(page.getByRole('heading', { name: 'Run', exact: true })).toBeVisible();
+    const body = approveBodies[0] as { decisions: { approved: boolean }[] };
+    expect(body.decisions.every((d) => !d.approved)).toBe(true);
+  });
+
+  test('[P0] focus stays inside the overlay and Escape returns focus to Review access', async ({ page }) => {
+    const dialog = await openChecklist(page);
+
+    await log.step('Tab past the last control wraps inside the dialog');
+    await expect(dialog.getByRole('button', { name: 'Close access review' })).toBeFocused();
+    for (let i = 0; i < 8; i++) {
+      await page.keyboard.press('Tab');
+      expect(await dialog.evaluate((el) => el.contains(document.activeElement))).toBe(true);
+    }
+    await page.keyboard.press('Shift+Tab');
+    expect(await dialog.evaluate((el) => el.contains(document.activeElement))).toBe(true);
+
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Review access', exact: true })).toBeFocused();
+  });
+
+  test('[P1] clicking the backdrop closes the overlay', async ({ page }) => {
+    await openChecklist(page);
+
+    await page.mouse.click(5, 5);
+
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Review access', exact: true })).toBeFocused();
+  });
+  test('[P0] focus trap wraps last to first on Tab and first to last on Shift+Tab', async ({ page }) => {
+    const dialog = await openChecklist(page);
+    const close = dialog.getByRole('button', { name: 'Close access review' });
+    const approve = dialog.getByRole('button', { name: 'Approve & Run' });
+
+    await expect(close).toBeFocused();
+    await page.keyboard.press('Shift+Tab');
+    await expect(approve).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(close).toBeFocused();
+  });
+
+  test('[P0] a 400 from run start shows the backend message and keeps the dialog open', SKIP_NETWORK_MONITORING, async ({ page }) => {
+    const dialog = await openChecklist(page, {
+      onApprove: (route) =>
+        route.fulfill({
+          status: 400,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            error_code: 'preflight.invalid_decision',
+            message: "Unknown agent 'ghost'",
+            node_id: null,
+          }),
+        }),
+    });
+
+    await dialog.getByRole('button', { name: 'Approve & Run' }).click();
+
+    await expect(dialog.getByRole('alert')).toHaveText("Unknown agent 'ghost'");
+    await expect(dialog).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Run', exact: true })).toHaveCount(0);
+    await expect(dialog.getByRole('button', { name: 'Approve & Run' })).toBeEnabled();
+  });
+
+  test('[P1] a failed checklist load offers Try again, which refetches', SKIP_NETWORK_MONITORING, async ({ page }) => {
+    // Fails until "Try again" is clicked. A flag rather than a call count:
+    // React dev mode mounts effects twice, so the first open can fetch twice.
+    let failing = true;
+    let callsAfterRetry = 0;
+    const dialog = await openChecklist(page, {
+      expectFooter: null,
+      onChecklist: (route) => {
+        if (!failing) callsAfterRetry += 1;
+        if (failing) {
+          return route.fulfill({
+            status: 500,
+            contentType: 'application/json',
+            body: JSON.stringify({ error_code: 'settings.io_error', message: 'Checklist exploded', node_id: null }),
+          });
+        }
+        return route.fulfill(json(checklist));
+      },
+    });
+
+    await expect(dialog.getByRole('alert')).toHaveText('Checklist exploded');
+    failing = false;
+    await dialog.getByRole('button', { name: 'Try again' }).click();
+
+    await expect(dialog.getByRole('checkbox', { name: /backend\/x\.py/ })).toBeChecked();
+    await expect(dialog.getByText('1 of 3', { exact: false })).toBeVisible();
+    expect(callsAfterRetry).toBeGreaterThanOrEqual(1);
+  });
+
+  test('[P0] the same item node id on two agents is decided independently', async ({ page }) => {
+    const sharedNode = node('code', 'codebase_file', 'shared.py');
+    const plan = {
+      ...blueprint,
+      agents: [
+        agent('main-orchestrator', null, 'Coordinate', [sharedNode], ['code'], 500),
+        agent('auth-worker', 'main-orchestrator', 'Scaffold', [sharedNode], ['code'], 500),
+      ],
+    };
+    const item = (agent_id: string) => ({
+      agent_id,
+      node_id: 'code',
+      kind: 'file',
+      target: 'shared.py',
+      sensitive: false,
+      outside_project: false,
+      unnamed: false,
+      required: true,
+      saved_grant: false,
+      pre_approved: true,
+    });
+    const list = {
+      agents: [
+        { agent_id: 'main-orchestrator', items: [item('main-orchestrator')] },
+        { agent_id: 'auth-worker', items: [item('auth-worker')] },
+      ],
+    };
+    const approveBodies: unknown[] = [];
+    const dialog = await openChecklist(page, { plan, list, approveBodies, expectFooter: '2 of 2' });
+
+    const mainBox = dialog.getByRole('region', { name: 'Access for main-orchestrator' }).getByRole('checkbox');
+    const workerBox = dialog.getByRole('region', { name: 'Access for auth-worker' }).getByRole('checkbox');
+    await mainBox.uncheck();
+
+    await expect(mainBox).not.toBeChecked();
+    await expect(workerBox).toBeChecked();
+    await dialog.getByRole('button', { name: 'Approve & Run' }).click();
+    await expect(page.getByRole('heading', { name: 'Run', exact: true })).toBeVisible();
+    expect((approveBodies[0] as { decisions: unknown[] }).decisions).toEqual([
+      { agent_id: 'main-orchestrator', node_id: 'code', approved: false },
+      { agent_id: 'auth-worker', node_id: 'code', approved: true },
+    ]);
+  });
+
+  test('[P1] the checklist is requested by plan_id only', async ({ page }) => {
+    const checklistBodies: unknown[] = [];
+    await openChecklist(page, {
+      onChecklist: (route) => {
+        checklistBodies.push(route.request().postDataJSON());
+        return route.fulfill(json(checklist));
+      },
+    });
+
+    expect(checklistBodies.length).toBeGreaterThanOrEqual(1);
+    for (const body of checklistBodies) expect(body).toEqual({ plan_id: 'plan-1' });
+  });
+
+  test('[P0] an expired plan shows the backend message', SKIP_NETWORK_MONITORING, async ({ page }) => {
+    const dialog = await openChecklist(page, {
+      onApprove: (route) =>
+        route.fulfill({
+          status: 404,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            error_code: 'preflight.plan_not_found',
+            message: "Plan 'plan-1' was not found or has expired. Plan the task again.",
+            node_id: null,
+          }),
+        }),
+    });
+
+    await dialog.getByRole('button', { name: 'Approve & Run' }).click();
+
+    await expect(dialog.getByRole('alert')).toHaveText("Plan 'plan-1' was not found or has expired. Plan the task again.");
+  });
+});
