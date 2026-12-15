@@ -30,6 +30,50 @@ class StartRunResponse(BaseModel):
     run_id: str
 
 
+class ResumeNote(BaseModel):
+    """Stored with a plan that continues an earlier run."""
+
+    run_id: str
+    # Agents whose results are reused instead of running again.
+    kept: list[str]
+
+
+class ResumeRequest(BaseModel):
+    # Completed agents the user wants to run again.
+    rerun: list[str] = []
+
+
+class ResumeAgent(BaseModel):
+    agent_id: str
+    runs: bool
+    # Why it runs; None when its result is kept.
+    reason: str | None = None
+    completed: bool
+    changed_files: list[str] = []
+    # It ran before file fingerprints were recorded.
+    changes_unknown: bool = False
+
+
+class ResumePreview(BaseModel):
+    run_id: str
+    agents: list[ResumeAgent]
+
+
+class RunSummary(BaseModel):
+    """One line of the Runs list."""
+
+    run_id: str
+    # False when the stored run can't be read; the fields below are then empty.
+    readable: bool = True
+    intent: str = ""
+    status: AgentStatus | None = None
+    created_at: str | None = None
+    agent_count: int = 0
+    completed_count: int = 0
+    resumed_from: str | None = None
+    resumed_by: str | None = None
+
+
 class RunAgentView(BaseModel):
     agent_id: str
     responsibility: str
@@ -42,10 +86,17 @@ class RunAgentView(BaseModel):
     error: str | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
+    # The reply ended before Claude reported its output, so the count above
+    # is a lower bound.
+    tokens_estimated: bool = False
     # Spent on work that was stopped and discarded; never part of the totals
     # above. Output is a lower bound when the reply was cut short.
     cancelled_input_tokens: int | None = None
     cancelled_output_tokens: int | None = None
+    # The run this result was kept from, if this run didn't produce it.
+    kept_from: str | None = None
+    # SHA-256 of each file the agent read; None for a file that wasn't there.
+    file_fingerprints: dict[str, str | None] | None = None
     started_at: str | None = None
     finished_at: str | None = None
 
@@ -62,4 +113,10 @@ class RunView(BaseModel):
     finished_at: str | None = None
     # Why the run ended early, when the engine (not an agent) ended it.
     error: str | None = None
+    # Links between a run and the one that continues it (Story 3.10).
+    resumed_from: str | None = None
+    resumed_by: str | None = None
+    can_resume: bool = False
+    # Why an unfinished run can't be resumed, when there is something to say.
+    resume_note: str | None = None
     agents: list[RunAgentView]

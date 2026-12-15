@@ -422,7 +422,7 @@ So that work I already paid for isn't lost.
 
 **Acceptance Criteria:**
 
-**Given** runs from the last 7 days
+**Given** any past runs; runs are kept for good
 **When** I open the list of runs
 **Then** each shows its task, date, status and how many agents finished, newest first
 **And** opening one shows the same task list as when it ran, including after a page refresh

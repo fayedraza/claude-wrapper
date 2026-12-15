@@ -17,7 +17,7 @@ from brain.meta_planner.preflight import PreflightDecision, build_checklist
 from engine.agent_call import MAX_EMBEDDED_CHARS, MAX_FILE_CHARS, MAX_TOKENS, fence
 from engine.dispatch import settle_unfinished
 from engine.errors import PlanNotFoundError, RunCorruptError, RunNotFoundError, StoreUnavailableError
-from engine.mirror import MIRROR_TTL_SECONDS, Mirror
+from engine.mirror import Mirror
 from engine.plan_store import PLAN_TTL_SECONDS, load_plan, save_plan
 from engine.runs import get_run, start_run
 
@@ -239,9 +239,9 @@ def test_agent_call_is_read_only_with_configured_model(fake_redis, fake_agent_cl
 
     (call,) = fake_agent_client.calls
     assert call["model"] == "claude-haiku-5-5"
-    assert call["max_tokens"] == MAX_TOKENS == 16000
+    assert call["max_tokens"] == MAX_TOKENS == 64000
     assert "tools" not in call and "thinking" not in call
-    assert call["timeout"] == 600
+    assert call["timeout"] == 1200
     assert "read-only" in call["system"]
 
 
@@ -489,14 +489,13 @@ def test_launch_failure_marks_run_failed(fake_redis, project_root, fake_agent_cl
     assert "could not be started" in run.agents[0].error
 
 
-def test_mirror_keys_expire_after_7_days(fake_redis, fake_agent_client, project_root) -> None:
+def test_runs_are_kept_for_good(fake_redis, fake_agent_client, project_root) -> None:
     bp = blueprint([agent("a", project_root, parent_id=None)])
 
     run_id, _ = _run(bp, fake_redis, fake_agent_client, project_root)
 
-    assert MIRROR_TTL_SECONDS == 7 * 24 * 3600
-    assert fake_redis.ttls[f"run:{run_id}"] == MIRROR_TTL_SECONDS
-    assert fake_redis.ttls[f"node:{run_id}:a"] == MIRROR_TTL_SECONDS
+    assert f"run:{run_id}" not in fake_redis.ttls
+    assert f"node:{run_id}:a" not in fake_redis.ttls
 
 
 @pytest.mark.parametrize(

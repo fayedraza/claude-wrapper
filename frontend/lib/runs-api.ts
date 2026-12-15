@@ -7,7 +7,7 @@
  */
 
 import { apiFetch } from "@/lib/api-fetch";
-import type { ContextGraphNode } from "@/lib/meta-planner-api";
+import type { ContextGraphNode, PlannedBlueprint } from "@/lib/meta-planner-api";
 import type { PreflightDecision } from "@/lib/preflight-api";
 import { readErrorMessage } from "@/lib/settings-api";
 
@@ -28,10 +28,15 @@ export interface RunAgentView {
   error: string | null;
   input_tokens: number | null;
   output_tokens: number | null;
+  /** True when the reply ended before Claude reported its output, so the
+   * count above is a lower bound. */
+  tokens_estimated?: boolean;
   /** Spent on work that was stopped and discarded; never part of the totals
    * above. Output is a lower bound: Claude reports it only at the end. */
   cancelled_input_tokens?: number | null;
   cancelled_output_tokens?: number | null;
+  /** The earlier run this result was kept from; this run didn't produce it. */
+  kept_from?: string | null;
   started_at: string | null;
   finished_at: string | null;
 }
@@ -49,7 +54,48 @@ export interface RunView {
   finished_at: string | null;
   /** Why the run ended early when the engine ended it, e.g. a backend restart. */
   error?: string | null;
+  /** Links between a run and the one that continues it. */
+  resumed_from?: string | null;
+  resumed_by?: string | null;
+  can_resume?: boolean;
+  /** Why an unfinished run can't be resumed, when there is something to say. */
+  resume_note?: string | null;
   agents: RunAgentView[];
+}
+
+/** One line of the Runs list. */
+export interface RunSummary {
+  run_id: string;
+  /** False when the stored run can't be read; the rest is then empty. */
+  readable: boolean;
+  intent: string;
+  status: AgentStatus | null;
+  created_at: string | null;
+  agent_count: number;
+  completed_count: number;
+}
+
+export interface ResumeAgent {
+  agent_id: string;
+  /** True if it will run; false if its result is kept. */
+  runs: boolean;
+  reason: string | null;
+  completed: boolean;
+  /** Files it read that have changed or gone since. */
+  changed_files: string[];
+  /** It ran before file changes were tracked. */
+  changes_unknown: boolean;
+}
+
+/** The address has a run that isn't stored; retrying won't help. */
+export class RunMissingError extends Error {}
+
+/** The run can't be resumed (any more), e.g. another tab continued it. */
+export class RunNotResumableError extends Error {}
+
+async function resumeFailure(response: Response): Promise<Error> {
+  const message = await readErrorMessage(response, `Preparing to resume failed (${response.status}).`);
+  return response.status === 409 ? new RunNotResumableError(message) : new Error(message);
 }
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
@@ -75,6 +121,45 @@ export async function startRun(
   }
 
   return ((await response.json()) as { run_id: string }).run_id;
+}
+
+/** The address of a run's page. */
+export function runHref(runId: string): string {
+  return `/?run=${encodeURIComponent(runId)}`;
+}
+
+/** Every stored run, newest first. */
+export async function listRuns(signal?: AbortSignal): Promise<RunSummary[]> {
+  const response = await apiFetch(`${API_BASE_URL}/api/runs`, {}, { signal });
+  if (!response.ok) throw new Error(await readErrorMessage(response, `Loading runs failed (${response.status}).`));
+  return (await response.json()) as RunSummary[];
+}
+
+/** What resuming would keep and run, if the `rerun` agents run again too. */
+export async function previewResume(runId: string, rerun: string[], signal?: AbortSignal): Promise<ResumeAgent[]> {
+  const query = rerun.map((id) => `rerun=${encodeURIComponent(id)}`).join("&");
+  const response = await apiFetch(
+    `${API_BASE_URL}/api/runs/${encodeURIComponent(runId)}/resume${query && `?${query}`}`,
+    {},
+    { signal }
+  );
+  if (!response.ok) throw await resumeFailure(response);
+  return ((await response.json()) as { agents: ResumeAgent[] }).agents;
+}
+
+/** A plan that continues this run, ready for Pre-Flight. Starts nothing. */
+export async function createResumePlan(
+  runId: string,
+  rerun: string[],
+  signal?: AbortSignal
+): Promise<PlannedBlueprint> {
+  const response = await apiFetch(
+    `${API_BASE_URL}/api/runs/${encodeURIComponent(runId)}/resume`,
+    { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ rerun }) },
+    { mutates: false, signal }
+  );
+  if (!response.ok) throw await resumeFailure(response);
+  return (await response.json()) as PlannedBlueprint;
 }
 
 async function postStop(path: string): Promise<void> {
@@ -133,6 +218,9 @@ export async function followRun(
       cache: "no-store",
       signal: controller.signal,
     });
+    if (response.status === 404) {
+      throw new RunMissingError(await readErrorMessage(response, "This run was not found."));
+    }
     if (!response.ok || !response.body) {
       throw new Error(await readErrorMessage(response, `Loading the run failed (${response.status}).`));
     }

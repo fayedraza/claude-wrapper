@@ -1,20 +1,23 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 
 import PermissionManagerDrawer from "@/components/permission-manager/PermissionManagerDrawer";
 import PreflightChecklist from "@/components/preflight/PreflightChecklist";
 import SettingsDrawer from "@/components/settings/SettingsDrawer";
+import RunsDrawer from "@/components/run/RunsDrawer";
 import RunStatusList from "@/components/run/RunStatusList";
 import ProposedAgentList from "@/components/task-list/ProposedAgentList";
 import { isAbortError } from "@/lib/api-fetch";
 import { decomposeTask, type PlannedBlueprint } from "@/lib/meta-planner-api";
+import { runHref } from "@/lib/runs-api";
 
 type DecomposeState =
   | { phase: "idle" }
   | { phase: "loading" }
   | { phase: "error"; message: string }
-  | { phase: "result"; blueprint: PlannedBlueprint; runId: string | null };
+  | { phase: "result"; blueprint: PlannedBlueprint };
 
 /**
  * App shell (Story 1.2's first real frontend surface). A persistent header
@@ -26,18 +29,32 @@ type DecomposeState =
  * nothing executes until the user approves. Story 3.1b: Approve & Run in the
  * Pre-Flight checklist starts the run, and the proposed plan is replaced by
  * the run's status list. The full two-pane task-list/canvas live-run layout
- * belongs to later Epic 3 stories.
+ * belongs to later Epic 3 stories. Story 3.10: the open run is in the page
+ * address (`?run=<id>`), so it survives a refresh and can be linked to.
  */
 export default function Home() {
+  // The address is only known in the browser, hence the boundary.
+  return (
+    <Suspense fallback={null}>
+      <HomeContent />
+    </Suspense>
+  );
+}
+
+function HomeContent() {
+  const openRunId = useSearchParams().get("run");
+  const [runsOpen, setRunsOpen] = useState(false);
+  // The run the user just started or opened here, which gets keyboard focus.
+  const [focusRunId, setFocusRunId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   const [intent, setIntent] = useState("");
   const [decomposeState, setDecomposeState] = useState<DecomposeState>({ phase: "idle" });
-  const [preflightOpen, setPreflightOpen] = useState(false);
+  // The plan being reviewed in Pre-Flight: a new one, or one resuming a run.
+  const [preflightPlan, setPreflightPlan] = useState<PlannedBlueprint | null>(null);
   // True while Approve & Run's start request is in flight: a new intent is
   // blocked so the run can never start invisibly.
   const [runStarting, setRunStarting] = useState(false);
-  const runHeadingRef = useRef<HTMLHeadingElement>(null);
   // The in-flight decompose request, if any -- aborted on resubmit (so only
   // the latest result is ever shown) and on unmount (decompose is read-only,
   // so aborting it never leaves a half-applied server-side write).
@@ -49,12 +66,45 @@ export default function Home() {
 
   useEffect(() => () => decomposeAbortRef.current?.abort(), []);
 
-  function openPreflight() {
-    // One overlay at a time: each has its own Escape/Tab listener.
+  // One overlay at a time: each has its own Escape/Tab listener.
+  function closeOverlays() {
     setSettingsOpen(false);
     setPermissionsOpen(false);
-    setPreflightOpen(true);
+    setRunsOpen(false);
+    setPreflightPlan(null);
   }
+
+  function openPreflight(plan: PlannedBlueprint) {
+    closeOverlays();
+    setPreflightPlan(plan);
+  }
+
+  // A resume plan arriving after the user opened something else is dropped:
+  // it must not replace what they are looking at.
+  const overlayOpenRef = useRef(false);
+  useEffect(() => {
+    overlayOpenRef.current = settingsOpen || permissionsOpen || runsOpen;
+  }, [settingsOpen, permissionsOpen, runsOpen]);
+  const reviewResume = useCallback((plan: PlannedBlueprint) => {
+    if (!overlayOpenRef.current) setPreflightPlan(plan);
+  }, []);
+
+  // Going back or forward changes the page under an open review, so close it.
+  // Not while a run is starting: its id must still reach the page.
+  useEffect(() => {
+    if (runStarting) return;
+    const onPopState = () => setPreflightPlan(null);
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [runStarting]);
+
+  const intentRef = useRef<HTMLTextAreaElement>(null);
+  function handleNavigate(runId: string | null) {
+    setFocusRunId(runId);
+    if (runId === null) intentRef.current?.focus();
+  }
+
+  const closeRuns = useCallback(() => setRunsOpen(false), []);
 
   async function handleSubmit() {
     const trimmed = intent.trim();
@@ -66,13 +116,14 @@ export default function Home() {
     decomposeAbortRef.current = controller;
     inFlightIntentRef.current = trimmed;
 
-    // Resubmitting clears any open review and stops showing (and polling) any run.
-    setPreflightOpen(false);
+    // Resubmitting clears any open review and stops showing any run.
+    setPreflightPlan(null);
+    if (openRunId !== null) window.history.pushState(null, "", "/");
     setDecomposeState({ phase: "loading" });
     try {
       const blueprint = await decomposeTask(trimmed, controller.signal);
       if (controller.signal.aborted) return;
-      setDecomposeState({ phase: "result", blueprint, runId: null });
+      setDecomposeState({ phase: "result", blueprint });
     } catch (error) {
       if (isAbortError(error) || controller.signal.aborted) return; // superseded or unmounted
       setDecomposeState({
@@ -95,12 +146,18 @@ export default function Home() {
           <button
             type="button"
             onClick={() => {
-              // Only one drawer at a time -- both are full-screen z-50
-              // overlays with their own Escape/Tab keydown listeners, which
-              // must never both be mounted together.
+              closeOverlays();
+              setRunsOpen(true);
+            }}
+            className="rounded-sm border border-black/10 bg-surface px-space-4 py-space-2 text-small font-semibold text-text1 transition-colors hover:bg-bg focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 dark:border-white/10 dark:bg-surface-dark dark:text-text1-dark dark:hover:bg-bg-dark"
+          >
+            Runs
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              closeOverlays();
               setPermissionsOpen(true);
-              setSettingsOpen(false);
-              setPreflightOpen(false);
             }}
             className="rounded-sm border border-black/10 bg-surface px-space-4 py-space-2 text-small font-semibold text-text1 transition-colors hover:bg-bg focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 dark:border-white/10 dark:bg-surface-dark dark:text-text1-dark dark:hover:bg-bg-dark"
           >
@@ -109,9 +166,8 @@ export default function Home() {
           <button
             type="button"
             onClick={() => {
+              closeOverlays();
               setSettingsOpen(true);
-              setPermissionsOpen(false);
-              setPreflightOpen(false);
             }}
             className="rounded-sm border border-black/10 bg-surface px-space-4 py-space-2 text-small font-semibold text-text1 transition-colors hover:bg-bg focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 dark:border-white/10 dark:bg-surface-dark dark:text-text1-dark dark:hover:bg-bg-dark"
           >
@@ -131,6 +187,7 @@ export default function Home() {
           Describe the task you want to get done
         </label>
         <textarea
+          ref={intentRef}
           id="intent-textarea"
           value={intent}
           onChange={(event) => setIntent(event.target.value)}
@@ -150,13 +207,13 @@ export default function Home() {
           {decomposeState.phase === "loading" ? "Decomposing…" : "Decompose task"}
         </button>
 
-        {decomposeState.phase === "error" && (
+        {openRunId === null && decomposeState.phase === "error" && (
           <p role="alert" className="mt-space-3 text-small text-status-failed dark:text-status-failed-dark">
             {decomposeState.message}
           </p>
         )}
 
-        {decomposeState.phase === "result" && decomposeState.runId === null && (
+        {openRunId === null && decomposeState.phase === "result" && (
           <div className="mt-space-5">
             <p className="mb-space-2 text-label font-bold uppercase tracking-wide text-text2 dark:text-text2-dark">
               Proposed agents
@@ -170,7 +227,7 @@ export default function Home() {
             {decomposeState.blueprint.agents.length > 0 && (
               <button
                 type="button"
-                onClick={openPreflight}
+                onClick={() => openPreflight(decomposeState.blueprint)}
                 className="mt-space-4 rounded-sm bg-accent px-space-4 py-space-2 text-small font-semibold text-white shadow-[0_2px_8px_rgba(45,156,219,.28)] transition-transform active:scale-[0.98] focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
               >
                 Review access
@@ -179,11 +236,17 @@ export default function Home() {
           </div>
         )}
 
-        {decomposeState.phase === "result" && decomposeState.runId !== null && (
-          <RunStatusList key={decomposeState.runId} runId={decomposeState.runId} headingRef={runHeadingRef} />
+        {openRunId !== null && (
+          <RunStatusList
+            key={openRunId}
+            runId={openRunId}
+            focusOnOpen={focusRunId === openRunId}
+            onNavigate={handleNavigate}
+            onResumePlan={reviewResume}
+          />
         )}
 
-        {decomposeState.phase === "idle" && (
+        {openRunId === null && decomposeState.phase === "idle" && (
           <p className="mt-space-5 text-small text-text2 dark:text-text2-dark">
             Open Settings to submit a natural-language configuration request for{" "}
             <code className="font-mono">.claude/</code>, or open Permissions to view, add, or revoke
@@ -192,17 +255,31 @@ export default function Home() {
         )}
       </main>
 
-      {decomposeState.phase === "result" && preflightOpen && (
+      {preflightPlan && (
         <PreflightChecklist
-          blueprint={decomposeState.blueprint}
-          onClose={() => setPreflightOpen(false)}
+          key={preflightPlan.plan_id}
+          blueprint={preflightPlan}
+          onClose={() => setPreflightPlan(null)}
           onStartingChange={setRunStarting}
           onStarted={(runId) => {
-            setPreflightOpen(false);
-            setDecomposeState((prev) => (prev.phase === "result" ? { ...prev, runId } : prev));
-            // The "Review access" button is replaced by the run view, so
-            // move focus to its heading instead of losing it to <body>.
-            window.requestAnimationFrame(() => runHeadingRef.current?.focus());
+            setPreflightPlan(null);
+            // A plan runs once, so it isn't offered again on going back. A
+            // different plan waiting there (this one resumed a run) stays.
+            setDecomposeState((prev) =>
+              prev.phase === "result" && prev.blueprint.plan_id === preflightPlan.plan_id ? { phase: "idle" } : prev
+            );
+            setFocusRunId(runId);
+            window.history.pushState(null, "", runHref(runId));
+          }}
+        />
+      )}
+      {runsOpen && (
+        <RunsDrawer
+          onClose={closeRuns}
+          currentRunId={openRunId}
+          onOpenRun={(runId) => {
+            setFocusRunId(runId);
+            setRunsOpen(false);
           }}
         />
       )}
