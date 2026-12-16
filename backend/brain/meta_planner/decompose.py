@@ -25,12 +25,13 @@ from __future__ import annotations
 from pathlib import Path
 
 import anthropic
+from pydantic import ValidationError
 
 from brain.claude_model import DEFAULT_MODEL
 from brain.settings_router.router import sanitize_slug
 
 from .flight_path import select_flight_path
-from .models import AgentSpec, DagBlueprint, Node
+from .models import AgentSpec, DagBlueprint, Node, PlannerOutput
 from .secret_files import is_secret_path
 
 # The model is whatever the user has configured (`brain.claude_model`); on
@@ -67,6 +68,25 @@ Rules:
   unique identifier.
 - responsibility is one short, plain-language sentence describing what that
   agent does -- not a multi-step plan or a list.
+- task_type is the kind of work the agent does:
+  - "coordinate" -- directs the others or combines their results. The main
+    orchestrator is this whenever there are other agents. An agent working
+    alone has the type of the work it does.
+  - "research" -- finds things out from the project or documentation.
+  - "plan" -- designs an approach, interface or specification.
+  - "build" -- proposes code or configuration.
+  - "test" -- plans or proposes tests of other agents' work.
+  - "review" -- looks for problems in other agents' work.
+  - "document" -- writes documentation.
+- An agent sees nothing of another agent's work unless it depends on that
+  agent: depends_on is the only way results are passed on, and they are not
+  passed on indirectly. If C needs what A produced, C must list A, even when
+  C already depends on B and B depends on A. So for each agent, ask which
+  results it needs to do its work without guessing, and list every one.
+- A "test" or "review" agent must depend on every agent whose work it tests
+  or reviews, and a "document" agent on every agent whose work it describes.
+- Don't add a dependency an agent has no use for: it makes the run slower
+  and costs more. Dependencies must never form a loop.
 - If the project root snapshot shows no source files yet (a new/empty
   codebase), scope the agents to greenfield setup work instead of assuming
   existing code or conventions.
@@ -312,12 +332,15 @@ def decompose_task(intent: str, project_root: Path, client: anthropic.Anthropic,
             max_tokens=MAX_TOKENS,
             system=SYSTEM_PROMPT,
             messages=[{"role": "user", "content": user_content}],
-            output_format=DagBlueprint,
+            output_format=PlannerOutput,
         )
     except TypeError as exc:
         # Mirrors classify_request: the SDK raises a bare TypeError (not an
         # anthropic.APIError) when it can't resolve any credentials at all.
         raise MetaPlannerLLMError(str(exc)) from exc
+    except ValidationError as exc:
+        # The SDK checks the reply against the schema, e.g. the task types.
+        raise MetaPlannerLLMError("Claude returned a plan in an unexpected form. Try again.") from exc
     except anthropic.AnthropicError as exc:
         raise MetaPlannerLLMError(str(exc)) from exc
 

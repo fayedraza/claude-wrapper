@@ -11,7 +11,7 @@ import RunStatusList from "@/components/run/RunStatusList";
 import ProposedAgentList from "@/components/task-list/ProposedAgentList";
 import { isAbortError } from "@/lib/api-fetch";
 import { decomposeTask, type PlannedBlueprint } from "@/lib/meta-planner-api";
-import { runHref } from "@/lib/runs-api";
+import { runHref, type RunViewMode } from "@/lib/runs-api";
 
 type DecomposeState =
   | { phase: "idle" }
@@ -42,7 +42,9 @@ export default function Home() {
 }
 
 function HomeContent() {
-  const openRunId = useSearchParams().get("run");
+  const searchParams = useSearchParams();
+  const openRunId = searchParams.get("run");
+  const mode: RunViewMode = searchParams.get("view") === "canvas" ? "canvas" : "list";
   const [runsOpen, setRunsOpen] = useState(false);
   // The run the user just started or opened here, which gets keyboard focus.
   const [focusRunId, setFocusRunId] = useState<string | null>(null);
@@ -137,7 +139,7 @@ function HomeContent() {
 
   return (
     <div className="flex flex-1 flex-col bg-bg dark:bg-bg-dark">
-      <header className="flex items-center justify-between border-b border-black/5 px-space-5 py-space-4 dark:border-white/10">
+      <header className="flex flex-wrap items-center justify-between gap-space-2 border-b border-black/5 px-space-5 py-space-4 dark:border-white/10">
         <span className="flex items-center gap-space-2 text-body font-bold text-text1 dark:text-text1-dark">
           <span className="h-2 w-2 rounded-full bg-accent" aria-hidden />
           Claude Wrapper
@@ -176,7 +178,12 @@ function HomeContent() {
         </div>
       </header>
 
-      <main className="mx-auto flex w-full max-w-2xl flex-1 flex-col px-space-5 py-space-6">
+      <main
+        className={`mx-auto flex w-full flex-1 flex-col px-space-5 py-space-6 ${
+          openRunId !== null && mode === "canvas" ? "max-w-6xl" : "max-w-2xl"
+        }`}
+      >
+        <div className="mx-auto flex w-full max-w-2xl flex-col">
         <h1 className="text-heading-sm font-bold text-text1 dark:text-text1-dark">What do you want to get done?</h1>
         <p className="mt-space-2 text-small leading-relaxed text-text2 dark:text-text2-dark">
           Describe a task in plain language. Claude Wrapper decomposes it into a main orchestrator and
@@ -236,8 +243,12 @@ function HomeContent() {
           </div>
         )}
 
+        </div>
         {openRunId !== null && (
           <RunStatusList
+            mode={mode}
+            // Replaced, not added: Back should leave the run, not undo a switch.
+            onModeChange={(next) => window.history.replaceState(null, "", runHref(openRunId, next))}
             key={openRunId}
             runId={openRunId}
             focusOnOpen={focusRunId === openRunId}

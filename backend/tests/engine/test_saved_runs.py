@@ -39,6 +39,7 @@ def _provision(
             agent("worker-b", project_root, depends_on=["worker-a"]),
         ]
     ).model_copy(update={"intent": intent})
+    plan.agents[0].task_type = "build"
     mirror = Mirror(redis_client)
     mirror.provision_run(run_id, "p", plan, "claude-x", "/Users/me/.claude/settings.json", plan=plan, git=("f" * 40, True))
     mirror.write_run(run_id, created_at="2026-12-15T12:00:00Z")
@@ -96,7 +97,7 @@ def test_save_writes_readable_files(fake_redis, project_root, out) -> None:
     assert "# Add dark mode!" in summary
     assert "failed, 1 of 2 agents completed" in summary
     assert "`ffffffffffff`, with uncommitted changes" in summary
-    assert "| [worker-a](agents/worker-a.md) | completed | worker-a work | 1,000 |" in summary
+    assert "| [worker-a](agents/worker-a.md) | build | completed | worker-a work | 1,000 |" in summary
     first, second = ((out / name / "agents" / f"worker-{x}.md").read_text() for x in "ab")
     assert "## Result\n\nUse a variable." in first
     assert "**Files it could read:** a.py" in first
@@ -421,6 +422,23 @@ def test_older_runs_say_the_commit_is_unknown(fake_redis, project_root, out) -> 
     assert "**Git commit:** unknown" in (folder / "run.md").read_text()
 
 
+def test_files_saved_before_task_types_still_open(api, fake_redis, project_root, out) -> None:
+    _provision(fake_redis, project_root)
+    save_run(fake_redis, A, project_root)
+
+    def as_version_1(data) -> None:
+        data["version"] = 1
+        for a in [*data["agents"], *data["plan"]["agents"]]:
+            del a["task_type"]
+
+    _tamper(out, as_version_1)
+    app.dependency_overrides[get_redis] = lambda: FakeRedis()
+
+    opened = api.get(f"/api/runs/{A}").json()
+    assert [a["task_type"] for a in opened["agents"]] == [None, None]
+    assert opened["can_resume"] is True
+
+
 def test_the_copy_in_redis_wins(fake_redis, project_root, out) -> None:
     _provision(fake_redis, project_root)
     save_run(fake_redis, A, project_root)
@@ -460,7 +478,7 @@ DAMAGED = "run.json is damaged or was changed by hand."
 @pytest.mark.parametrize(
     ("change", "problem"),
     [
-        (lambda d: d.update(version=2), "It was saved by a newer version of Claude Wrapper."),
+        (lambda d: d.update(version=3), "It was saved by a newer version of Claude Wrapper."),
         (lambda d: d.update(version="1"), DAMAGED),
         (lambda d: d.update(status="executing"), DAMAGED),
         (lambda d: d.update(run_id="../../x"), DAMAGED),
@@ -471,6 +489,8 @@ DAMAGED = "run.json is damaged or was changed by hand."
         (lambda d: d["agents"].append(d["agents"][0]), DAMAGED),
         (lambda d: d["agents"][0].update(agent_id="../../../etc/x"), DAMAGED),
         (lambda d: d["agents"][0].update(result=5), DAMAGED),
+        (lambda d: d["agents"][0].update(task_type="hack"), DAMAGED),
+        (lambda d: d["agents"][0].update(task_type="test"), DAMAGED),
         (lambda d: d["agents"][0].update(depends_on=["ghost"]), DAMAGED),
         (lambda d: d["plan"]["agents"].pop(), DAMAGED),
         (lambda d: d["plan"].update(intent="OTHER TASK"), DAMAGED),

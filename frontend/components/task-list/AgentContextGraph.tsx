@@ -12,7 +12,8 @@ interface AgentContextGraphProps {
 }
 
 const SOURCE_LABELS: Record<ContextGraphNode["source"], string> = {
-  mcp: "MCP",
+  // No MCP server is ever called yet (Epic 4), so say where the name comes from.
+  mcp: "MCP server, named by the plan",
   local_docs: "Local docs",
   codebase_file: "Codebase file",
   claude_context: "Claude context",

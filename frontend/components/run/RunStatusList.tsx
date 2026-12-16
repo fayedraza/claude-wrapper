@@ -1,28 +1,31 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import dynamic from "next/dynamic";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
 
 import AgentContextGraph from "@/components/task-list/AgentContextGraph";
 import type { PlannedBlueprint } from "@/lib/meta-planner-api";
 import {
-  followRun,
   isRunFinished,
   runHref,
-  RunMissingError,
   stopAgent,
   stopRun,
   TERMINAL_STATUSES,
   type RunAgentView,
-  type RunView,
+  type RunViewMode,
 } from "@/lib/runs-api";
 import ResumePanel from "./ResumePanel";
 import SavePanel from "./SavePanel";
+import TaskTypeLabel from "./TaskTypeLabel";
+import { useRun } from "./useRun";
 import StatusChip, { STATUS_STYLES, type RowStatus } from "./StatusChip";
 
-/** Waits before reconnecting after live updates drop; after these, the
- * error and "Try again" are shown. */
-export const RUN_RECONNECT_DELAYS_MS = [2_000, 4_000, 8_000];
+// Loaded only when the canvas is opened: it brings in the drawing library.
+const RunCanvas = dynamic(() => import("@/components/canvas/RunCanvas"), {
+  ssr: false,
+  loading: () => <p className="mt-space-3 text-small text-text2 dark:text-text2-dark">Drawing the canvas…</p>,
+});
 
 function formatSeconds(totalSeconds: number): string {
   const rounded = Math.max(0, Math.round(totalSeconds));
@@ -140,9 +143,18 @@ function StopButton({ stopping, onPress, label, focusAfter, children }: StopButt
   );
 }
 
-function RunAgentRow({ runId, agent }: { runId: string; agent: RunAgentView }) {
-  const [contextOpen, setContextOpen] = useState(false);
+interface RunAgentRowProps {
+  runId: string;
+  agent: RunAgentView;
+  /** In the list: show this agent on the canvas. Without it, the row is the
+   * canvas's detail panel and shows the agent's context itself. */
+  onViewGraph?: () => void;
+}
+
+function RunAgentRow({ runId, agent, onViewGraph }: RunAgentRowProps) {
   const [resultOpen, setResultOpen] = useState(false);
+  // Always open on the canvas, which is where its details are shown.
+  const [detailsOpen, setDetailsOpen] = useState(!onViewGraph);
   const id = useId();
   const status: RowStatus = agent.status ?? "planned";
   const planned = agent.status === null;
@@ -152,6 +164,7 @@ function RunAgentRow({ runId, agent }: { runId: string; agent: RunAgentView }) {
   const finished = agent.status !== null && TERMINAL_STATUSES.has(agent.status);
   const stop = useStop(() => stopAgent(runId, agent.agent_id));
   const graphButtonRef = useRef<HTMLButtonElement>(null);
+  const nameRef = useRef<HTMLSpanElement>(null);
   return (
     <li
       data-testid={`run-agent-${agent.agent_id}`}
@@ -166,7 +179,16 @@ function RunAgentRow({ runId, agent }: { runId: string; agent: RunAgentView }) {
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-start justify-between gap-space-3">
           <div className="flex flex-wrap items-center gap-[10px]">
-            <span className="text-[15px] font-bold text-text1 dark:text-text1-dark">{agent.agent_id}</span>
+            <span
+              ref={nameRef}
+              tabIndex={-1}
+              className="text-[15px] font-bold text-text1 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 dark:text-text1-dark"
+            >
+              {agent.agent_id}
+            </span>
+            <span className="text-label">
+              <TaskTypeLabel type={agent.task_type} />
+            </span>
             <StatusChip status={status} />
             {agent.status === "waiting_input" && (
               <span className="rounded-full border border-status-waiting-input px-[8px] py-[2px] text-[10.5px] font-bold text-text1 dark:text-text1-dark">
@@ -187,23 +209,35 @@ function RunAgentRow({ runId, agent }: { runId: string; agent: RunAgentView }) {
                 {resultOpen ? "Hide result" : "Show result"}
               </button>
             )}
-            <button
-              ref={graphButtonRef}
-              type="button"
-              aria-expanded={contextOpen}
-              aria-controls={`${id}-context`}
-              aria-label={`${contextOpen ? "Hide" : "View"} graph for ${agent.agent_id}`}
-              onClick={() => setContextOpen((open) => !open)}
-              className={ROW_BUTTON}
-            >
-              {contextOpen ? "Hide graph" : "View graph"}
-            </button>
+            {onViewGraph && (
+              <button
+                type="button"
+                aria-expanded={detailsOpen}
+                aria-controls={`${id}-details`}
+                aria-label={`${detailsOpen ? "Hide" : "Show"} details of ${agent.agent_id}`}
+                onClick={() => setDetailsOpen((open) => !open)}
+                className={ROW_BUTTON}
+              >
+                {detailsOpen ? "Hide details" : "Details"}
+              </button>
+            )}
+            {onViewGraph && (
+              <button
+                ref={graphButtonRef}
+                type="button"
+                aria-label={`View graph for ${agent.agent_id}`}
+                onClick={onViewGraph}
+                className={ROW_BUTTON}
+              >
+                View graph
+              </button>
+            )}
             {!finished && (
               <StopButton
                 stopping={stop.stopping}
                 onPress={stop.press}
                 label={`${stop.stopping ? "Stopping" : "Stop"} ${agent.agent_id}`}
-                focusAfter={graphButtonRef}
+                focusAfter={onViewGraph ? graphButtonRef : nameRef}
               >
                 {stop.stopping ? "Stopping…" : "Stop"}
               </StopButton>
@@ -244,12 +278,19 @@ function RunAgentRow({ runId, agent }: { runId: string; agent: RunAgentView }) {
             {agent.result}
           </div>
         </div>
-        <div id={`${id}-context`} hidden={!contextOpen}>
-          <p className="mb-space-2 mt-space-3 break-words text-small text-text1 dark:text-text1-dark">
-            Task: {agent.responsibility}
-          </p>
-          {contextOpen && <AgentContextGraph nodes={agent.nodes} />}
-        </div>
+        {detailsOpen && (
+          <div id={`${id}-details`}>
+            <p className="mb-space-2 mt-space-3 break-words text-small text-text1 dark:text-text1-dark">
+              Task: {agent.responsibility}
+            </p>
+            {agent.depends_on.length > 0 && (
+              <p className="mb-space-2 break-words text-small text-text1 dark:text-text1-dark">
+                Uses results from: {agent.depends_on.join(", ")}
+              </p>
+            )}
+            <AgentContextGraph nodes={agent.nodes} />
+          </div>
+        )}
       </div>
     </li>
   );
@@ -257,6 +298,9 @@ function RunAgentRow({ runId, agent }: { runId: string; agent: RunAgentView }) {
 
 interface RunStatusListProps {
   runId: string;
+  /** List or canvas; part of the page address, so the page owns it. */
+  mode: RunViewMode;
+  onModeChange: (mode: RunViewMode) => void;
   /** Move keyboard focus to the run's heading when it first appears. */
   focusOnOpen?: boolean;
   /** Called as a link here moves the page to another run, or to a new task. */
@@ -272,101 +316,20 @@ interface RunStatusListProps {
  * If updates drop, the last known list stays up while it reconnects. A
  * hidden tab disconnects until it is shown again.
  */
-export default function RunStatusList({ runId, focusOnOpen = false, onNavigate, onResumePlan }: RunStatusListProps) {
-  const [run, setRun] = useState<RunView | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  // True when the run isn't stored, so there is nothing to retry.
-  const [missing, setMissing] = useState(false);
+export default function RunStatusList({ runId, mode, onModeChange, focusOnOpen = false, onNavigate, onResumePlan }: RunStatusListProps) {
+  const { run, error, missing, reconnecting, retry, reload } = useRun(runId);
   const headingRef = useRef<HTMLHeadingElement>(null);
-  // True while dropped updates are being reconnected automatically.
-  const [reconnecting, setReconnecting] = useState(false);
-  // Bumped by "Try again" to reconnect after an error.
-  const [connectAttempt, setConnectAttempt] = useState(0);
-
-  useEffect(() => {
-    let connection: AbortController | null = null;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let failures = 0;
-    // True once there is nothing left to follow: the backend reported the
-    // run's final status, or retries ran out.
-    let done = false;
-
-    async function follow() {
-      const current = new AbortController();
-      connection = current;
-      let message = "Live updates stopped.";
-      try {
-        await followRun(
-          runId,
-          (next) => {
-            if (current.signal.aborted) return;
-            // Only the run's own status is final: every agent can be done a
-            // moment before the backend records how the run ended.
-            done = TERMINAL_STATUSES.has(next.status);
-            failures = 0;
-            setRun(next);
-            setError(null);
-            setReconnecting(false);
-          },
-          current.signal
-        );
-      } catch (err) {
-        if (err instanceof Error) message = err.message;
-        if (err instanceof RunMissingError && !current.signal.aborted) {
-          done = true;
-          setReconnecting(false);
-          setMissing(true);
-          return;
-        }
-      }
-      if (current.signal.aborted || done) return;
-      if (failures < RUN_RECONNECT_DELAYS_MS.length) {
-        // Reconnect quietly with backoff before bothering the user.
-        setReconnecting(true);
-        timer = setTimeout(() => void follow(), RUN_RECONNECT_DELAYS_MS[failures]);
-        failures += 1;
-        return;
-      }
-      done = true;
-      setReconnecting(false);
-      setError(message);
-    }
-
-    function disconnect() {
-      clearTimeout(timer);
-      connection?.abort();
-      connection = null;
-    }
-
-    // Browsers allow only about six connections to the backend across all
-    // tabs, so a hidden tab gives its one up. Coming back reconnects, and
-    // the first message is always the full current state.
-    function onVisibilityChange() {
-      if (document.hidden) disconnect();
-      else if (connection === null && !done) void follow();
-    }
-
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    if (!document.hidden) void follow();
-    return () => {
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-      disconnect();
-    };
-  }, [runId, connectAttempt]);
-
   // Read once, at mount: later renders must not steal focus.
   const focusOnOpenRef = useRef(focusOnOpen);
   useEffect(() => {
     if (focusOnOpenRef.current) headingRef.current?.focus();
   }, []);
 
-  const retry = useCallback(() => {
-    setError(null);
-    setReconnecting(true);
-    setConnectAttempt((n) => n + 1);
-  }, []);
-
-  const reload = useCallback(() => setConnectAttempt((n) => n + 1), []);
+  // The agent whose details the canvas shows.
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  // True when the canvas was opened from an agent's View graph button.
+  const [openedOnAgent, setOpenedOnAgent] = useState(false);
+  const selected = run?.agents.find((agent) => agent.agent_id === selectedId);
 
   const finished = run !== null && isRunFinished(run);
   const stop = useStop(() => stopRun(runId));
@@ -381,6 +344,7 @@ export default function RunStatusList({ runId, focusOnOpen = false, onNavigate, 
 
   return (
     <section aria-labelledby="run-heading" className="mt-space-5">
+      <div className="mx-auto w-full max-w-2xl">
       <h2
         id="run-heading"
         ref={headingRef}
@@ -496,12 +460,67 @@ export default function RunStatusList({ runId, focusOnOpen = false, onNavigate, 
       {run?.resume_note && (
         <p className="mt-space-2 text-small text-text2 dark:text-text2-dark">{run.resume_note}</p>
       )}
+      </div>
       {run && (
-        <ul className="mt-space-3 flex flex-col gap-space-3">
-          {run.agents.map((agent) => (
-            <RunAgentRow key={agent.agent_id} runId={runId} agent={agent} />
-          ))}
-        </ul>
+        <div className="mx-auto mt-space-4 w-full max-w-2xl">
+          <div
+            role="group"
+            aria-label="Show this run as"
+            className="inline-flex rounded-sm border border-black/10 bg-bg p-[3px] dark:border-white/10 dark:bg-bg-dark"
+          >
+            {(["list", "canvas"] as const).map((option) => (
+              <button
+                key={option}
+                type="button"
+                aria-pressed={mode === option}
+                onClick={() => {
+                  setOpenedOnAgent(false);
+                  onModeChange(option);
+                }}
+                className={`rounded-[6px] px-space-4 py-[5px] text-small font-semibold capitalize focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 ${
+                  mode === option
+                    ? "bg-surface text-text1 shadow-[0_1px_3px_rgba(0,0,0,.12)] dark:bg-surface-dark dark:text-text1-dark"
+                    : "text-text2 dark:text-text2-dark"
+                }`}
+              >
+                {option}
+              </button>
+            ))}
+          </div>
+          {mode === "list" && (
+            <ul className="mt-space-3 flex flex-col gap-space-3">
+              {run.agents.map((agent) => (
+                <RunAgentRow
+                  key={agent.agent_id}
+                  runId={runId}
+                  agent={agent}
+                  onViewGraph={() => {
+                    setSelectedId(agent.agent_id);
+                    setOpenedOnAgent(true);
+                    onModeChange("canvas");
+                  }}
+                />
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+      {run && mode === "canvas" && (
+        <>
+          <RunCanvas agents={run.agents} selectedId={selectedId} onSelect={setSelectedId} focusSelected={openedOnAgent} />
+          <div className="mx-auto mt-space-3 w-full max-w-2xl" aria-live="polite">
+            {!selected && (
+              <p className="text-small text-text2 dark:text-text2-dark">
+                Select an agent to see its task, files and result.
+              </p>
+            )}
+          </div>
+          {selected && (
+            <ul aria-label="Selected agent" className="mx-auto w-full max-w-2xl">
+              <RunAgentRow key={selected.agent_id} runId={runId} agent={selected} />
+            </ul>
+          )}
+        </>
       )}
     </section>
   );

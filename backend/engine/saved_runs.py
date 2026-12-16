@@ -31,7 +31,7 @@ from typing import Annotated, Literal
 import redis
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from brain.meta_planner.models import DagBlueprint, Node
+from brain.meta_planner.models import DagBlueprint, Node, TaskType
 from brain.settings_router.router import sanitize_slug
 
 from .errors import PlanNotFoundError, RunNotSaveableError, SaveFailedError
@@ -43,7 +43,8 @@ from .secret_scan import SecretFinding, SecretScanner
 logger = logging.getLogger(__name__)
 
 OUTPUT_DIR_NAME = "claude-wrapper-output"
-FORMAT_VERSION = 1
+# 2 added task types. Files saved as 1 can still be read.
+FORMAT_VERSION = 2
 MAX_RUN_FILE_BYTES = 20 * 1024 * 1024
 # Far beyond any real plan; they bound the work a hostile file can cause.
 MAX_AGENTS = 200
@@ -66,6 +67,7 @@ class _Strict(BaseModel):
 class SavedAgent(_Strict):
     agent_id: AgentId
     responsibility: str
+    task_type: TaskType | None = None
     depends_on: Annotated[list[AgentId], Field(max_length=MAX_AGENTS)]
     nodes: Annotated[list[Node], Field(max_length=MAX_NODES)]
     # None: the run ended before this agent got a status.
@@ -84,7 +86,7 @@ class SavedAgent(_Strict):
 
 
 class SavedRun(_Strict):
-    version: Literal[1]
+    version: Literal[1, 2]
     run_id: RunId
     intent: str
     model: str
@@ -102,6 +104,7 @@ class SavedRun(_Strict):
     @model_validator(mode="after")
     def _consistent(self) -> SavedRun:
         by_id = {a.agent_id: (a.responsibility, set(a.depends_on)) for a in self.agents}
+        types = {a.agent_id: a.task_type for a in self.agents}
         if len(by_id) != len(self.agents):
             raise ValueError("two agents have the same name")
         if any(not deps <= by_id.keys() for _, deps in by_id.values()):
@@ -110,7 +113,9 @@ class SavedRun(_Strict):
         if self.plan is not None:
             # What is resumed must be what is shown.
             planned = {a.node_id: (a.responsibility, set(a.depends_on)) for a in self.plan.agents}
-            if self.plan.intent != self.intent or len(self.plan.agents) != len(planned) or planned != by_id:
+            if self.plan.intent != self.intent or len(self.plan.agents) != len(planned) or planned != by_id or any(
+                types[a.node_id] != a.task_type for a in self.plan.agents
+            ):
                 raise ValueError("the plan doesn't match the run")
         datetime.fromisoformat(self.created_at)  # e.g. month 13 passes the pattern
         return self
@@ -457,9 +462,9 @@ def _render(run: SavedRun) -> dict[str, str]:
     ]
     if run.error:
         lines.append(f"- **Problem:** {_inline(run.error)}")
-    lines += ["", "## Agents", "", "| Agent | Outcome | Task | Tokens |", "| --- | --- | --- | --- |"]
+    lines += ["", "## Agents", "", "| Agent | Type | Outcome | Task | Tokens |", "| --- | --- | --- | --- | --- |"]
     lines += [
-        f"| [{a.agent_id}](agents/{a.agent_id}.md) | {a.status or 'not run'} | {_inline(a.responsibility)} | {_tokens(a)} |"
+        f"| [{a.agent_id}](agents/{a.agent_id}.md) | {a.task_type or ''} | {a.status or 'not run'} | {_inline(a.responsibility)} | {_tokens(a)} |"
         for a in run.agents
     ]
     lines += [
@@ -484,6 +489,7 @@ def _render_agent(run: SavedRun, agent: SavedAgent) -> str:
         f"Part of [{_inline(run.intent)}](../run.md).",
         "",
         f"- **Task:** {_inline(agent.responsibility)}",
+        *([f"- **Type of work:** {agent.task_type}"] if agent.task_type else []),
         f"- **Outcome:** {agent.status or 'not run'}",
         f"- **Tokens:** {_tokens(agent)}",
     ]

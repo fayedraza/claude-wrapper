@@ -324,3 +324,17 @@ def test_preflight_asks_only_about_agents_that_will_run(api, fake_redis, unfinis
     started = api.post("/api/runs", json={"plan_id": plan["plan_id"], "decisions": []})
     assert started.status_code == 200
     assert api.get(f"/api/runs/{started.json()['run_id']}").json()["resumed_from"] == unfinished
+
+
+def test_task_types_survive_a_resume(fake_redis, fake_agent_client, project_root, start) -> None:
+    fake_agent_client.behaviors["b"] = _fail
+    agents = [agent("a", project_root, parent_id=None), agent("b", project_root, depends_on=["a"])]
+    for spec, kind in zip(agents, ("plan", "test"), strict=True):
+        spec.task_type = kind
+    run_id = start(save_plan(fake_redis, blueprint(agents)))
+    fake_agent_client.behaviors.clear()
+
+    plan = plan_resume(fake_redis, run_id, set())
+
+    assert [a.task_type for a in plan.agents] == ["test"]
+    assert [a.task_type for a in get_run(fake_redis, start(plan.plan_id)).agents] == ["plan", "test"]

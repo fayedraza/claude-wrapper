@@ -23,3 +23,46 @@ body {
   color: var(--foreground);
   @apply font-sans;
 }
+
+/* Run canvas (Story 3.3). React Flow draws its lines as SVG, so they take
+   colours from variables rather than Tailwind classes. */
+.run-canvas {
+  --canvas-line: #a39c8b;
+  --canvas-active: #2d9cdb;
+  --canvas-dots: #e4dccb;
+}
+
+/* One finger scrolls the page; see `panOnDrag` in RunCanvas. */
+@media (pointer: coarse) {
+  .run-canvas .react-flow__renderer,
+  .run-canvas .react-flow__pane,
+  .run-canvas .react-flow__node {
+    touch-action: pan-y;
+  }
+}
+
+.run-canvas .react-flow__node:focus-visible {
+  outline: 2px solid #2d9cdb;
+  outline-offset: 4px;
+  border-radius: 18px;
+}
+
+@media (prefers-color-scheme: dark) {
+  .run-canvas {
+    --canvas-line: #77718c;
+    --canvas-active: #5cb8ec;
+    --canvas-dots: #3a3552;
+    --xy-controls-button-background-color: #2a2640;
+    --xy-controls-button-background-color-hover: #3a3552;
+    --xy-controls-button-color: #f5f0ff;
+    --xy-controls-button-color-hover: #f5f0ff;
+    --xy-controls-button-border-color: #3a3552;
+    --xy-attribution-background-color: transparent;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .run-canvas .react-flow__edge.animated path {
+    animation: none;
+  }
+}
