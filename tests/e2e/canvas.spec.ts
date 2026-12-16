@@ -239,21 +239,27 @@ test.describe('Run canvas', () => {
 
     test('[P1] a one-finger swipe scrolls the page, not the canvas', async ({ page }) => {
       await openRun(page, 6);
-      await page.evaluate(() => window.scrollTo(0, 0));
+      const canvas = page.getByRole('group', { name: /^Canvas/ });
+      // Canvas at the top of the window, so the whole swipe stays inside it.
+      await canvas.evaluate((element) => element.scrollIntoView({ block: 'start' }));
       const view = page.locator('.react-flow__viewport');
       const before = await view.getAttribute('style');
-      const box = (await page.getByRole('group', { name: /^Canvas/ }).boundingBox())!;
-      const from = { x: box.x + box.width / 2, y: Math.min(box.y + 60, 690) };
+      const box = (await canvas.boundingBox())!;
+      // Downwards: there is always page above the canvas to come back to.
+      const from = { x: box.x + box.width / 2, y: box.y + 60 };
+      expect(await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.closest('.react-flow') !== null, from)).toBe(true);
+      const start = await page.evaluate(() => window.scrollY);
+      expect(start).toBeGreaterThan(250);
 
       const client = await page.context().newCDPSession(page);
       // Touch events one by one: Chromium's ready-made swipe does nothing on Linux.
       const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', y?: number) =>
         client.send('Input.dispatchTouchEvent', { type, touchPoints: y === undefined ? [] : [{ x: from.x, y }] });
       await touch('touchStart', from.y);
-      for (let y = from.y - 10; y >= from.y - 250; y -= 10) await touch('touchMove', y);
+      for (let moved = 10; moved <= 200; moved += 10) await touch('touchMove', from.y + moved);
       await touch('touchEnd');
 
-      await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(100);
+      await expect.poll(() => page.evaluate(() => window.scrollY)).toBeLessThan(start - 100);
       expect(await view.getAttribute('style')).toBe(before);
     });
   });
