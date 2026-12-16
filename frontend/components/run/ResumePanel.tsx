@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { isAbortError } from "@/lib/api-fetch";
 import type { PlannedBlueprint } from "@/lib/meta-planner-api";
 import { createResumePlan, previewResume, RunNotResumableError, type ResumeAgent } from "@/lib/runs-api";
+import { PRIMARY_BUTTON, SECONDARY_BUTTON } from "./buttons";
 
 interface ResumePanelProps {
   runId: string;
@@ -12,11 +13,6 @@ interface ResumePanelProps {
   /** The run can't be resumed any more; what is shown of it is out of date. */
   onStale: () => void;
 }
-
-const PRIMARY_BUTTON =
-  "rounded-sm bg-accent px-space-4 py-space-2 text-small font-semibold text-white shadow-[0_2px_8px_rgba(45,156,219,.28)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 aria-disabled:opacity-50";
-const SECONDARY_BUTTON =
-  "rounded-sm border border-black/15 bg-surface px-space-3 py-space-1 text-small font-semibold text-text1 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 dark:border-white/15 dark:bg-surface-dark dark:text-text1-dark";
 
 /**
  * Resume an unfinished run (Story 3.10): shows which agents keep their
@@ -86,7 +82,7 @@ export default function ResumePanel({ runId, onPlan, onStale }: ResumePanelProps
   const unknown = kept.filter((a) => a.changes_unknown);
 
   return (
-    <div className="mt-space-3">
+    <>
       <button
         type="button"
         aria-expanded={open}
@@ -100,7 +96,7 @@ export default function ResumePanel({ runId, onPlan, onStale }: ResumePanelProps
         id="resume-panel"
         aria-label="Resume run"
         hidden={!open}
-        className="mt-space-3 rounded-md border border-black/10 bg-surface px-space-5 py-space-4 text-small text-text1 dark:border-white/10 dark:bg-surface-dark dark:text-text1-dark"
+        className="order-last w-full rounded-md border border-black/10 bg-surface px-space-5 py-space-4 text-small text-text1 dark:border-white/10 dark:bg-surface-dark dark:text-text1-dark"
       >
         {agents === null && !error && <p>Checking what can be kept…</p>}
         {agents && (
@@ -184,6 +180,6 @@ export default function ResumePanel({ runId, onPlan, onStale }: ResumePanelProps
           </button>
         )}
       </section>
-    </div>
+    </>
   );
 }

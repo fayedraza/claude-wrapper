@@ -54,6 +54,9 @@ export interface RunView {
   finished_at: string | null;
   /** Why the run ended early when the engine ended it, e.g. a backend restart. */
   error?: string | null;
+  /** The project's Git commit when the run started; null if unknown. */
+  git_commit?: string | null;
+  git_dirty?: boolean | null;
   /** Links between a run and the one that continues it. */
   resumed_from?: string | null;
   resumed_by?: string | null;
@@ -73,6 +76,26 @@ export interface RunSummary {
   created_at: string | null;
   agent_count: number;
   completed_count: number;
+  /** The project folder it is saved in, if it is. */
+  saved_in?: string | null;
+  /** Why it can't be read, when known. */
+  problem?: string | null;
+}
+
+export interface RunList {
+  runs: RunSummary[];
+  /** Set when only saved runs could be listed, because Redis is down. */
+  store_error: string | null;
+}
+
+/** What saving a run would write. */
+export interface SavePreview {
+  folder: string;
+  /** True when this run is already saved there. */
+  updating: boolean;
+  files: { path: string; bytes: number }[];
+  /** Text that looks like a credential; never the credential itself. */
+  secrets: { kind: string; agent_id: string | null; starts_with: string }[];
 }
 
 export interface ResumeAgent {
@@ -128,11 +151,29 @@ export function runHref(runId: string): string {
   return `/?run=${encodeURIComponent(runId)}`;
 }
 
-/** Every stored run, newest first. */
-export async function listRuns(signal?: AbortSignal): Promise<RunSummary[]> {
+/** Every stored or saved run, newest first. */
+export async function listRuns(signal?: AbortSignal): Promise<RunList> {
   const response = await apiFetch(`${API_BASE_URL}/api/runs`, {}, { signal });
   if (!response.ok) throw new Error(await readErrorMessage(response, `Loading runs failed (${response.status}).`));
-  return (await response.json()) as RunSummary[];
+  return (await response.json()) as RunList;
+}
+
+/** What saving would write, with likely secrets listed. Writes nothing. */
+export async function previewSave(runId: string, signal?: AbortSignal): Promise<SavePreview> {
+  const response = await apiFetch(`${API_BASE_URL}/api/runs/${encodeURIComponent(runId)}/save`, {}, { signal });
+  if (!response.ok) throw new Error(await readErrorMessage(response, `Preparing the files failed (${response.status}).`));
+  return (await response.json()) as SavePreview;
+}
+
+/** Write the run to the project as files; returns the folder. */
+export async function saveRun(runId: string, hideSecrets: boolean): Promise<string> {
+  const response = await apiFetch(`${API_BASE_URL}/api/runs/${encodeURIComponent(runId)}/save`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ hide_secrets: hideSecrets }),
+  });
+  if (!response.ok) throw new Error(await readErrorMessage(response, `Saving failed (${response.status}).`));
+  return ((await response.json()) as { folder: string }).folder;
 }
 
 /** What resuming would keep and run, if the `rerun` agents run again too. */

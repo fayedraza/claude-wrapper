@@ -17,6 +17,7 @@ import {
   type RunView,
 } from "@/lib/runs-api";
 import ResumePanel from "./ResumePanel";
+import SavePanel from "./SavePanel";
 import StatusChip, { STATUS_STYLES, type RowStatus } from "./StatusChip";
 
 /** Waits before reconnecting after live updates drop; after these, the
@@ -428,6 +429,13 @@ export default function RunStatusList({ runId, focusOnOpen = false, onNavigate, 
           Model <span className="font-mono text-text1 dark:text-text1-dark">{run.model}</span>
           {run.model_source ? <> (from {run.model_source})</> : null}. Agents are read-only:
           they read the files you approved and reply with text. Nothing is written.
+          {run.git_commit && (
+            <>
+              {" "}
+              Started from commit <span className="font-mono">{run.git_commit.slice(0, 7)}</span>
+              {run.git_dirty ? " with uncommitted changes" : ""}.
+            </>
+          )}
         </p>
       )}
       <div className="mt-space-2 flex flex-wrap items-center justify-between gap-space-3">
@@ -479,7 +487,12 @@ export default function RunStatusList({ runId, focusOnOpen = false, onNavigate, 
           </button>
         </div>
       )}
-      {run?.can_resume && <ResumePanel runId={runId} onPlan={onResumePlan} onStale={reload} />}
+      {run && TERMINAL_STATUSES.has(run.status) && (
+        <div className="mt-space-3 flex flex-wrap items-center gap-space-2">
+          {run.can_resume && <ResumePanel runId={runId} onPlan={onResumePlan} onStale={reload} />}
+          <SavePanel runId={runId} />
+        </div>
+      )}
       {run?.resume_note && (
         <p className="mt-space-2 text-small text-text2 dark:text-text2-dark">{run.resume_note}</p>
       )}

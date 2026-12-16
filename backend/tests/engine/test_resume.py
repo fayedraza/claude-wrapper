@@ -294,7 +294,7 @@ def test_runs_list(api, fake_redis, start, unfinished) -> None:
     newer = start(plan_resume(fake_redis, unfinished, set()).plan_id)
     fake_redis.hset("run:broken", {"intent": "x", "agents": "{not json"})
 
-    runs = api.get("/api/runs").json()
+    runs = api.get("/api/runs").json()["runs"]
 
     assert [r["run_id"] for r in runs] == [newer, unfinished, "broken"]
     assert [(r["status"], r["completed_count"], r["agent_count"]) for r in runs[:2]] == [("completed", 4, 4), ("failed", 2, 4)]
@@ -303,9 +303,12 @@ def test_runs_list(api, fake_redis, start, unfinished) -> None:
 
 
 def test_empty_list_and_redis_down(api, fake_redis) -> None:
-    assert api.get("/api/runs").json() == []
+    assert api.get("/api/runs").json() == {"runs": [], "store_error": None}
     fake_redis.down = True
-    for response in (api.get("/api/runs"), api.get("/api/runs/x/resume"), api.post("/api/runs/x/resume", json={})):
+    listed = api.get("/api/runs").json()
+    assert listed["runs"] == []
+    assert "not reachable" in listed["store_error"]
+    for response in (api.get("/api/runs/x/resume"), api.post("/api/runs/x/resume", json={})):
         assert (response.status_code, response.json()["error_code"]) == (503, "runs.store_unavailable")
 
 

@@ -45,7 +45,7 @@ MAX_TOKENS = 16000
 # thresholds as the Settings Router's .claude/ context read.
 _MAX_CHARS_PER_FILE = 4000
 _MAX_CONTEXT_CHARS = 60000
-_SKIP_DIR_NAMES = {".git", ".claude", "node_modules", "__pycache__", ".venv", "venv"}
+_SKIP_DIR_NAMES = {".git", ".claude", "node_modules", "__pycache__", ".venv", "venv", "claude-wrapper-output"}
 
 SYSTEM_PROMPT = """\
 You are the Meta-Planner for Claude Wrapper, a tool that runs a main

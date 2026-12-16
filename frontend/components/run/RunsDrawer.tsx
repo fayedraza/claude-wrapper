@@ -40,7 +40,9 @@ export default function RunsDrawer({ onClose, currentRunId, onOpenRun }: RunsDra
     const controller = new AbortController();
     listRuns(controller.signal)
       .then((next) => {
-        if (!controller.signal.aborted) setRuns(next);
+        if (controller.signal.aborted) return;
+        setRuns(next.runs);
+        setError(next.store_error && `Only saved runs can be shown. ${next.store_error}`);
       })
       .catch((err: unknown) => {
         if (isAbortError(err) || controller.signal.aborted) return;
@@ -128,9 +130,9 @@ export default function RunsDrawer({ onClose, currentRunId, onOpenRun }: RunsDra
               </button>
             </div>
           )}
-          {runs?.length === 0 && <p>No runs yet. Plan a task and approve it to start one.</p>}
+          {runs?.length === 0 && !error && <p>No runs yet. Plan a task and approve it to start one.</p>}
           {runs && runs.length > 0 && (
-            <ul className="flex flex-col gap-space-2">
+            <ul className={`flex flex-col gap-space-2 ${error ? "mt-space-4" : ""}`}>
               {runs.map((run) =>
                 run.readable ? (
                   <li key={run.run_id}>
@@ -151,15 +153,22 @@ export default function RunsDrawer({ onClose, currentRunId, onOpenRun }: RunsDra
                       </span>
                       <span className="mt-space-1 block text-label">
                         {formatTime(run.created_at)} · {run.completed_count} of {run.agent_count} agents completed
+                        {run.saved_in ? " · Saved" : ""}
                       </span>
                     </Link>
                   </li>
                 ) : (
                   <li
-                    key={run.run_id}
-                    className="rounded-md border border-dashed border-black/10 px-space-4 py-space-3 dark:border-white/10"
+                    key={run.saved_in ?? run.run_id}
+                    className="break-words rounded-md border border-dashed border-black/10 px-space-4 py-space-3 dark:border-white/10"
                   >
-                    This run&apos;s stored data can&apos;t be read.
+                    {run.saved_in ? (
+                      <>
+                        <span className="break-all font-mono">{run.saved_in}</span> can&apos;t be opened. {run.problem}
+                      </>
+                    ) : (
+                      "This run's stored data can't be read."
+                    )}
                   </li>
                 )
               )}
