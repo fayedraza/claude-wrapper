@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from brain.meta_planner.models import DagBlueprint, Node
+from brain.meta_planner.models import DagBlueprint, Node, TaskType
 from brain.meta_planner.preflight import PreflightDecision
 
 from .secret_scan import SecretFinding
@@ -113,6 +113,8 @@ class RunList(BaseModel):
 class RunAgentView(BaseModel):
     agent_id: str
     responsibility: str
+    # None for runs from before Story 3.3.
+    task_type: TaskType | None = None
     depends_on: list[str]
     # The approved context the agent uses. Empty for runs started before
     # Story 3.2.

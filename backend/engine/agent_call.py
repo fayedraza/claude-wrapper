@@ -193,7 +193,9 @@ def build_user_message(
     budget = _Budget(MAX_EMBEDDED_CHARS)
     parts = [
         f"Overall intent:\n{intent}",
-        f"Your agent id: {agent.node_id}\nYour responsibility:\n{agent.responsibility}",
+        f"Your agent id: {agent.node_id}\n"
+        + (f"Your kind of work: {agent.task_type}\n" if agent.task_type else "")
+        + f"Your responsibility:\n{agent.responsibility}",
     ]
     if dependency_results:
         deps = "\n\n".join(_embed(dep_id, result, budget) for dep_id, result in dependency_results.items())

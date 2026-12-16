@@ -101,6 +101,10 @@ class Node(BaseModel):
         return self
 
 
+# The kind of work an agent does (Story 3.3).
+TaskType = Literal["coordinate", "research", "plan", "build", "test", "review", "document"]
+
+
 class AgentSpec(BaseModel):
     """One agent in a decomposed task: the main orchestrator or one subagent."""
 
@@ -123,11 +127,17 @@ class AgentSpec(BaseModel):
     responsibility: str = Field(
         description="One-line, plain-language description of what this agent is responsible for."
     )
+    # None only for plans and runs from before Story 3.3: a new plan must
+    # name one (`PlannedAgent`).
+    task_type: TaskType | None = Field(
+        default=None, description="The kind of work this agent does."
+    )
     depends_on: list[str] = Field(
         default_factory=list,
         description=(
-            "node_ids of other agents in this same response that must "
-            "complete before this one starts. Every entry must be a "
+            "node_ids of other agents in this same response whose results "
+            "this one needs. It starts after they complete and receives "
+            "only their results. Every entry must be a "
             "node_id present elsewhere in this same agents list -- never a "
             "dangling reference."
         ),
@@ -208,3 +218,13 @@ class DagBlueprint(BaseModel):
             "never trust the LLM for this field."
         ),
     )
+
+
+class PlannedAgent(AgentSpec):
+    """What the planner must produce: an agent with a task type."""
+
+    task_type: TaskType = Field(description="The kind of work this agent does.")
+
+
+class PlannerOutput(DagBlueprint):
+    agents: list[PlannedAgent]

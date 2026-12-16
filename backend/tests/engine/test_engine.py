@@ -565,3 +565,15 @@ def test_total_prompt_is_capped(fake_redis, fake_agent_client, project_root) -> 
     assert len(prompt) < MAX_EMBEDDED_CHARS + 5_000
     assert "the prompt size limit" in prompt
     assert "### f7.md\n(not included: the prompt size limit" in prompt
+
+
+def test_the_task_type_reaches_the_agent_and_the_run_view(fake_redis, fake_agent_client, project_root) -> None:
+    typed = agent("a", project_root, parent_id=None).model_copy(update={"task_type": "test"})
+    bp = blueprint([typed, agent("b", project_root)])
+
+    _, run = _run(bp, fake_redis, fake_agent_client, project_root)
+
+    assert [a.task_type for a in run.agents] == ["test", None]
+    prompts = {i: fake_agent_client.calls_for(i)[0]["messages"][0]["content"] for i in ("a", "b")}
+    assert "Your kind of work: test\n" in prompts["a"]
+    assert "kind of work" not in prompts["b"]

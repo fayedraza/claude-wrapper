@@ -34,10 +34,15 @@ export interface ContextGraphNode {
   checkpoint_ref: string | null;
 }
 
+/** The kind of work an agent does. */
+export type TaskType = "coordinate" | "research" | "plan" | "build" | "test" | "review" | "document";
+
 export interface AgentSpec {
   node_id: string;
   parent_id: string | null;
   responsibility: string;
+  /** Missing only for agents planned before Story 3.3. */
+  task_type?: TaskType | null;
   depends_on: string[];
   nodes: ContextGraphNode[];
   /** Story 2.3, always server-computed: ordered node_ids of this agent's

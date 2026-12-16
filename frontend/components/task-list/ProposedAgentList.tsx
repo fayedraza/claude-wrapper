@@ -3,6 +3,7 @@
 import { useState } from "react";
 
 import type { AgentSpec } from "@/lib/meta-planner-api";
+import TaskTypeLabel from "@/components/run/TaskTypeLabel";
 import AgentContextGraph from "./AgentContextGraph";
 
 interface ProposedAgentListProps {
@@ -128,12 +129,23 @@ export default function ProposedAgentList({
               </span>
               <span className="font-mono text-[13px] font-bold text-text1 dark:text-text1-dark">{agent.node_id}</span>
               <span className="text-label uppercase tracking-wide text-text2 dark:text-text2-dark">
+                {agent.task_type && (
+                  <>
+                    <TaskTypeLabel type={agent.task_type} />
+                    {" · "}
+                  </>
+                )}
                 {agent.parent_id === null ? "Orchestrator" : `Reports to ${agent.parent_id}`}
               </span>
             </div>
             <p className="mt-space-1 text-small leading-relaxed text-text1 dark:text-text1-dark">
               {agent.responsibility}
             </p>
+            {agent.depends_on.length > 0 && (
+              <p className="mt-space-1 text-label text-text2 dark:text-text2-dark">
+                Uses results from {agent.depends_on.join(", ")}
+              </p>
+            )}
             <p className="mt-space-1 text-label text-text2 dark:text-text2-dark">
               {formatTokens(agent.estimated_tokens ?? 0)} ·{" "}
               {formatDuration(agent.estimated_duration_seconds ?? 0)} ·{" "}

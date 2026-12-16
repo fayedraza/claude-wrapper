@@ -127,6 +127,7 @@ class Mirror:
             {
                 "agent_id": a.node_id,
                 "responsibility": a.responsibility,
+                "task_type": a.task_type,
                 "depends_on": list(a.depends_on),
                 "nodes": _used_nodes(a),
             }
@@ -191,7 +192,8 @@ class Mirror:
         """Add a finished run saved elsewhere, unless it is already here."""
         key = run_key(run.run_id)
         agents = [
-            a.model_dump(mode="json", include={"agent_id", "responsibility", "depends_on", "nodes"}) for a in run.agents
+            a.model_dump(mode="json", include={"agent_id", "responsibility", "task_type", "depends_on", "nodes"})
+            for a in run.agents
         ]
         fields = run.model_dump(
             include={"plan_id", "intent", "model", "status", "error", "created_at", "finished_at", "resumed_from",
@@ -217,7 +219,7 @@ class Mirror:
                             ),
                         )
                         for agent in run.agents:
-                            data = agent.model_dump(exclude={"agent_id", "responsibility", "depends_on", "nodes"})
+                            data = agent.model_dump(exclude={"agent_id", "responsibility", "task_type", "depends_on", "nodes"})
                             if data["file_fingerprints"] is not None:
                                 data["file_fingerprints"] = json.dumps(data["file_fingerprints"])
                             data["tokens_estimated"] = data["tokens_estimated"] or None
@@ -371,6 +373,7 @@ class Mirror:
                 RunAgentView(
                     agent_id=agent["agent_id"],
                     responsibility=agent["responsibility"],
+                    task_type=agent.get("task_type"),
                     depends_on=agent["depends_on"],
                     nodes=agent.get("nodes", []),
                     status=node.get("status"),

@@ -7,7 +7,7 @@
  */
 
 import { apiFetch } from "@/lib/api-fetch";
-import type { ContextGraphNode, PlannedBlueprint } from "@/lib/meta-planner-api";
+import type { ContextGraphNode, PlannedBlueprint, TaskType } from "@/lib/meta-planner-api";
 import type { PreflightDecision } from "@/lib/preflight-api";
 import { readErrorMessage } from "@/lib/settings-api";
 
@@ -19,6 +19,8 @@ export const TERMINAL_STATUSES: ReadonlySet<AgentStatus> = new Set(["completed",
 export interface RunAgentView {
   agent_id: string;
   responsibility: string;
+  /** Missing for runs from before Story 3.3. */
+  task_type?: TaskType | null;
   depends_on: string[];
   /** The approved context this agent uses. */
   nodes: ContextGraphNode[];
@@ -146,9 +148,12 @@ export async function startRun(
   return ((await response.json()) as { run_id: string }).run_id;
 }
 
+/** How a run is shown: as a list, or as a map of its agents. */
+export type RunViewMode = "list" | "canvas";
+
 /** The address of a run's page. */
-export function runHref(runId: string): string {
-  return `/?run=${encodeURIComponent(runId)}`;
+export function runHref(runId: string, mode: RunViewMode = "list"): string {
+  return `/?run=${encodeURIComponent(runId)}${mode === "canvas" ? "&view=canvas" : ""}`;
 }
 
 /** Every stored or saved run, newest first. */

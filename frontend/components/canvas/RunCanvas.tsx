@@ -1,0 +1,304 @@
+"use client";
+
+import "@xyflow/react/dist/style.css";
+
+import {
+  Background,
+  BaseEdge,
+  Controls,
+  Handle,
+  MarkerType,
+  Position,
+  ReactFlow,
+  type Edge,
+  type EdgeProps,
+  type Node,
+  type NodeChange,
+  type NodeProps,
+  type ReactFlowInstance,
+} from "@xyflow/react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+
+import TaskTypeLabel from "@/components/run/TaskTypeLabel";
+import StatusChip, { STATUS_STYLES, type RowStatus } from "@/components/run/StatusChip";
+import type { RunAgentView } from "@/lib/runs-api";
+import { CARD_HEIGHT, CARD_WIDTH, edgeId, layoutAgents, routePath, type Point } from "./layout";
+
+type AgentNode = Node<{ agent: RunAgentView }, "agent">;
+type RouteEdge = Edge<{ points: Point[] }, "route">;
+
+/** A short token count for a card; the details have the exact one. */
+function tokenSummary(agent: RunAgentView): string | null {
+  if (agent.kept_from) return "kept";
+  const used = (agent.input_tokens ?? 0) + (agent.output_tokens ?? 0);
+  const cancelled = (agent.cancelled_input_tokens ?? 0) + (agent.cancelled_output_tokens ?? 0);
+  const total = used || cancelled;
+  if (total === 0) return null;
+  return `${total < 1000 ? total : `${(total / 1000).toFixed(1)}k`} tokens`;
+}
+
+function AgentCard({ data: { agent }, selected }: NodeProps<AgentNode>) {
+  const status: RowStatus = agent.status ?? "planned";
+  const tokens = tokenSummary(agent);
+  return (
+    <div
+      data-testid={`card-${agent.agent_id}`}
+      data-status={status}
+      style={{ width: CARD_WIDTH, height: CARD_HEIGHT }}
+      className={`flex flex-col rounded-[18px] border bg-surface px-space-4 py-space-3 text-left dark:bg-surface-dark ${
+        agent.status === null
+          ? "border-dashed border-[#D9D2C0] dark:border-white/25"
+          : "border-[#EFE7DA] shadow-[0_2px_8px_rgba(0,0,0,.05)] dark:border-white/10"
+      } ${selected ? "ring-2 ring-accent" : ""}`}
+    >
+      <Handle type="target" position={Position.Top} isConnectable={false} className="!opacity-0" />
+      <span aria-hidden className={`mb-[6px] h-[4px] w-[34px] flex-shrink-0 rounded-full ${STATUS_STYLES[status].rail}`} />
+      <span className="truncate text-small font-bold text-text1 dark:text-text1-dark" title={agent.agent_id}>
+        {agent.agent_id}
+      </span>
+      <span className="truncate text-label text-text2 dark:text-text2-dark" title={agent.responsibility}>
+        {agent.task_type && (
+          <>
+            <TaskTypeLabel type={agent.task_type} />
+            {" · "}
+          </>
+        )}
+        {agent.responsibility}
+      </span>
+      <span className="mt-auto flex items-center justify-between gap-space-2">
+        <StatusChip status={status} />
+        {agent.status === "waiting_input" ? (
+          <span className="text-label font-bold text-text1 dark:text-text1-dark">? Question</span>
+        ) : (
+          tokens && <span className="truncate text-label text-text2 dark:text-text2-dark">{tokens}</span>
+        )}
+      </span>
+      <Handle type="source" position={Position.Bottom} isConnectable={false} className="!opacity-0" />
+    </div>
+  );
+}
+
+function RouteArrow({ sourceX, sourceY, targetX, targetY, data, style, markerEnd }: EdgeProps<RouteEdge>) {
+  const path = routePath([{ x: sourceX, y: sourceY }, ...(data?.points ?? []), { x: targetX, y: targetY }]);
+  return <BaseEdge path={path} style={style} markerEnd={markerEnd} />;
+}
+
+const NODE_TYPES = { agent: AgentCard };
+const EDGE_TYPES = { route: RouteArrow };
+const FIT = { padding: 0.1, maxZoom: 1 };
+
+// React Flow's own text tells people to move and delete cards, which this
+// canvas doesn't allow.
+const ARIA_LABELS = {
+  "node.a11yDescription.default": "Press Enter or Space to show this agent's details, and Escape to clear them.",
+  "node.a11yDescription.keyboardDisabled": "Press Enter or Space to show this agent's details, and Escape to clear them.",
+};
+
+const COARSE_POINTER = "(pointer: coarse)";
+function useTouchScreen(): boolean {
+  return useSyncExternalStore(
+    (changed) => {
+      const query = window.matchMedia(COARSE_POINTER);
+      query.addEventListener("change", changed);
+      return () => query.removeEventListener("change", changed);
+    },
+    () => window.matchMedia(COARSE_POINTER).matches,
+    () => false
+  );
+}
+
+const LEGEND: RowStatus[] = ["planned", "executing", "completed", "failed", "cancelled", "waiting_input", "trouble"];
+
+interface RunCanvasProps {
+  agents: RunAgentView[];
+  selectedId: string | null;
+  onSelect: (agentId: string | null) => void;
+  /** Opened to look at the selected agent: move focus, and so the page, to
+   * its card. */
+  focusSelected: boolean;
+}
+
+/**
+ * The run as a map (Story 3.3, `key-dag-canvas.html`): one card per agent,
+ * with arrows for `depends_on` only, i.e. which agent must finish before
+ * which. Not a flight path: context never appears here as lines.
+ */
+export default function RunCanvas({ agents, selectedId, onSelect, focusSelected }: RunCanvasProps) {
+  // Positions depend only on how agents are linked, so a status change never
+  // moves a card.
+  const shape = JSON.stringify(agents.map((a) => [a.agent_id, a.depends_on]));
+  // Fewer cards per row in a narrow window, so they stay readable.
+  const [columns, setColumns] = useState(5);
+  const layout = useMemo(
+    () =>
+      layoutAgents(
+        (JSON.parse(shape) as [string, string[]][]).map(([agent_id, depends_on]) => ({ agent_id, depends_on })),
+        columns
+      ),
+    [shape, columns]
+  );
+
+  const nodes = useMemo<AgentNode[]>(
+    () =>
+      agents.map((agent) => ({
+        id: agent.agent_id,
+        type: "agent",
+        position: layout.cards.get(agent.agent_id) ?? { x: 0, y: 0 },
+        data: { agent },
+        width: CARD_WIDTH,
+        height: CARD_HEIGHT,
+        selected: agent.agent_id === selectedId,
+        ariaRole: "button",
+        ariaLabel: [
+          agent.agent_id,
+          agent.task_type,
+          agent.status === null ? "planned" : STATUS_STYLES[agent.status].label,
+          agent.depends_on.length > 0 ? `after ${agent.depends_on.join(", ")}` : null,
+        ]
+          .filter(Boolean)
+          .join(", "),
+        domAttributes: { "aria-pressed": agent.agent_id === selectedId, "aria-roledescription": "agent" },
+      })),
+    [agents, layout, selectedId]
+  );
+
+  const edges = useMemo<RouteEdge[]>(
+    () =>
+      agents.flatMap((agent) =>
+        agent.depends_on.flatMap((dep) => {
+          const id = edgeId(dep, agent.agent_id);
+          const points = layout.routes.get(id);
+          if (!points) return [];
+          const active = agent.status === "executing";
+          const color = active ? "var(--canvas-active)" : "var(--canvas-line)";
+          return {
+            id,
+            type: "route",
+            source: dep,
+            target: agent.agent_id,
+            data: { points },
+            animated: active,
+            focusable: false,
+            selectable: false,
+            style: { stroke: color, strokeWidth: active ? 2.5 : 1.5 },
+            markerEnd: { type: MarkerType.ArrowClosed, color, width: 18, height: 18 },
+          } satisfies RouteEdge;
+        })
+      ),
+    [agents, layout]
+  );
+
+  // Clicks, Enter, Space and Escape all arrive here as selection changes.
+  const onNodesChange = useCallback(
+    (changes: NodeChange<AgentNode>[]) => {
+      const selections = changes.filter((change) => change.type === "select");
+      const chosen = selections.find((change) => change.selected);
+      if (chosen) onSelect(chosen.id);
+      else if (selections.length > 0) onSelect(null);
+    },
+    [onSelect]
+  );
+
+  const containerRef = useRef<HTMLDivElement>(null);
+  const flowRef = useRef<ReactFlowInstance<AgentNode, RouteEdge> | null>(null);
+  // Once the user has moved or zoomed the view, it is theirs.
+  const movedRef = useRef(false);
+  const touch = useTouchScreen();
+
+  const onInit = useCallback(
+    (flow: ReactFlowInstance<AgentNode, RouteEdge>) => {
+      flowRef.current = flow;
+      if (!focusSelected || selectedId === null) return;
+      const card = containerRef.current?.querySelector<HTMLElement>(
+        `.react-flow__node[data-id="${CSS.escape(selectedId)}"]`
+      );
+      // Not the card: focusing it would scroll only far enough to show its edge.
+      containerRef.current?.scrollIntoView({ block: "center" });
+      card?.focus({ preventScroll: true });
+    },
+    [focusSelected, selectedId]
+  );
+
+  // Keep everything in view when the window changes, never on a status change.
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+    let width = 0;
+    const observer = new ResizeObserver(([entry]) => {
+      const next = Math.round(entry.contentRect.width);
+      if (next === width) return;
+      width = next;
+      setColumns(next < 640 ? 2 : next < 900 ? 4 : 5);
+      if (!movedRef.current) void flowRef.current?.fitView(FIT);
+    });
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, []);
+  // Other cards per row means everything moved, so the old view is useless.
+  useEffect(() => {
+    movedRef.current = false;
+    void flowRef.current?.fitView(FIT);
+  }, [layout]);
+
+  const shown = LEGEND.filter((status) => agents.some((agent) => (agent.status ?? "planned") === status));
+
+  return (
+    <div className="mt-space-3">
+      <ul aria-label="Statuses in this run" className="mb-space-2 flex flex-wrap gap-x-space-4 gap-y-space-1">
+        {shown.map((status) => (
+          <li key={status} className="flex items-center gap-[6px] text-label text-text2 dark:text-text2-dark">
+            <span aria-hidden className={`h-[8px] w-[8px] rounded-full ${STATUS_STYLES[status].dot}`} />
+            {STATUS_STYLES[status].label}
+          </li>
+        ))}
+      </ul>
+      <div
+        ref={containerRef}
+        role="group"
+        aria-label="Canvas: agents and the order they run in"
+        // As tall as the map needs, within the window.
+        style={{ height: `clamp(260px, ${Math.round(layout.height * 1.25)}px, min(900px, 80vh))` }}
+        className="run-canvas overflow-hidden rounded-lg border border-[#EFE7DA] bg-bg dark:border-white/10 dark:bg-bg-dark"
+      >
+        <ReactFlow
+          nodes={nodes}
+          edges={edges}
+          nodeTypes={NODE_TYPES}
+          edgeTypes={EDGE_TYPES}
+          ariaLabelConfig={ARIA_LABELS}
+          onNodesChange={onNodesChange}
+          onInit={onInit}
+          fitView
+          fitViewOptions={FIT}
+          minZoom={0.05}
+          maxZoom={1.75}
+          nodesDraggable={false}
+          nodesConnectable={false}
+          edgesFocusable={false}
+          deleteKeyCode={null}
+          multiSelectionKeyCode={null}
+          selectionKeyCode={null}
+          // Space scrolls the page, as everywhere else.
+          panActivationKeyCode={null}
+          // Scrolling, or swiping with one finger, moves the page past the
+          // canvas. Pinching, two fingers and the buttons zoom or move it.
+          zoomOnScroll={false}
+          preventScrolling={false}
+          panOnDrag={!touch}
+          onMoveStart={(event) => {
+            if (event) movedRef.current = true;
+          }}
+        >
+          <Background gap={22} color="var(--canvas-dots)" />
+          <Controls
+            showInteractive={false}
+            fitViewOptions={FIT}
+            onFitView={() => {
+              movedRef.current = false;
+            }}
+          />
+        </ReactFlow>
+      </div>
+    </div>
+  );
+}
