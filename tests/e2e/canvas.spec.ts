@@ -246,7 +246,12 @@ test.describe('Run canvas', () => {
       const from = { x: box.x + box.width / 2, y: Math.min(box.y + 60, 690) };
 
       const client = await page.context().newCDPSession(page);
-      await client.send('Input.synthesizeScrollGesture', { ...from, yDistance: -250, gestureSourceType: 'touch', speed: 1500 });
+      // Touch events one by one: Chromium's ready-made swipe does nothing on Linux.
+      const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', y?: number) =>
+        client.send('Input.dispatchTouchEvent', { type, touchPoints: y === undefined ? [] : [{ x: from.x, y }] });
+      await touch('touchStart', from.y);
+      for (let y = from.y - 10; y >= from.y - 250; y -= 10) await touch('touchMove', y);
+      await touch('touchEnd');
 
       await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(100);
       expect(await view.getAttribute('style')).toBe(before);
