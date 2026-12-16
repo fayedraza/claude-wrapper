@@ -30,6 +30,7 @@ const summaries = [
   { run_id: 'old', readable: true, intent: 'add OAuth2 login', status: 'failed', created_at: '2026-12-15T10:00:00Z', agent_count: 2, completed_count: 1 },
   { run_id: 'x', readable: false, intent: '', status: null, created_at: null, agent_count: 0, completed_count: 0 },
 ];
+const runList = () => ({ runs: summaries, store_error: null });
 const resumeAgents = (rerunMain: boolean, changed: string[] = []) => ({
   run_id: 'old',
   agents: [
@@ -73,7 +74,7 @@ test.describe('Reopen a run', () => {
 
   test('[P0] the Runs list opens a run by keyboard, and Back returns', async ({ page }) => {
     await mockRuns(page, { old: oldRun });
-    await page.route('**/api/runs', (route: Route) => route.fulfill(json(summaries)));
+    await page.route('**/api/runs', (route: Route) => route.fulfill(json(runList())));
     await page.goto('/');
 
     await page.getByRole('button', { name: 'Runs', exact: true }).focus();
@@ -101,7 +102,7 @@ test.describe('Reopen a run', () => {
   });
 
   test('[P1] Escape closes the Runs list and returns focus', async ({ page }) => {
-    await page.route('**/api/runs', (route: Route) => route.fulfill(json([])));
+    await page.route('**/api/runs', (route: Route) => route.fulfill(json({ runs: [], store_error: null })));
     await page.goto('/');
     await page.getByRole('button', { name: 'Runs', exact: true }).click();
     await expect(page.getByText('No runs yet.', { exact: false })).toBeVisible();
@@ -131,7 +132,7 @@ test.describe('Reopen a run', () => {
   test('[P1] a list that fails to load can be tried again', SKIP_NETWORK_MONITORING, async ({ page }) => {
     let failing = true;
     await page.route('**/api/runs', (route: Route) =>
-      route.fulfill(failing ? problem('runs.store_unavailable', 'Redis is not reachable.', 503) : json(summaries)),
+      route.fulfill(failing ? problem('runs.store_unavailable', 'Redis is not reachable.', 503) : json(runList())),
     );
     await page.goto('/');
     await page.getByRole('button', { name: 'Runs', exact: true }).click();
@@ -260,7 +261,7 @@ test.describe('Resume a run', () => {
     });
     await page.goto('/');
     await mockRuns(page, { old: oldRun });
-    await page.route('**/api/runs', (route: Route) => route.fulfill(json(summaries)));
+    await page.route('**/api/runs', (route: Route) => route.fulfill(json(runList())));
     await page.route('**/api/runs/old/resume', async (route: Route) => {
       if (route.request().method() === 'GET') return route.fulfill(json(resumeAgents(false)));
       await held;
@@ -301,7 +302,7 @@ test.describe('Resume a run', () => {
       route.fulfill(json({ ...resumePlan, plan_id: 'waiting-plan', agents: [{ ...planAgent, node_id: 'waiting-agent' }] })),
     );
     await page.route('**/api/runs', (route: Route) =>
-      route.fulfill(json(route.request().method() === 'POST' ? { run_id: 'new' } : summaries)),
+      route.fulfill(json(route.request().method() === 'POST' ? { run_id: 'new' } : runList())),
     );
     await page.route('**/api/runs/old/resume', (route: Route) =>
       route.fulfill(json(route.request().method() === 'POST' ? resumePlan : resumeAgents(false))),

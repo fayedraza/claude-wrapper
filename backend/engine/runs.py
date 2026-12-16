@@ -21,11 +21,14 @@ from brain.claude_model import ResolvedModel
 from brain.meta_planner.preflight import PreflightDecision, apply_decisions
 
 from .agent_call import AgentClientFactory
+from .errors import StoreUnavailableError
 from .dispatch import execute_run, settle_unfinished
+from .git_state import git_state
 from .mirror import CHECKPOINT_TTL_SECONDS, Mirror, run_key, utc_now
-from .models import RunAgentView, RunSummary, RunView
+from .models import RunAgentView, RunList, RunSummary, RunView
 from .plan_store import load_plan, load_resume_note
 from .resume import agents_to_run, with_kept_agents
+from .saved_runs import list_saved
 from .stop import RunControl, register, unregister
 from .store import redis_call
 
@@ -82,6 +85,9 @@ def start_run(
         approved = with_kept_agents(approved, plan, source)
         kept = [a for a in source.agents if a.agent_id in note.kept]
 
+    # Before claiming the plan: it takes a moment, and a claimed run that
+    # isn't stored yet would be reported as missing.
+    git = git_state(project_root)
     run_id = uuid.uuid4().hex
     with redis_call():
         claimed = redis_client.set(_plan_run_key(plan_id), run_id, nx=True, ex=CHECKPOINT_TTL_SECONDS)
@@ -100,6 +106,7 @@ def start_run(
             plan=plan,
             source=source,
             kept=kept,
+            git=git,
         )
         if winner != run_id:
             # Someone else continued it first: theirs is the one to open.
@@ -161,3 +168,22 @@ def get_run(redis_client: redis.Redis, run_id: str) -> RunView:
 
 def list_runs(redis_client: redis.Redis) -> list[RunSummary]:
     return Mirror(redis_client).list_runs()
+
+
+def list_all_runs(redis_client: redis.Redis, project_root: Path) -> RunList:
+    """Runs in Redis and runs saved in the project, as one list, newest
+    first and unreadable ones last. Saved runs are listed even when Redis
+    is down."""
+    saved = list_saved(project_root)
+    store_error = None
+    try:
+        stored = list_runs(redis_client)
+    except StoreUnavailableError as exc:
+        stored, store_error = [], str(exc)
+    folders = {r.run_id: r.saved_in for r in saved if r.readable}
+    here = {r.run_id for r in stored}
+    for run in stored:
+        # An unreadable one here says nothing about the saved copy.
+        run.saved_in = folders.get(run.run_id) if run.readable else None
+    runs = stored + [r for r in saved if not r.readable or r.run_id not in here]
+    return RunList(runs=sorted(runs, key=lambda r: r.created_at or "", reverse=True), store_error=store_error)

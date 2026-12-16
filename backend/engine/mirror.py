@@ -117,6 +117,7 @@ class Mirror:
         plan: DagBlueprint | None = None,
         source: RunView | None = None,
         kept: Iterable[RunAgentView] = (),
+        git: tuple[str | None, bool | None] = (None, None),
     ) -> str:
         """`blueprint` is what runs; `plan` is the full plan it came from,
         kept so the run can be resumed. With a `source`, the run continues
@@ -142,6 +143,8 @@ class Mirror:
                 "agents": json.dumps(agents),
                 "plan": plan.model_dump_json() if plan is not None else None,
                 "resumed_from": source.run_id if source else None,
+                "git_commit": git[0],
+                "git_dirty": git[1],
             }
         )
         if source is None:
@@ -177,6 +180,50 @@ class Mirror:
                             pipe.persist(key)
                         pipe.execute()
                         return run_id
+                    except redis.exceptions.WatchError:
+                        continue
+
+    def run_exists(self, run_id: str) -> bool:
+        with redis_call():
+            return bool(self._client.exists(run_key(run_id)))
+
+    def import_run(self, run: RunView, plan: DagBlueprint | None) -> None:
+        """Add a finished run saved elsewhere, unless it is already here."""
+        key = run_key(run.run_id)
+        agents = [
+            a.model_dump(mode="json", include={"agent_id", "responsibility", "depends_on", "nodes"}) for a in run.agents
+        ]
+        fields = run.model_dump(
+            include={"plan_id", "intent", "model", "status", "error", "created_at", "finished_at", "resumed_from",
+                     "resumed_by", "git_commit", "git_dirty"}
+        )
+        with redis_call():
+            with self._client.pipeline() as pipe:
+                while True:
+                    try:
+                        pipe.watch(key)
+                        if pipe.exists(key):
+                            pipe.unwatch()
+                            return
+                        pipe.multi()
+                        pipe.hset(
+                            key,
+                            mapping=_encode(
+                                {
+                                    **fields,
+                                    "agents": json.dumps(agents),
+                                    "plan": plan.model_dump_json() if plan else None,
+                                }
+                            ),
+                        )
+                        for agent in run.agents:
+                            data = agent.model_dump(exclude={"agent_id", "responsibility", "depends_on", "nodes"})
+                            if data["file_fingerprints"] is not None:
+                                data["file_fingerprints"] = json.dumps(data["file_fingerprints"])
+                            data["tokens_estimated"] = data["tokens_estimated"] or None
+                            pipe.hset(node_key(run.run_id, agent.agent_id), mapping=_encode(data))
+                        pipe.execute()
+                        return
                     except redis.exceptions.WatchError:
                         continue
 
@@ -354,6 +401,8 @@ class Mirror:
                 created_at=run["created_at"],
                 finished_at=run.get("finished_at"),
                 error=run.get("error"),
+                git_commit=run.get("git_commit"),
+                git_dirty=run["git_dirty"] == "True" if "git_dirty" in run else None,
                 resumed_from=run.get("resumed_from"),
                 resumed_by=run.get("resumed_by"),
                 can_resume=unfinished and has_plan and not continued,

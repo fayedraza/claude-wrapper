@@ -9,6 +9,8 @@ from pydantic import BaseModel
 from brain.meta_planner.models import DagBlueprint, Node
 from brain.meta_planner.preflight import PreflightDecision
 
+from .secret_scan import SecretFinding
+
 # Architecture status enum. Only the Engine writes it. An agent that hasn't
 # started has no status at all (the UI shows it as "planned").
 AgentStatus = Literal["waiting_input", "executing", "trouble", "completed", "cancelled", "failed"]
@@ -59,6 +61,30 @@ class ResumePreview(BaseModel):
     agents: list[ResumeAgent]
 
 
+class SavedFile(BaseModel):
+    path: str
+    bytes: int
+
+
+class SavePreview(BaseModel):
+    """What saving a run would write (Story 3.11). Writes nothing."""
+
+    folder: str
+    # True when this run is already saved there.
+    updating: bool
+    # With likely secrets hidden.
+    files: list[SavedFile]
+    secrets: list[SecretFinding]
+
+
+class SaveRequest(BaseModel):
+    hide_secrets: bool = True
+
+
+class SaveResponse(BaseModel):
+    folder: str
+
+
 class RunSummary(BaseModel):
     """One line of the Runs list."""
 
@@ -72,6 +98,16 @@ class RunSummary(BaseModel):
     completed_count: int = 0
     resumed_from: str | None = None
     resumed_by: str | None = None
+    # The folder it is saved in, if it is.
+    saved_in: str | None = None
+    # Why it can't be read, when known.
+    problem: str | None = None
+
+
+class RunList(BaseModel):
+    runs: list[RunSummary]
+    # Set when only saved runs could be listed, because Redis is down.
+    store_error: str | None = None
 
 
 class RunAgentView(BaseModel):
@@ -113,6 +149,9 @@ class RunView(BaseModel):
     finished_at: str | None = None
     # Why the run ended early, when the engine (not an agent) ended it.
     error: str | None = None
+    # The project's Git commit when the run started; None if unknown.
+    git_commit: str | None = None
+    git_dirty: bool | None = None
     # Links between a run and the one that continues it (Story 3.10).
     resumed_from: str | None = None
     resumed_by: str | None = None

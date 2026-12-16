@@ -73,20 +73,24 @@ from brain.settings_router.models import (
 from brain.settings_router.router import SettingsPathError, classify_request
 from brain.settings_router.summary import get_current_configuration
 from engine.agent_call import AgentClientFactory
-from engine.errors import PlanNotFoundError, RunCorruptError, RunNotFoundError, RunNotResumableError, StoreUnavailableError
+from engine.errors import PlanNotFoundError, RunCorruptError, RunNotFoundError, RunNotResumableError, RunNotSaveableError, SaveFailedError, StoreUnavailableError
 from engine.models import (
     PlannedBlueprint,
     ResumePreview,
     ResumeRequest,
-    RunSummary,
+    RunList,
     RunView,
+    SavePreview,
+    SaveRequest,
+    SaveResponse,
     StartRunRequest,
     StartRunResponse,
 )
 from engine.plan_store import load_plan, load_resume_note, save_plan
 from engine.recovery import recover_interrupted_runs
 from engine.resume import agents_to_run, plan_resume, preview_resume
-from engine.runs import Launcher, get_run, launch_in_thread, list_runs, start_run
+from engine.saved_runs import import_if_missing, preview_save, save_run
+from engine.runs import Launcher, get_run, launch_in_thread, list_all_runs, start_run
 from engine.mirror import CHECKPOINT_TTL_SECONDS
 from engine.stop import stop_agent, stop_run
 from engine.stream import RunSubscription, stream_run
@@ -324,6 +328,22 @@ async def handle_plan_not_found(request: Request, exc: PlanNotFoundError) -> JSO
     )
 
 
+@app.exception_handler(RunNotSaveableError)
+async def handle_run_not_saveable(request: Request, exc: RunNotSaveableError) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content=ErrorEnvelope(error_code="runs.not_saveable", message=str(exc)).model_dump(),
+    )
+
+
+@app.exception_handler(SaveFailedError)
+async def handle_save_failed(request: Request, exc: SaveFailedError) -> JSONResponse:
+    return JSONResponse(
+        status_code=500,
+        content=ErrorEnvelope(error_code="runs.save_failed", message=str(exc)).model_dump(),
+    )
+
+
 @app.exception_handler(RunNotResumableError)
 async def handle_run_not_resumable(request: Request, exc: RunNotResumableError) -> JSONResponse:
     return JSONResponse(
@@ -473,15 +493,47 @@ def create_run(
     return StartRunResponse(run_id=run_id)
 
 
-@app.get("/api/runs", response_model=list[RunSummary])
-def read_runs(redis_client: redis.Redis = Depends(get_redis)) -> list[RunSummary]:
-    """Story 3.10: every stored run, newest first."""
-    return list_runs(redis_client)
+def open_run(
+    run_id: str, claude_dir: Path = Depends(get_claude_dir), redis_client: redis.Redis = Depends(get_redis)
+) -> str:
+    """Dependency for pages about one past run: a run that is only saved in
+    the project (Story 3.11) is loaded first, then works like any other."""
+    import_if_missing(redis_client, run_id, claude_dir.parent)
+    return run_id
+
+
+@app.get("/api/runs", response_model=RunList)
+def read_runs(
+    claude_dir: Path = Depends(get_claude_dir), redis_client: redis.Redis = Depends(get_redis)
+) -> RunList:
+    """Stories 3.10 and 3.11: every stored or saved run, newest first."""
+    return list_all_runs(redis_client, claude_dir.parent)
+
+
+@app.get("/api/runs/{run_id}/save", response_model=SavePreview)
+def read_save(
+    run_id: str = Depends(open_run),
+    claude_dir: Path = Depends(get_claude_dir),
+    redis_client: redis.Redis = Depends(get_redis),
+) -> SavePreview:
+    """Story 3.11: what saving would write, and likely secrets in it."""
+    return preview_save(redis_client, run_id, claude_dir.parent)
+
+
+@app.post("/api/runs/{run_id}/save", response_model=SaveResponse)
+def create_save(
+    payload: SaveRequest,
+    run_id: str = Depends(open_run),
+    claude_dir: Path = Depends(get_claude_dir),
+    redis_client: redis.Redis = Depends(get_redis),
+) -> SaveResponse:
+    """Story 3.11: write the run to the project as files. Never commits."""
+    return SaveResponse(folder=save_run(redis_client, run_id, claude_dir.parent, hide_secrets=payload.hide_secrets))
 
 
 @app.get("/api/runs/{run_id}/resume", response_model=ResumePreview)
 def read_resume(
-    run_id: str,
+    run_id: str = Depends(open_run),
     rerun: list[str] = Query(default=[]),
     claude_dir: Path = Depends(get_claude_dir),
     redis_client: redis.Redis = Depends(get_redis),
@@ -493,7 +545,7 @@ def read_resume(
 
 @app.post("/api/runs/{run_id}/resume", response_model=PlannedBlueprint)
 def create_resume_plan(
-    run_id: str, payload: ResumeRequest, redis_client: redis.Redis = Depends(get_redis)
+    payload: ResumeRequest, run_id: str = Depends(open_run), redis_client: redis.Redis = Depends(get_redis)
 ) -> PlannedBlueprint:
     """Story 3.10: a plan that continues this run, for Pre-Flight to
     approve. Starts nothing; no Claude call."""
@@ -501,13 +553,13 @@ def create_resume_plan(
 
 
 @app.get("/api/runs/{run_id}", response_model=RunView)
-def read_run(run_id: str, redis_client: redis.Redis = Depends(get_redis)) -> RunView:
+def read_run(run_id: str = Depends(open_run), redis_client: redis.Redis = Depends(get_redis)) -> RunView:
     """Story 3.1b: the run's status list, read only from the Redis mirror."""
     return get_run(redis_client, run_id)
 
 
 @app.get("/api/runs/{run_id}/events", response_class=StreamingResponse)
-def run_events(run_id: str, redis_client: redis.Redis = Depends(get_redis)) -> StreamingResponse:
+def run_events(run_id: str = Depends(open_run), redis_client: redis.Redis = Depends(get_redis)) -> StreamingResponse:
     """Story 3.2: the run as Server-Sent Events, one full snapshot now and
     one per change until it finishes. Reads only the Redis mirror. An
     unknown run or unreachable Redis fails here with the usual envelope,

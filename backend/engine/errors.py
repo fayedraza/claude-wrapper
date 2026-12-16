@@ -20,3 +20,11 @@ class RunCorruptError(RuntimeError):
 class RunNotResumableError(RuntimeError):
     """The run is still active, complete, already continued, or its plan is
     no longer stored."""
+
+
+class RunNotSaveableError(RuntimeError):
+    """The run is still active, or its stored data is incomplete."""
+
+
+class SaveFailedError(RuntimeError):
+    """The saved run's files could not be written."""
