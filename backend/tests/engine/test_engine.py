@@ -239,9 +239,9 @@ def test_agent_call_is_read_only_with_configured_model(fake_redis, fake_agent_cl
 
     (call,) = fake_agent_client.calls
     assert call["model"] == "claude-haiku-5-5"
-    assert call["max_tokens"] == MAX_TOKENS == 64000
+    assert call["max_tokens"] == MAX_TOKENS == 128000
     assert "tools" not in call and "thinking" not in call
-    assert call["timeout"] == 1200
+    assert call["timeout"] == 1800
     assert "read-only" in call["system"]
 
 
