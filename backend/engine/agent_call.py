@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -80,6 +81,8 @@ exactly `@@node: <node_id>`, using an id from that list, then continue. \
 These lines are removed from your result, so don't refer to them, and \
 never put one inside a code block."""
 
+logger = logging.getLogger(__name__)
+
 # "max_tokens: 64000 > 32000, which is the maximum allowed number of output tokens for ..."
 _TOKEN_LIMIT = re.compile(r"max_tokens: \d+ > (\d+)")
 
@@ -134,8 +137,9 @@ class NodeMarkers:
     current one. A marker split across pieces is recognised once its line
     is complete; an unfinished last line is never acted on."""
 
-    def __init__(self, known: Iterable[str], on_node: Callable[[str], None]) -> None:
+    def __init__(self, known: Iterable[str], on_node: Callable[[str], None], agent_id: str = "") -> None:
         self._known = frozenset(known)
+        self._agent_id = agent_id
         self._on_node = on_node
         self._fences = _Fences()
         self._buffer = ""
@@ -157,7 +161,13 @@ class NodeMarkers:
         if self._fences.inside_after(line):
             return
         node_id = marker_of(line)
-        if node_id is None or node_id not in self._known or node_id == self.current:
+        if node_id is None:
+            return
+        if node_id not in self._known:
+            # Ignored, and stripped from the result: log it, or it leaves no trace.
+            logger.warning("agent %s reported unknown context node %r; known: %s", self._agent_id or "?", node_id, sorted(self._known))
+            return
+        if node_id == self.current:
             return
         self.current = node_id
         self._on_node(node_id)
@@ -368,7 +378,7 @@ def call_agent(
     known = [node.node_id for node in context_nodes(agent)]
 
     def markers() -> NodeMarkers:
-        return NodeMarkers(known, on_node or (lambda _node_id: None))
+        return NodeMarkers(known, on_node or (lambda _node_id: None), agent.node_id)
 
     def failed(message: str) -> AgentCallError:
         return AgentCallError(message, spent.input_tokens, spent.output_tokens, estimated=True)

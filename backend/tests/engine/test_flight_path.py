@@ -5,6 +5,7 @@ the sequence on the agent and keeps the lines out of every result."""
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -67,6 +68,15 @@ def test_repeating_the_current_node_changes_nothing() -> None:
 
 def test_unknown_ids_are_ignored() -> None:
     assert _reported(["@@node: nope\n@@node: n1\n"]) == ["n1"]
+
+
+def test_an_unknown_id_is_logged_with_the_agent_and_its_known_nodes(caplog) -> None:
+    markers = NodeMarkers(["n1", "n2"], lambda _node_id: None, "researcher")
+    with caplog.at_level(logging.WARNING, logger="engine.agent_call"):
+        markers.feed("@@node: n_1\n@@node: n1\n")
+    assert [r.getMessage() for r in caplog.records] == [
+        "agent researcher reported unknown context node 'n_1'; known: ['n1', 'n2']"
+    ]
 
 
 @pytest.mark.parametrize(
