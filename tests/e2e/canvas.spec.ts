@@ -8,6 +8,8 @@ import { CARD_HEIGHT, CARD_WIDTH, edgeId, layoutAgents } from '../../frontend/co
 const card = (page: Page, id: string) => page.getByTestId(`card-${id}`);
 const node = (page: Page, id: string) => page.getByRole('button', { name: new RegExp(`^${id},`) });
 const details = (page: Page) => page.getByRole('list', { name: 'Selected agent' });
+// The run canvas only: an agent's details draw its own context graph too.
+const canvas = (page: Page) => page.getByRole('group', { name: /^Canvas/ });
 const typed = { main: { task_type: 'coordinate' }, 'api-worker': { task_type: 'build' } };
 
 async function openCanvas(page: Page) {
@@ -87,8 +89,8 @@ test.describe('Run canvas', () => {
     await expect(card(page, 'main').getByText('coordinate')).toBeVisible();
     await expect(node(page, 'api-worker')).toHaveAccessibleName('api-worker, build, planned, after main');
     // One dependency in this run, so one arrow.
-    await expect(page.locator('.react-flow__edge')).toHaveCount(1);
-    await expect(page.locator('.react-flow__edge.animated')).toHaveCount(0);
+    await expect(canvas(page).locator('.react-flow__edge')).toHaveCount(1);
+    await expect(canvas(page).locator('.react-flow__edge.animated')).toHaveCount(0);
 
     await log.step('A change reaches the cards and the arrow, and nothing moves');
     const before = await card(page, 'api-worker').boundingBox();
@@ -96,13 +98,13 @@ test.describe('Run canvas', () => {
     await live.send(view({ main: 'completed', 'api-worker': 'executing' }, 'executing', typed));
     await expect(card(page, 'main')).toHaveAttribute('data-status', 'completed');
     await expect(card(page, 'main').getByText('1.5k tokens')).toBeVisible();
-    await expect(page.locator('.react-flow__edge.animated')).toHaveCount(1);
+    await expect(canvas(page).locator('.react-flow__edge.animated')).toHaveCount(1);
     expect(await card(page, 'api-worker').boundingBox()).toEqual(before);
 
     await log.step('Switching back keeps the run and its connection');
     await page.getByRole('button', { name: 'list', exact: true }).click();
     await expect(page.getByTestId('run-agent-api-worker')).toHaveAttribute('data-status', 'executing');
-    await expect(page.locator('.react-flow')).toHaveCount(0);
+    await expect(canvas(page)).toHaveCount(0);
     expect((await live.state()).opens).toBe(opens);
   });
 
@@ -120,7 +122,7 @@ test.describe('Run canvas', () => {
     await page.keyboard.press('Enter');
     await expect(node(page, 'main')).toHaveAttribute('aria-pressed', 'true');
     await expect(details(page).getByText('Task: main work')).toBeVisible();
-    await expect(details(page).getByText('backend/auth.py')).toBeVisible();
+    await expect(details(page).getByTestId('context-node').getByText('backend/auth.py')).toBeVisible();
 
     await details(page).getByRole('button', { name: 'Stop main' }).focus();
     await page.keyboard.press('Enter');
@@ -136,16 +138,16 @@ test.describe('Run canvas', () => {
     await expect(details(page).getByRole('listitem')).toHaveCount(1);
   });
 
-  test('[P0] View graph in the list opens the canvas on that agent', async ({ page }) => {
+  test('[P0] Back to list leaves the canvas', async ({ page }) => {
     await startRun(page, view({ main: 'completed', 'api-worker': 'executing' }, 'executing'));
+    await openCanvas(page);
 
-    await page.getByRole('button', { name: 'View graph for api-worker' }).click();
+    await page.getByRole('button', { name: 'Back to list' }).click();
 
-    await expect(page).toHaveURL(/\?run=run-1&view=canvas$/);
-    await expect(node(page, 'api-worker')).toHaveAttribute('aria-pressed', 'true');
-    await expect(card(page, 'api-worker')).toBeInViewport({ ratio: 1 });
-    await expect(node(page, 'api-worker')).toBeFocused();
-    await expect(details(page).getByText('Task: api-worker work')).toBeVisible();
+    await expect(page).toHaveURL(/\?run=run-1$/);
+    await expect(canvas(page)).toHaveCount(0);
+    await expect(page.getByTestId('run-agent-api-worker')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'list', exact: true })).toBeFocused();
   });
 
   test('[P0] the canvas survives a refresh, and an unknown view is the list', async ({ page }) => {
@@ -160,7 +162,7 @@ test.describe('Run canvas', () => {
 
     await page.goto('/?run=run-1&view=odd');
     await expect(page.getByTestId('run-agent-docs-worker')).toBeVisible();
-    await expect(page.locator('.react-flow')).toHaveCount(0);
+    await expect(canvas(page)).toHaveCount(0);
   });
 
   test('[P1] a dropped connection keeps the canvas and says so', async ({ page }) => {
@@ -199,7 +201,7 @@ test.describe('Run canvas', () => {
   test('[P0] a big run fits on screen, and again after the window changes', async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 900 });
     await openRun(page, 20);
-    await expect(page.locator('.react-flow__edge')).toHaveCount(0);
+    await expect(canvas(page).locator('.react-flow__edge')).toHaveCount(0);
     await expectAllVisible(page, 20);
     expect((await card(page, 'agent-0').boundingBox())!.width).toBeGreaterThan(120);
 
@@ -211,7 +213,7 @@ test.describe('Run canvas', () => {
   test('[P1] a single agent is a single card', async ({ page }) => {
     await openRun(page, 1);
     await expectAllVisible(page, 1);
-    await expect(page.locator('.react-flow__node')).toHaveCount(1);
+    await expect(canvas(page).locator('.react-flow__node')).toHaveCount(1);
   });
 
   test('[P1] Space still scrolls the page', async ({ page }) => {
@@ -242,7 +244,7 @@ test.describe('Run canvas', () => {
       const canvas = page.getByRole('group', { name: /^Canvas/ });
       // Canvas at the top of the window, so the whole swipe stays inside it.
       await canvas.evaluate((element) => element.scrollIntoView({ block: 'start' }));
-      const view = page.locator('.react-flow__viewport');
+      const view = canvas.locator('.react-flow__viewport');
       const before = await view.getAttribute('style');
       const box = (await canvas.boundingBox())!;
       // Downwards: there is always page above the canvas to come back to.
@@ -281,7 +283,7 @@ test.describe('Run canvas', () => {
     await startRun(page, view({ main: 'completed', 'api-worker': 'executing' }, 'executing'));
     await openCanvas(page);
 
-    const path = page.locator('.react-flow__edge.animated path').first();
+    const path = canvas(page).locator('.react-flow__edge.animated path').first();
     await expect(path).toHaveCSS('animation-name', 'none');
   });
 

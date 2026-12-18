@@ -60,6 +60,8 @@ test.describe('Live flight path', () => {
     await expect(main.getByTestId('flight-announcement')).toHaveText('Now working from Topic 1');
 
     await log.step('Second node: the first is passed');
+    // Once drawn, nothing on the page moves.
+    await expect(main.getByTestId('context-graph').getByTestId('context-plane')).toBeVisible();
     const before = await contextNode(page, 'n3').boundingBox();
     await live.send(runWith('executing', ['n1', 'n2']));
     await expectStates(page, { n1: 'passed', n2: 'current', n3: 'upcoming' });
@@ -111,7 +113,7 @@ test.describe('Live flight path', () => {
       await startRun(page, view({ main: status }, runStatus), { end: status !== 'executing' });
       await openDetails(page);
 
-      await expect(page.getByText('Auth module')).toBeVisible();
+      await expect(page.getByTestId('context-node').getByText('Auth module')).toBeVisible();
       await expect(page.getByTestId('flight-progress')).toHaveCount(0);
       await expect(page.getByText(/reported a context node|didn't report/)).toHaveCount(0);
       await expect(page.getByTestId('node-state')).toHaveCount(0);
@@ -171,7 +173,8 @@ test.describe('Live flight path', () => {
 
   test('[P1] canvas details show the path; the cards and arrows do not', async ({ page }) => {
     await startRun(page, runWith('executing', ['n1']));
-    await page.getByRole('button', { name: 'View graph for main' }).click();
+    await page.getByRole('button', { name: 'canvas', exact: true }).click();
+    await page.getByRole('button', { name: /^main,/ }).click();
 
     const details = page.getByRole('list', { name: 'Selected agent' });
     await expect(details.locator('[data-node-id="n1"]')).toHaveAttribute('data-state', 'current');

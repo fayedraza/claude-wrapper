@@ -221,3 +221,11 @@ Findings surfaced incidentally during review that are pre-existing or out of sco
 - source_spec: `_bmad-output/implementation-artifacts/spec-3-6-stop-agent.md`
   summary: Stopping an agent must also end the tool processes it started, once agents can use MCP servers (Epic 4).
   evidence: FR-16 and NFR-3 require no orphaned processes after a stop. Agents start none today, so Story 3.6 only closes the Claude connection. When MCP servers run per agent, tie their lifetime to the agent's `StopSignal` in `backend/engine/stop.py`, and clean up after a backend restart.
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-3-4b-drawn-context-graph.md`
+  summary: `npm run test:e2e` silently reuses an already-running dev backend (`reuseExistingServer: !process.env.CI`), which lacks `CLAUDE_WRAPPER_CLAUDE_DIR`, so the settings/permission specs write `e2e-*` agents, rules and grants into the repo's real `.claude/` (and `settings.local.json`).
+  evidence: Happened on 2026-12-18 while `scripts/dev.sh` was running: `.claude/settings.json` changed, `.claude/agents/` and `.claude/rules/` appeared with `e2e-*` files, and `settings.local.json` gained e2e grants (cleaned up by hand). The isolation only applies when Playwright starts the backend itself.
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-3-4b-drawn-context-graph.md`
+  summary: `tests/e2e/permission-manager.spec.ts` is flaky under parallel workers (intermittent `toBeVisible` timeouts and "Network errors detected"), most likely because its tests share one E2E `.claude/` directory.
+  evidence: On the Story 3.4b baseline (`421f24a`, no 3.4b changes) it failed in 2 of 5 runs (1–3 tests each); same pattern with 3.4b applied.

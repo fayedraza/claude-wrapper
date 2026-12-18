@@ -66,3 +66,70 @@ body {
     animation: none;
   }
 }
+
+/* Drawn context graph (Story 3.4b), after `key-flight-path-full.html`:
+   route in the accent colour, what is still ahead dashed grey, plain lines
+   between neighbours. */
+.context-graph {
+  --cg-route: #2d9cdb;
+  --cg-upcoming: #9b9baa;
+  --cg-link: #c9bfa8;
+  --cg-dots: #e4dccb;
+}
+
+/* Inline graphs only: in the View graph panel one finger moves the graph. */
+@media (pointer: coarse) {
+  .context-graph--inline .react-flow__renderer,
+  .context-graph--inline .react-flow__pane,
+  .context-graph--inline .react-flow__node {
+    touch-action: pan-y;
+  }
+}
+
+/* The plane flies along the route line to the node just reported. */
+.context-plane-flight {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 22px;
+  height: 22px;
+  z-index: 5;
+  pointer-events: none;
+  offset-rotate: auto;
+  offset-distance: 100%;
+  animation-name: context-plane-fly;
+  animation-timing-function: ease-in-out;
+  animation-fill-mode: both;
+}
+
+@keyframes context-plane-fly {
+  from {
+    offset-distance: 0%;
+  }
+  to {
+    offset-distance: 100%;
+  }
+}
+
+@media (prefers-color-scheme: dark) {
+  .context-graph {
+    --cg-route: #5cb8ec;
+    --cg-upcoming: #8b84a8;
+    --cg-link: #4a4466;
+    --cg-dots: #3a3552;
+    --xy-controls-button-background-color: #2a2640;
+    --xy-controls-button-background-color-hover: #3a3552;
+    --xy-controls-button-color: #f5f0ff;
+    --xy-controls-button-color-hover: #f5f0ff;
+    --xy-controls-button-border-color: #3a3552;
+    --xy-attribution-background-color: transparent;
+  }
+}
+
+/* No flying: the plane is placed on its node. */
+@media (prefers-reduced-motion: reduce) {
+  .context-plane-flight {
+    animation: none;
+    offset-distance: 100%;
+  }
+}
