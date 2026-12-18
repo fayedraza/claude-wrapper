@@ -113,9 +113,6 @@ interface RunCanvasProps {
   agents: RunAgentView[];
   selectedId: string | null;
   onSelect: (agentId: string | null) => void;
-  /** Opened to look at the selected agent: move focus, and so the page, to
-   * its card. */
-  focusSelected: boolean;
 }
 
 /**
@@ -123,7 +120,7 @@ interface RunCanvasProps {
  * with arrows for `depends_on` only, i.e. which agent must finish before
  * which. Not a flight path: context never appears here as lines.
  */
-export default function RunCanvas({ agents, selectedId, onSelect, focusSelected }: RunCanvasProps) {
+export default function RunCanvas({ agents, selectedId, onSelect }: RunCanvasProps) {
   // Positions depend only on how agents are linked, so a status change never
   // moves a card.
   const shape = JSON.stringify(agents.map((a) => [a.agent_id, a.depends_on]));
@@ -205,19 +202,9 @@ export default function RunCanvas({ agents, selectedId, onSelect, focusSelected 
   const movedRef = useRef(false);
   const touch = useTouchScreen();
 
-  const onInit = useCallback(
-    (flow: ReactFlowInstance<AgentNode, RouteEdge>) => {
-      flowRef.current = flow;
-      if (!focusSelected || selectedId === null) return;
-      const card = containerRef.current?.querySelector<HTMLElement>(
-        `.react-flow__node[data-id="${CSS.escape(selectedId)}"]`
-      );
-      // Not the card: focusing it would scroll only far enough to show its edge.
-      containerRef.current?.scrollIntoView({ block: "center" });
-      card?.focus({ preventScroll: true });
-    },
-    [focusSelected, selectedId]
-  );
+  const onInit = useCallback((flow: ReactFlowInstance<AgentNode, RouteEdge>) => {
+    flowRef.current = flow;
+  }, []);
 
   // Keep everything in view when the window changes, never on a status change.
   useEffect(() => {

@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import dynamic from "next/dynamic";
-import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
 
 import AgentContextGraph from "@/components/task-list/AgentContextGraph";
 import type { PlannedBlueprint } from "@/lib/meta-planner-api";
@@ -15,6 +15,7 @@ import {
   type RunAgentView,
   type RunViewMode,
 } from "@/lib/runs-api";
+import AgentGraphPanel from "./AgentGraphPanel";
 import ResumePanel from "./ResumePanel";
 import SavePanel from "./SavePanel";
 import TaskTypeLabel from "./TaskTypeLabel";
@@ -146,9 +147,10 @@ function StopButton({ stopping, onPress, label, focusAfter, children }: StopButt
 interface RunAgentRowProps {
   runId: string;
   agent: RunAgentView;
-  /** In the list: show this agent on the canvas. Without it, the row is the
-   * canvas's detail panel and shows the agent's context itself. */
-  onViewGraph?: () => void;
+  /** In the list: open this agent's drawn context graph in a panel, given
+   * the button to return focus to. Without it, the row is the canvas's
+   * detail panel and shows the agent's context itself. */
+  onViewGraph?: (button: HTMLButtonElement) => void;
 }
 
 function RunAgentRow({ runId, agent, onViewGraph }: RunAgentRowProps) {
@@ -226,7 +228,7 @@ function RunAgentRow({ runId, agent, onViewGraph }: RunAgentRowProps) {
                 ref={graphButtonRef}
                 type="button"
                 aria-label={`View graph for ${agent.agent_id}`}
-                onClick={onViewGraph}
+                onClick={(event) => onViewGraph(event.currentTarget)}
                 className={ROW_BUTTON}
               >
                 View graph
@@ -289,6 +291,7 @@ function RunAgentRow({ runId, agent, onViewGraph }: RunAgentRowProps) {
               </p>
             )}
             <AgentContextGraph
+              agentId={agent.agent_id}
               nodes={agent.nodes}
               flightPath={agent.flight_path}
               progress={{
@@ -336,9 +339,22 @@ export default function RunStatusList({ runId, mode, onModeChange, focusOnOpen =
 
   // The agent whose details the canvas shows.
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  // True when the canvas was opened from an agent's View graph button.
-  const [openedOnAgent, setOpenedOnAgent] = useState(false);
   const selected = run?.agents.find((agent) => agent.agent_id === selectedId);
+  // The agent whose own graph is open in the panel, and the button that
+  // opened it, which gets focus back on close.
+  const [graphAgentId, setGraphAgentId] = useState<string | null>(null);
+  const graphOpenerRef = useRef<HTMLButtonElement | null>(null);
+  const graphAgent = mode === "list" ? run?.agents.find((agent) => agent.agent_id === graphAgentId) : undefined;
+  // Its agent gone, the run gone, or the page moved to the canvas: closed
+  // for good, so it never comes back by itself later.
+  if (graphAgentId !== null && !graphAgent) setGraphAgentId(null);
+  const closeGraph = useCallback(() => setGraphAgentId(null), []);
+  const listButtonRef = useRef<HTMLButtonElement>(null);
+  const restoreGraphFocus = useCallback(() => {
+    const opener = graphOpenerRef.current;
+    const target = opener?.isConnected ? opener : (listButtonRef.current ?? headingRef.current);
+    target?.focus({ preventScroll: true });
+  }, []);
 
   const finished = run !== null && isRunFinished(run);
   const stop = useStop(() => stopRun(runId));
@@ -480,12 +496,10 @@ export default function RunStatusList({ runId, mode, onModeChange, focusOnOpen =
             {(["list", "canvas"] as const).map((option) => (
               <button
                 key={option}
+                ref={option === "list" ? listButtonRef : undefined}
                 type="button"
                 aria-pressed={mode === option}
-                onClick={() => {
-                  setOpenedOnAgent(false);
-                  onModeChange(option);
-                }}
+                onClick={() => onModeChange(option)}
                 className={`rounded-[6px] px-space-4 py-[5px] text-small font-semibold capitalize focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 ${
                   mode === option
                     ? "bg-surface text-text1 shadow-[0_1px_3px_rgba(0,0,0,.12)] dark:bg-surface-dark dark:text-text1-dark"
@@ -503,10 +517,9 @@ export default function RunStatusList({ runId, mode, onModeChange, focusOnOpen =
                   key={agent.agent_id}
                   runId={runId}
                   agent={agent}
-                  onViewGraph={() => {
-                    setSelectedId(agent.agent_id);
-                    setOpenedOnAgent(true);
-                    onModeChange("canvas");
+                  onViewGraph={(button) => {
+                    graphOpenerRef.current = button;
+                    setGraphAgentId(agent.agent_id);
                   }}
                 />
               ))}
@@ -516,7 +529,19 @@ export default function RunStatusList({ runId, mode, onModeChange, focusOnOpen =
       )}
       {run && mode === "canvas" && (
         <>
-          <RunCanvas agents={run.agents} selectedId={selectedId} onSelect={setSelectedId} focusSelected={openedOnAgent} />
+          <div className="mx-auto mt-space-3 w-full max-w-2xl">
+            <button
+              type="button"
+              onClick={() => {
+                onModeChange("list");
+                listButtonRef.current?.focus();
+              }}
+              className={ROW_BUTTON}
+            >
+              <span aria-hidden="true">← </span>Back to list
+            </button>
+          </div>
+          <RunCanvas agents={run.agents} selectedId={selectedId} onSelect={setSelectedId} />
           <div className="mx-auto mt-space-3 w-full max-w-2xl" aria-live="polite">
             {!selected && (
               <p className="text-small text-text2 dark:text-text2-dark">
@@ -531,6 +556,7 @@ export default function RunStatusList({ runId, mode, onModeChange, focusOnOpen =
           )}
         </>
       )}
+      {graphAgent && <AgentGraphPanel agent={graphAgent} onClose={closeGraph} restoreFocus={restoreGraphFocus} />}
     </section>
   );
 }

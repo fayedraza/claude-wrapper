@@ -156,8 +156,12 @@ export default function ProposedAgentList({
                 id={panelId}
                 className="mt-space-3 border-t border-black/10 pt-space-3 dark:border-white/10"
                 onClick={(event) => event.stopPropagation()}
+                // Enter or Space on the graph's own buttons must not fold the card.
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") event.stopPropagation();
+                }}
               >
-                <AgentContextGraph nodes={agent.nodes} flightPath={agent.flight_path} />
+                <AgentContextGraph agentId={agent.node_id} nodes={agent.nodes} flightPath={agent.flight_path} />
               </div>
             )}
           </div>

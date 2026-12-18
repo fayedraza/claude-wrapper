@@ -1,5 +1,9 @@
+"use client";
+
+import dynamic from "next/dynamic";
 import type { ReactNode } from "react";
 
+import type { DrawnProgress, NodeState } from "@/components/context-graph/types";
 import type { ContextGraphNode } from "@/lib/meta-planner-api";
 import type { AgentStatus, EnteredNode } from "@/lib/runs-api";
 
@@ -22,9 +26,22 @@ interface AgentContextGraphProps {
   /** Story 3.4: the nodes the agent reported entering. Without it (a plan
    * not yet run), only the plan is shown. */
   progress?: FlightProgress;
+  /** Names the drawn graph for screen readers. */
+  agentId?: string;
+  /** More room for the drawing: the View graph panel. */
+  tall?: boolean;
 }
 
-type NodeState = "current" | "stopped" | "passed" | "upcoming" | "not_reported";
+// Loaded only when a graph is shown: it brings in the drawing library.
+const ContextGraph = dynamic(() => import("@/components/context-graph/ContextGraph"), {
+  ssr: false,
+  // Holds the graph's smallest height, so little moves once it is drawn.
+  loading: () => (
+    <p className="flex min-h-[220px] flex-1 items-center justify-center rounded-lg border border-[#EFE7DA] text-small text-text2 dark:border-white/10 dark:text-text2-dark">
+      Drawing the graph…
+    </p>
+  ),
+});
 
 // The state is always in words; the style only repeats it.
 const STATE_STYLES: Record<NodeState, { label: string; card: string; tag: string }> = {
@@ -131,11 +148,17 @@ function sourceLabel(node: ContextGraphNode): ReactNode {
  * node it works from now (announced politely), nodes passed, nodes not
  * reached or never reported, and nodes entered off the planned path. Only
  * what the agent reported is shown, never an estimate.
+ *
+ * Story 3.4b: the graph is drawn first (`ContextGraph`, lazy-loaded), with
+ * its numbered route and, live, a plane on the node the agent works from.
+ * The cards stay below it as the keyboard and screen-reader alternative.
  */
 export default function AgentContextGraph({
   nodes: nodesProp,
   flightPath: flightPathProp,
   progress,
+  agentId = "this agent",
+  tall = false,
 }: AgentContextGraphProps) {
   const nodes = nodesProp ?? [];
   if (nodes.length === 0) {
@@ -150,6 +173,41 @@ export default function AgentContextGraph({
   const path = traversal(progress, new Set(topicByNodeId.keys()), flightPath);
   const topic = (nodeId: string) => topicByNodeId.get(nodeId) ?? nodeId;
   const running = path !== null && !path.finished;
+  const offPlan = new Set(
+    path ? path.sequence.filter((nodeId) => flightPath.length > 0 && !flightPositionByNodeId.has(nodeId)) : []
+  );
+  // Entered when not next on the plan: next after the last planned node
+  // entered, or first on the plan if none was.
+  const outOfOrder = new Set<string>();
+  if (path) {
+    let lastPlanned = -1;
+    for (const nodeId of path.sequence) {
+      const position = flightPositionByNodeId.get(nodeId);
+      if (position === undefined) continue;
+      if (position - 1 !== lastPlanned + 1 && position - 1 !== lastPlanned) outOfOrder.add(nodeId);
+      lastPlanned = position - 1;
+    }
+  }
+  // Story 3.4b: the same states, for the drawing. The plane is on the node
+  // the agent works from; landed on its last node once it completed.
+  const drawn: DrawnProgress | null = path && {
+    states: new Map(
+      nodes.flatMap((node) => {
+        const state = path.stateOf(node.node_id);
+        return state ? [[node.node_id, { state, label: STATE_STYLES[state].label }] as const] : [];
+      })
+    ),
+    sequence: path.sequence,
+    offPlan,
+    outOfOrder,
+    planeAt:
+      path.sequence.length === 0
+        ? null
+        : progress?.status === "completed"
+          ? path.sequence[path.sequence.length - 1]
+          : path.current,
+    landed: progress?.status === "completed",
+  };
 
   return (
     <div className="flex flex-col gap-space-2">
@@ -175,11 +233,18 @@ export default function AgentContextGraph({
       <p className="sr-only" aria-live="polite" data-testid="flight-announcement">
         {running && path.current ? `Now working from ${topic(path.current)}` : ""}
       </p>
+      {/* As tall as the drawn graph's smallest, while it loads. */}
+      <div className={`flex flex-col ${tall ? "min-h-[320px]" : ""}`}>
+        <ContextGraph agentId={agentId} nodes={nodes} flightPath={flightPath} progress={drawn} tall={tall} />
+      </div>
+      <p className="mt-space-1 text-label font-bold uppercase tracking-wide text-text2 dark:text-text2-dark">
+        The same nodes as a list
+      </p>
+      <div data-testid="context-node-list" className="flex flex-col gap-space-2">
       {nodes.map((node) => {
         const flightPosition = flightPositionByNodeId.get(node.node_id);
         const state = path?.stateOf(node.node_id) ?? null;
-        const offPath =
-          flightPath.length > 0 && flightPosition === undefined && (path?.sequence.includes(node.node_id) ?? false);
+        const offPath = offPlan.has(node.node_id);
         return (
           <div
             key={node.node_id}
@@ -242,6 +307,7 @@ export default function AgentContextGraph({
           </div>
         );
       })}
+      </div>
     </div>
   );
 }
