@@ -34,11 +34,13 @@ from .stop import StopSignal
 # Makes a fresh async client for one call.
 AgentClientFactory = Callable[[], anthropic.AsyncAnthropic]
 
-# Includes thinking. Replies are streamed, so a long one doesn't time out.
-MAX_TOKENS = 64000
+# The model's maximum output, thinking included. A long build reply can use
+# most of it; a reply cut off at the limit fails rather than pass on half an
+# answer.
+MAX_TOKENS = 128000
 
 # Longest an agent's whole Claude call may take, in seconds.
-REQUEST_TIMEOUT_SECONDS = 1200.0
+REQUEST_TIMEOUT_SECONDS = 1800.0
 
 # Per-file cap on approved file content sent to Claude.
 MAX_FILE_CHARS = 20_000

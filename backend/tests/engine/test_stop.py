@@ -617,7 +617,7 @@ def test_a_reply_cut_off_at_the_limit_still_shows_its_tokens(fake_redis, claude,
 
     view = _agents(fake_redis, run_id)["a"]
     assert (view.status, view.result) == ("failed", None)
-    assert view.error == "The reply was cut off at the token limit (64000 tokens)."
+    assert view.error == f"The reply was cut off at the token limit ({agent_call.MAX_TOKENS} tokens)."
     assert (view.input_tokens, view.output_tokens, view.tokens_estimated) == (500, 900, False)
 
 
@@ -637,4 +637,4 @@ def test_a_model_with_a_lower_limit_uses_its_own(fake_redis, claude, start, proj
     _until(_finished(fake_redis, run_id))
 
     assert _agents(fake_redis, run_id)["a"].status == "completed"
-    assert claude.max_tokens == [64000, 32000]
+    assert claude.max_tokens == [agent_call.MAX_TOKENS, 32000]
