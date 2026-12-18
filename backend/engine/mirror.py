@@ -6,8 +6,10 @@ reads only these (never checkpoint blobs):
 
 - `run:<run_id>`: model (and where it was configured), agent order (with
   each agent's responsibility and `depends_on`), overall status, timestamps.
-- `node:<run_id>:<agent_id>`: status, result, error, token usage, and
-  timestamps. Absent until the agent is first touched ("planned").
+- `node:<run_id>:<agent_id>`: status, result, error, token usage,
+  timestamps, and the context nodes it reported entering (`current_node`,
+  `entered_nodes`, Story 3.4). Absent until the agent is first touched
+  ("planned").
 
 Runs are kept for good, so these keys never expire. Each write is also
 announced on the run's channel, which live streams follow (Story 3.2).
@@ -65,6 +67,16 @@ def _used_nodes(agent: AgentSpec) -> list[dict[str, Any]]:
     ]
 
 
+def _planned_path(agent: AgentSpec) -> list[str]:
+    """The agent's flight path, limited to the context it uses."""
+    used = {node.node_id for node in agent.nodes if node.required}
+    return [node_id for node_id in dict.fromkeys(agent.flight_path) if node_id in used]
+
+
+def _entered_json(agent: RunAgentView) -> str | None:
+    return json.dumps([e.model_dump() for e in agent.entered_nodes]) if agent.entered_nodes else None
+
+
 def _kept_fields(agent: RunAgentView, source_run_id: str) -> dict[str, str]:
     """An agent's result from an earlier run. Its tokens stay with the run
     that spent them."""
@@ -74,8 +86,13 @@ def _kept_fields(agent: RunAgentView, source_run_id: str) -> dict[str, str]:
             "result": agent.result or "",
             "kept_from": agent.kept_from or source_run_id,
             "file_fingerprints": None if agent.file_fingerprints is None else json.dumps(agent.file_fingerprints),
+            "entered_nodes": _entered_json(agent),
         }
     )
+
+
+# What the run hash keeps per agent; the rest is in each agent's node hash.
+_RUN_AGENT_FIELDS = {"agent_id", "responsibility", "task_type", "depends_on", "nodes", "flight_path"}
 
 
 def _encode(fields: dict[str, Any]) -> dict[str, str]:
@@ -130,6 +147,7 @@ class Mirror:
                 "task_type": a.task_type,
                 "depends_on": list(a.depends_on),
                 "nodes": _used_nodes(a),
+                "flight_path": _planned_path(a),
             }
             for a in blueprint.agents
         ]
@@ -192,7 +210,7 @@ class Mirror:
         """Add a finished run saved elsewhere, unless it is already here."""
         key = run_key(run.run_id)
         agents = [
-            a.model_dump(mode="json", include={"agent_id", "responsibility", "task_type", "depends_on", "nodes"})
+            a.model_dump(mode="json", include=_RUN_AGENT_FIELDS)
             for a in run.agents
         ]
         fields = run.model_dump(
@@ -219,9 +237,10 @@ class Mirror:
                             ),
                         )
                         for agent in run.agents:
-                            data = agent.model_dump(exclude={"agent_id", "responsibility", "task_type", "depends_on", "nodes"})
+                            data = agent.model_dump(exclude=_RUN_AGENT_FIELDS)
                             if data["file_fingerprints"] is not None:
                                 data["file_fingerprints"] = json.dumps(data["file_fingerprints"])
+                            data["entered_nodes"] = _entered_json(agent)
                             data["tokens_estimated"] = data["tokens_estimated"] or None
                             pipe.hset(node_key(run.run_id, agent.agent_id), mapping=_encode(data))
                         pipe.execute()
@@ -376,6 +395,9 @@ class Mirror:
                     task_type=agent.get("task_type"),
                     depends_on=agent["depends_on"],
                     nodes=agent.get("nodes", []),
+                    flight_path=agent.get("flight_path", []),
+                    current_node=(node.get("current_node") or None) if node.get("status") != "completed" else None,
+                    entered_nodes=json.loads(node["entered_nodes"]) if "entered_nodes" in node else [],
                     status=node.get("status"),
                     result=node.get("result"),
                     error=node.get("error"),

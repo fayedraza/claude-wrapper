@@ -72,7 +72,7 @@ def _is_credential(kind: str, match: re.Match[str], value: str) -> bool:
 
 
 # Names the app itself made from [a-z0-9-], which must keep matching.
-_ID_FIELDS = frozenset({"agent_id", "node_id", "parent_id", "run_id", "depends_on", "neighbors", "flight_path"})
+_ID_FIELDS = frozenset({"agent_id", "node_id", "parent_id", "run_id", "depends_on", "neighbors", "flight_path", "current_node"})
 
 
 class SecretScanner:

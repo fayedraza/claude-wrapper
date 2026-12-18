@@ -28,7 +28,7 @@ from engine.runs import _run_threads, get_run, launch_in_thread, start_run
 from engine.stop import stop_agent, stop_run
 from gateway.main import app
 
-from .conftest import agent, blueprint
+from .conftest import agent, blueprint, node
 
 # Notified whenever anything a test might wait for happens: the server is
 # called or hung up on, the SDK takes in a piece of a reply, or run state is
@@ -142,8 +142,10 @@ class FakeClaude:
                         self._event("message_stop")
                     return
                 if agent_id in outer.held:
-                    if outer.partial:
-                        text(outer.partial)
+                    # A list is sent as that many separate deltas.
+                    for piece in [outer.partial] if isinstance(outer.partial, str) else outer.partial:
+                        if piece:
+                            text(piece)
                     if self._hold(agent_id):
                         return
                 text(f"{agent_id} done")
@@ -638,3 +640,40 @@ def test_a_model_with_a_lower_limit_uses_its_own(fake_redis, claude, start, proj
 
     assert _agents(fake_redis, run_id)["a"].status == "completed"
     assert claude.max_tokens == [agent_call.MAX_TOKENS, 32000]
+
+
+def _path_agent(agent_id: str, project_root, **options):
+    nodes = [node("n1", neighbors=["n2"]), node("n2", neighbors=["n1", "n3"]), node("n3", neighbors=["n2"])]
+    return agent(agent_id, project_root, nodes=nodes, **options)
+
+
+def test_reported_nodes_reach_the_mirror_while_the_reply_streams(fake_redis, claude, start, project_root) -> None:
+    """Story 3.4, over real SSE deltas: a marker split across deltas is
+    recorded once, before the reply ends, and never kept in the result."""
+    claude.held = {"a"}
+    claude.partial = ["@@node: n1\nRead it.\n@@no", "de: n2\n"]
+    run_id = start(_path_agent("a", project_root, parent_id=None))
+
+    _until(lambda: _agents(fake_redis, run_id)["a"].current_node == "n2", seconds=1)
+    live = _agents(fake_redis, run_id)["a"]
+    assert (live.status, [e.node_id for e in live.entered_nodes]) == ("executing", ["n1", "n2"])
+
+    claude.release.set()
+    _until(_finished(fake_redis, run_id))
+    done = _agents(fake_redis, run_id)["a"]
+    assert (done.status, done.result, done.current_node) == ("completed", "Read it.\na done", None)
+    assert [e.node_id for e in done.entered_nodes] == ["n1", "n2"]
+
+
+def test_a_stopped_agent_keeps_where_it_stopped(fake_redis, claude, start, project_root) -> None:
+    claude.held = {"a"}
+    claude.partial = ["@@node: n1\n", "@@node: n3\nhalf"]
+    run_id = start(_path_agent("a", project_root, parent_id=None))
+    _until(lambda: _agents(fake_redis, run_id)["a"].current_node == "n3")
+
+    stop_agent(fake_redis, run_id, "a")
+    _until(_finished(fake_redis, run_id))
+
+    a = _agents(fake_redis, run_id)["a"]
+    assert (a.status, a.current_node, [e.node_id for e in a.entered_nodes]) == ("cancelled", "n3", ["n1", "n3"])
+    assert a.result is None

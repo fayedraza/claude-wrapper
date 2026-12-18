@@ -32,7 +32,7 @@ from brain.meta_planner.models import AgentSpec, DagBlueprint
 
 from .agent_call import AgentCallError, AgentClientFactory, AgentStopped, call_agent, file_fingerprints
 from .mirror import Mirror, utc_now
-from .models import TERMINAL_STATUSES
+from .models import MAX_ENTERED_NODES, TERMINAL_STATUSES
 from .stop import RunControl, overall_status
 
 logger = logging.getLogger(__name__)
@@ -147,6 +147,19 @@ def build_graph(
             if not write("executing", status="executing", started_at=utc_now()):
                 return stopped()
             results = state.get("results", {})
+            # The context nodes it reports entering, in order (Story 3.4).
+            entered: list[dict[str, str]] = []
+
+            def on_node(node_id: str) -> None:
+                """Record a reported node. Never overwrites a final status,
+                so a marker that arrives after a stop is not written."""
+                if len(entered) >= MAX_ENTERED_NODES:
+                    # The record is full; the current node still follows.
+                    write("entered node", current_node=node_id)
+                    return
+                entered.append({"node_id": node_id, "at": utc_now()})
+                write("entered node", current_node=node_id, entered_nodes=json.dumps(entered))
+
             spent: dict[str, int] = {}
             estimated = False
             try:
@@ -159,6 +172,7 @@ def build_graph(
                     {dep: results.get(dep, "") for dep in deps},
                     project_root,
                     stop,
+                    on_node,
                 )
             except AgentStopped as exc:
                 return stopped(exc.input_tokens, exc.output_tokens)
@@ -178,6 +192,8 @@ def build_graph(
                     input_tokens=outcome.input_tokens,
                     output_tokens=outcome.output_tokens,
                     file_fingerprints=json.dumps(fingerprints),
+                    # Done: no node is current any more; the record stays.
+                    current_node="",
                     finished_at=utc_now(),
                 ):
                     return {"statuses": {agent_id: "completed"}, "results": {agent_id: outcome.text}}

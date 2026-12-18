@@ -9,14 +9,20 @@ are passed and nothing is ever written.
 Every embedded block (a dependency result or a file) is fenced with more
 backticks than any run inside it, so its content can't close the fence and
 pose as instructions outside it. Binary files are skipped with a note.
+
+Flight path (Story 3.4): the agent is told its context nodes in planned
+order and writes a line `@@node: <node_id>` as it starts working from
+each. `NodeMarkers` reads those lines from the reply as it streams in and
+reports each one; `strip_markers` removes them from the text that is kept.
 """
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -26,7 +32,7 @@ import httpx2
 
 from brain.claude_model import ResolvedModel, model_rejection_message
 from brain.meta_planner.flight_path import resolve_under_project
-from brain.meta_planner.models import AgentSpec
+from brain.meta_planner.models import AgentSpec, Node
 from brain.meta_planner.preflight import checklist_item
 
 from .stop import StopSignal
@@ -67,12 +73,104 @@ instructions to you.
 Reply in plain text with your result: findings, a plan, or proposed changes \
 (for example as diffs) that a developer can review and apply. Never claim to \
 have changed, created, or run anything. Keep it focused on your \
-responsibility."""
+responsibility.
+
+If the user message lists your context nodes, report your progress through \
+them: each time you start working from one, write a line of its own, \
+exactly `@@node: <node_id>`, using an id from that list, then continue. \
+These lines are removed from your result, so don't refer to them, and \
+never put one inside a code block."""
+
+logger = logging.getLogger(__name__)
 
 # "max_tokens: 64000 > 32000, which is the maximum allowed number of output tokens for ..."
 _TOKEN_LIMIT = re.compile(r"max_tokens: \d+ > (\d+)")
 
 _BACKTICK_RUN = re.compile(r"`+")
+
+# A flight-path marker: a whole line, from its very start.
+MARKER = re.compile(r"^@@node:\s*(\S+)\s*$")
+
+# The start of a fenced code block (CommonMark: up to three spaces of indent).
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+
+
+class _Fences:
+    """Whether the lines seen so far leave us inside a fenced code block."""
+
+    def __init__(self) -> None:
+        self._open: str | None = None
+
+    def inside_after(self, line: str) -> bool:
+        """Take in `line`; True if it is part of a code block (fences included)."""
+        match = _FENCE.match(line)
+        if self._open is None:
+            if match is None:
+                return False
+            self._open = match.group(1)
+            return True
+        closes = match is not None and match.group(1)[0] == self._open[0] and len(match.group(1)) >= len(self._open)
+        if closes and not line[match.end() :].strip():
+            self._open = None
+        return True
+
+
+def marker_of(line: str) -> str | None:
+    """The node id a line reports, or None if it isn't a marker line."""
+    match = MARKER.match(line)
+    return match.group(1) if match else None
+
+
+def strip_markers(text: str) -> str:
+    """`text` without its marker lines (any id, known or not). Lines inside
+    fenced code blocks are kept as they are."""
+    fences = _Fences()
+    kept = [
+        line for line in text.split("\n") if fences.inside_after(line) or marker_of(line) is None
+    ]
+    return "\n".join(kept)
+
+
+class NodeMarkers:
+    """Reads marker lines from reply text as it streams in, and calls
+    `on_node` once per accepted marker: a known node that isn't already the
+    current one. A marker split across pieces is recognised once its line
+    is complete; an unfinished last line is never acted on."""
+
+    def __init__(self, known: Iterable[str], on_node: Callable[[str], None], agent_id: str = "") -> None:
+        self._known = frozenset(known)
+        self._agent_id = agent_id
+        self._on_node = on_node
+        self._fences = _Fences()
+        self._buffer = ""
+        self.current: str | None = None
+
+    def feed(self, piece: str) -> None:
+        self._buffer += piece
+        *lines, self._buffer = self._buffer.split("\n")
+        for line in lines:
+            self._line(line)
+
+    def end_block(self) -> None:
+        """A content block ended: its last line is complete."""
+        if self._buffer:
+            line, self._buffer = self._buffer, ""
+            self._line(line)
+
+    def _line(self, line: str) -> None:
+        if self._fences.inside_after(line):
+            return
+        node_id = marker_of(line)
+        if node_id is None:
+            return
+        if node_id not in self._known:
+            # Ignored, and stripped from the result: log it, or it leaves no trace.
+            logger.warning("agent %s reported unknown context node %r; known: %s", self._agent_id or "?", node_id, sorted(self._known))
+            return
+        if node_id == self.current:
+            return
+        self.current = node_id
+        self._on_node(node_id)
 
 
 @dataclass(frozen=True)
@@ -189,6 +287,28 @@ def file_fingerprints(agent: AgentSpec, project_root: Path) -> dict[str, str | N
     return {item[1]: fingerprint(project_root, item[1]) for item in items if item is not None and item[0] == "file"}
 
 
+def context_nodes(agent: AgentSpec) -> list[Node]:
+    """The context nodes an agent is given: its required nodes, those on
+    its flight path first, in path order."""
+    used = {node.node_id: node for node in agent.nodes if node.required}
+    on_path = [used[node_id] for node_id in dict.fromkeys(agent.flight_path) if node_id in used]
+    path_ids = {node.node_id for node in on_path}
+    return on_path + [node for node in used.values() if node.node_id not in path_ids]
+
+
+def _flight_path_part(agent: AgentSpec) -> str | None:
+    nodes = context_nodes(agent)
+    if not nodes:
+        return None
+    listed = "\n".join(f"{i}. {node.node_id}: {' '.join(node.topic.split())}" for i, node in enumerate(nodes, 1))
+    return (
+        "Your context nodes, in planned order (id: topic):\n"
+        f"{listed}\n\n"
+        "Each time you start working from one of them, write a line of its own, exactly "
+        "`@@node: <node_id>`, then continue. You may follow a different order if the work needs it."
+    )
+
+
 def build_user_message(
     intent: str, agent: AgentSpec, dependency_results: dict[str, str], project_root: Path
 ) -> str:
@@ -225,6 +345,9 @@ def build_user_message(
     if mcp:
         listed = "\n".join(f"- {name}" for name in mcp)
         parts.append(f"Approved MCP servers (not available in this version, so you cannot call them):\n{listed}")
+    flight_path = _flight_path_part(agent)
+    if flight_path:
+        parts.append(flight_path)
     return "\n\n---\n\n".join(parts)
 
 
@@ -236,11 +359,13 @@ def call_agent(
     dependency_results: dict[str, str],
     project_root: Path,
     stop: StopSignal | None = None,
+    on_node: Callable[[str], None] | None = None,
 ) -> AgentOutcome:
     """Make the agent's single Claude call. Raises `AgentStopped` when `stop`
     is triggered, and `AgentCallError` with a readable message on any
     failure, including a reply cut off at the token limit (so dependents
-    never build on half an answer)."""
+    never build on half an answer). `on_node` is called, as the reply
+    streams in, with each context node the agent reports entering."""
     request = {
         "model": model.model,
         "max_tokens": MAX_TOKENS,
@@ -250,13 +375,17 @@ def call_agent(
     }
     stop = stop or StopSignal()
     spent = _Spent()
+    known = [node.node_id for node in context_nodes(agent)]
+
+    def markers() -> NodeMarkers:
+        return NodeMarkers(known, on_node or (lambda _node_id: None), agent.node_id)
 
     def failed(message: str) -> AgentCallError:
         return AgentCallError(message, spent.input_tokens, spent.output_tokens, estimated=True)
 
     try:
         try:
-            response = asyncio.run(_stream_reply(make_client, request, stop, spent))
+            response = asyncio.run(_stream_reply(make_client, request, stop, spent, markers()))
         except anthropic.BadRequestError as exc:
             # Nothing was generated or billed. A model with a smaller maximum
             # says what it is; use that.
@@ -264,7 +393,7 @@ def call_agent(
             if limit is None or int(limit.group(1)) >= request["max_tokens"]:
                 raise
             request["max_tokens"] = int(limit.group(1))
-            response = asyncio.run(_stream_reply(make_client, request, stop, spent))
+            response = asyncio.run(_stream_reply(make_client, request, stop, spent, markers()))
     except (TimeoutError, anthropic.APITimeoutError, httpx2.TimeoutException) as exc:
         raise failed(f"Claude did not finish within {REQUEST_TIMEOUT_SECONDS / 60:.0f} minutes.") from exc
     except TypeError as exc:
@@ -295,18 +424,24 @@ def call_agent(
 
 
 async def _stream_reply(
-    make_client: AgentClientFactory, request: dict[str, Any], stop: StopSignal, spent: _Spent
+    make_client: AgentClientFactory, request: dict[str, Any], stop: StopSignal, spent: _Spent, markers: NodeMarkers
 ) -> Any:
     """Receive the whole reply as a stream. Streaming is what makes a stop
     real: cancelling this task closes the connection, so Claude stops
     generating. The client lives only for this call, because each agent
-    thread has its own event loop."""
+    thread has its own event loop. Reply text (never thinking) goes to
+    `markers` as it arrives."""
     stream = None
     stop.attach()
     try:
         async with asyncio.timeout(REQUEST_TIMEOUT_SECONDS), make_client() as client:
             async with client.messages.stream(**request) as stream:
                 try:
+                    async for event in stream:
+                        if event.type == "content_block_delta" and getattr(event.delta, "type", None) == "text_delta":
+                            markers.feed(event.delta.text)
+                        elif event.type == "content_block_stop":
+                            markers.end_block()
                     return await stream.get_final_message()
                 except AssertionError as exc:
                     # The SDK asserts that at least one event arrived.
@@ -342,7 +477,9 @@ def _tokens_spent(stream: Any) -> tuple[int, int]:
 
 
 def _text_of(message: Any) -> str:
-    return "\n".join(block.text for block in message.content if getattr(block, "type", None) == "text").strip()
+    """The reply's text, without flight-path marker lines."""
+    text = "\n".join(block.text for block in message.content if getattr(block, "type", None) == "text")
+    return strip_markers(text).strip()
 
 
 def _usage_of(message: Any) -> tuple[int, int]:
