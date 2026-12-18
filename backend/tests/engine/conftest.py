@@ -24,8 +24,9 @@ def agent_id_of(kwargs: dict) -> str:
 
 class FakeAgentClient:
     """`messages.create(**kwargs)` records kwargs, then runs the behavior
-    registered for the calling agent: return a string (the reply text) or
-    raise. Unregistered agents reply "<id> done"."""
+    registered for the calling agent: return a string (the reply text), a
+    list of strings (the reply streamed in those pieces), or raise.
+    Unregistered agents reply "<id> done"."""
 
     def __init__(self) -> None:
         self.calls: list[dict] = []
@@ -38,11 +39,13 @@ class FakeAgentClient:
             self.calls.append(kwargs)
         agent_id = agent_id_of(kwargs)
         behavior = self.behaviors.get(agent_id, lambda _kw: f"{agent_id} done")
-        text = behavior(kwargs)
+        reply = behavior(kwargs)
+        pieces = [reply] if isinstance(reply, str) else list(reply)
         return SimpleNamespace(
-            content=[SimpleNamespace(type="text", text=text)],
+            content=[SimpleNamespace(type="text", text="".join(pieces))],
             usage=SimpleNamespace(input_tokens=11, output_tokens=7),
             stop_reason="end_turn",
+            pieces=pieces,
         )
 
     def calls_for(self, agent_id: str) -> list[dict]:
@@ -55,14 +58,26 @@ class _FakeStream:
 
     def __init__(self, create: Callable, kwargs: dict) -> None:
         self._create, self._kwargs = create, kwargs
+        self._message = None
 
     async def __aenter__(self) -> "_FakeStream":
         return self
 
     async def __aexit__(self, *exc) -> None: ...
 
+    def _final(self):
+        if self._message is None:
+            self._message = self._create(**self._kwargs)
+        return self._message
+
+    async def __aiter__(self):
+        message = self._final()
+        for piece in getattr(message, "pieces", [block.text for block in message.content]):
+            yield SimpleNamespace(type="content_block_delta", delta=SimpleNamespace(type="text_delta", text=piece))
+        yield SimpleNamespace(type="content_block_stop")
+
     async def get_final_message(self):
-        return self._create(**self._kwargs)
+        return self._final()
 
 
 class _AsyncFake:

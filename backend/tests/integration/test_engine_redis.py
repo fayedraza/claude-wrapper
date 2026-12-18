@@ -54,6 +54,13 @@ class _Client:
 
     async def __aexit__(self, *exc) -> None: ...
 
+    async def __aiter__(self):
+        """The reply as the Engine reads it: text pieces, then the block's end."""
+        message = await self.get_final_message()
+        for block in message.content:
+            yield SimpleNamespace(type="content_block_delta", delta=SimpleNamespace(type="text_delta", text=block.text))
+        yield SimpleNamespace(type="content_block_stop")
+
     async def get_final_message(self):
         kwargs = self._kwargs
         agent_id = re.search(r"Your agent id: (\S+)", kwargs["messages"][0]["content"]).group(1)

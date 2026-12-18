@@ -110,6 +110,17 @@ class RunList(BaseModel):
     store_error: str | None = None
 
 
+# Most context-node entries kept for one agent; later ones aren't recorded.
+MAX_ENTERED_NODES = 1000
+
+
+class EnteredNode(BaseModel):
+    """A context node an agent reported starting to work from (Story 3.4)."""
+
+    node_id: str
+    at: str
+
+
 class RunAgentView(BaseModel):
     agent_id: str
     responsibility: str
@@ -119,6 +130,14 @@ class RunAgentView(BaseModel):
     # The approved context the agent uses. Empty for runs started before
     # Story 3.2.
     nodes: list[Node] = []
+    # Planned order of `nodes` (Story 2.3). Empty for runs from before 3.4.
+    flight_path: list[str] = []
+    # The node it is working from now: while it runs, or where it was when
+    # it stopped or failed. None once completed, or if it never reported.
+    current_node: str | None = None
+    # Every node it reported entering, in order, which may differ from the
+    # plan (Story 3.4). Empty if it never reported.
+    entered_nodes: list[EnteredNode] = []
     status: AgentStatus | None = None
     result: str | None = None
     error: str | None = None

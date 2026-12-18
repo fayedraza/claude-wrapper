@@ -288,7 +288,16 @@ function RunAgentRow({ runId, agent, onViewGraph }: RunAgentRowProps) {
                 Uses results from: {agent.depends_on.join(", ")}
               </p>
             )}
-            <AgentContextGraph nodes={agent.nodes} />
+            <AgentContextGraph
+              nodes={agent.nodes}
+              flightPath={agent.flight_path}
+              progress={{
+                status: agent.status,
+                startedAt: agent.started_at,
+                currentNode: agent.current_node,
+                enteredNodes: agent.entered_nodes,
+              }}
+            />
           </div>
         )}
       </div>

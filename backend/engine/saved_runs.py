@@ -36,15 +36,15 @@ from brain.settings_router.router import sanitize_slug
 
 from .errors import PlanNotFoundError, RunNotSaveableError, SaveFailedError
 from .mirror import Mirror
-from .models import TERMINAL_STATUSES, RunAgentView, RunSummary, RunView, SavedFile, SavePreview
+from .models import MAX_ENTERED_NODES, TERMINAL_STATUSES, RunAgentView, RunSummary, RunView, SavedFile, SavePreview
 from .resume import original_plan
 from .secret_scan import SecretFinding, SecretScanner
 
 logger = logging.getLogger(__name__)
 
 OUTPUT_DIR_NAME = "claude-wrapper-output"
-# 2 added task types. Files saved as 1 can still be read.
-FORMAT_VERSION = 2
+# 2 added task types, 3 the flight path record. Older files can still be read.
+FORMAT_VERSION = 3
 MAX_RUN_FILE_BYTES = 20 * 1024 * 1024
 # Far beyond any real plan; they bound the work a hostile file can cause.
 MAX_AGENTS = 200
@@ -62,6 +62,15 @@ _save_lock = threading.Lock()
 
 class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
+
+
+# Bounds a context node id from an untrusted file.
+NodeId = Annotated[str, Field(max_length=500)]
+
+
+class SavedEnteredNode(_Strict):
+    node_id: NodeId
+    at: Timestamp
 
 
 class SavedAgent(_Strict):
@@ -83,10 +92,14 @@ class SavedAgent(_Strict):
     file_fingerprints: dict[str, str | None] | None
     started_at: Timestamp | None
     finished_at: Timestamp | None
+    # Story 3.4 (format 3): the planned path and the nodes actually entered.
+    flight_path: Annotated[list[NodeId], Field(max_length=MAX_NODES)] = []
+    current_node: NodeId | None = None
+    entered_nodes: Annotated[list[SavedEnteredNode], Field(max_length=MAX_ENTERED_NODES)] = []
 
 
 class SavedRun(_Strict):
-    version: Literal[1, 2]
+    version: Literal[1, 2, 3]
     run_id: RunId
     intent: str
     model: str
@@ -498,6 +511,8 @@ def _render_agent(run: SavedRun, agent: SavedAgent) -> str:
     files = [n.source_ref for n in agent.nodes if n.source_ref and n.source in ("codebase_file", "local_docs")]
     if files:
         lines.append("- **Files it could read:** " + ", ".join(_inline(f) for f in files))
+    if agent.entered_nodes:
+        lines.append("- **Context nodes entered:** " + " → ".join(_inline(e.node_id) for e in agent.entered_nodes))
     if agent.error:
         lines += ["", "## Why it stopped", "", _inline(agent.error)]
     if agent.result:

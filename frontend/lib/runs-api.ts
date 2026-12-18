@@ -16,6 +16,13 @@ export type AgentStatus = "waiting_input" | "executing" | "trouble" | "completed
 
 export const TERMINAL_STATUSES: ReadonlySet<AgentStatus> = new Set(["completed", "cancelled", "failed"]);
 
+/** A context node an agent reported starting to work from (Story 3.4). */
+export interface EnteredNode {
+  node_id: string;
+  /** ISO 8601 UTC. */
+  at: string;
+}
+
 export interface RunAgentView {
   agent_id: string;
   responsibility: string;
@@ -24,6 +31,13 @@ export interface RunAgentView {
   depends_on: string[];
   /** The approved context this agent uses. */
   nodes: ContextGraphNode[];
+  /** Planned order of `nodes` (Story 2.3). Missing for runs from before Story 3.4. */
+  flight_path?: string[];
+  /** The node it is working from now, or where it was when it stopped or
+   * failed. Null once completed, or if it never reported. */
+  current_node?: string | null;
+  /** Every node it reported entering, in order; may differ from the plan. */
+  entered_nodes?: EnteredNode[];
   /** `null` until the agent starts; shown as "planned". */
   status: AgentStatus | null;
   result: string | null;
