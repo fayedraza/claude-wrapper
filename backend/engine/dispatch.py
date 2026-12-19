@@ -12,7 +12,15 @@ every one is `completed`. Independent agents in the same step run in
 parallel.
 
 Only this module writes agent `status`, both into graph state and, on every
-change, into the flat mirror.
+change, into the flat mirror (a stop, and a push on trouble, save theirs
+through `stop`, compare-and-set).
+
+Trouble (Story 3.7): an agent whose call ends in `AgentTrouble` is saved as
+`trouble` with its reason, keeps the text it had written in the mirror
+only (never in the checkpoint), and waits on its thread, with no time
+limit, for a push or a cancel. Its dependents keep waiting with it. A push
+makes another call that continues from that text; tokens add up across
+calls, and the result is all of the text.
 """
 
 from __future__ import annotations
@@ -31,7 +39,16 @@ from langgraph.graph import END, START, StateGraph
 from brain.claude_model import ResolvedModel
 from brain.meta_planner.models import AgentSpec, DagBlueprint
 
-from .agent_call import AgentCallError, AgentClientFactory, AgentStopped, call_agent, file_fingerprints
+from .agent_call import (
+    MAX_THINKING_CHARS,
+    AgentCallError,
+    AgentClientFactory,
+    AgentStopped,
+    AgentTrouble,
+    call_agent,
+    file_fingerprints,
+    join_text,
+)
 from .mirror import Mirror, utc_now
 from .models import MAX_ENTERED_NODES, TERMINAL_STATUSES
 from .stop import RunControl, overall_status
@@ -125,7 +142,7 @@ def build_graph(
 
             def stopped(input_tokens: int = 0, output_tokens: int = 0) -> dict[str, Any]:
                 """Discard the work: nothing but the status is saved."""
-                write("stopped", status="cancelled", error=stop.reason, finished_at=utc_now())
+                write("stopped", status="cancelled", error=stop.reason, finished_at=utc_now(), kept_text="")
 
                 def record_tokens() -> None:
                     if mirror.read_node(run_id, agent_id).get("status") == "cancelled":
@@ -168,70 +185,164 @@ def build_graph(
             last_usage_write: float | None = None
             # The highest counts shown live, so a failure never shows less.
             live: dict[str, int] = {}
+            # Tokens of earlier calls, before a push (Story 3.7).
+            base = {"input_tokens": 0, "output_tokens": 0}
+            # The newest thinking, and whether it changed since last written.
+            # Each call starts afresh, so the drawer shows this call's reasoning.
+            thinking: dict[str, Any] = {"text": "", "cut": False, "dirty": False}
+
+            def on_thinking(piece: str) -> None:
+                text = thinking["text"] + piece
+                if len(text) > MAX_THINKING_CHARS:
+                    text, thinking["cut"] = text[-MAX_THINKING_CHARS:], True
+                thinking["text"] = text
+                thinking["dirty"] = True
+
+            def shown_thinking() -> str:
+                return ("…" if thinking["cut"] else "") + thinking["text"]
+
+            def thinking_fields() -> dict[str, str]:
+                if not thinking["dirty"]:
+                    return {}
+                thinking["dirty"] = False
+                return {"thinking": shown_thinking()}
 
             def on_usage(input_tokens: int, output_tokens: int) -> None:
-                """Record the tokens used so far, at most twice a second.
-                Never after a stop, so the stop alone records cancelled
-                tokens; the final count is written on completion."""
+                """Record the tokens used so far, with any new thinking, at
+                most twice a second. Never after a stop, so the stop alone
+                records cancelled tokens; the final count is written on
+                completion."""
                 nonlocal last_usage_write
                 now = monotonic()
                 if stop.stopped or (last_usage_write is not None and now - last_usage_write < USAGE_WRITE_INTERVAL):
                     return
                 last_usage_write = now
+                input_tokens += base["input_tokens"]
+                output_tokens += base["output_tokens"]
                 live["input_tokens"] = max(live.get("input_tokens", 0), input_tokens)
                 live["output_tokens"] = max(live.get("output_tokens", 0), output_tokens)
                 try:
                     # Straight to the mirror: telemetry must never fail the agent.
-                    mirror.transition(run_id, agent_id, live_input_tokens=input_tokens, live_output_tokens=output_tokens)
+                    mirror.transition(
+                        run_id,
+                        agent_id,
+                        live_input_tokens=input_tokens,
+                        live_output_tokens=output_tokens,
+                        **thinking_fields(),
+                    )
                 except Exception:  # noqa: BLE001
                     logger.exception("live token write failed: %s/%s", run_id, agent_id)
 
+            def totals(input_tokens: int, output_tokens: int) -> dict[str, int]:
+                """This call's tokens added to earlier calls', never less
+                than was shown live."""
+                return {
+                    "input_tokens": max(base["input_tokens"] + input_tokens, live.get("input_tokens", 0)),
+                    "output_tokens": max(base["output_tokens"] + output_tokens, live.get("output_tokens", 0)),
+                }
+
             spent: dict[str, int] = {}
             estimated = False
-            try:
-                fingerprints = file_fingerprints(agent, project_root)
-                outcome = call_agent(
-                    make_client,
-                    model,
-                    blueprint.intent,
-                    agent,
-                    {dep: results.get(dep, "") for dep in deps},
-                    project_root,
-                    stop=stop,
-                    on_node=on_node,
-                    on_usage=on_usage,
-                )
-            except AgentStopped as exc:
-                return stopped(exc.input_tokens, exc.output_tokens)
-            except AgentCallError as exc:
-                message = str(exc)
-                if exc.input_tokens or exc.output_tokens or live:
-                    spent = {
-                        "input_tokens": max(exc.input_tokens, live.get("input_tokens", 0)),
-                        "output_tokens": max(exc.output_tokens, live.get("output_tokens", 0)),
+            # The text written before a push, and the guidance pushed.
+            kept = ""
+            continuation: tuple[str, str] | None = None
+            use_thinking = True
+            fingerprints = None
+            while True:
+                thinking.update(text="", cut=False, dirty=continuation is not None)
+                try:
+                    if fingerprints is None:
+                        fingerprints = file_fingerprints(agent, project_root)
+                    outcome = call_agent(
+                        make_client,
+                        model,
+                        blueprint.intent,
+                        agent,
+                        {dep: results.get(dep, "") for dep in deps},
+                        project_root,
+                        stop=stop,
+                        on_node=on_node,
+                        on_usage=on_usage,
+                        on_thinking=on_thinking,
+                        continuation=continuation,
+                        thinking=use_thinking,
+                    )
+                except AgentStopped as exc:
+                    return stopped(**totals(exc.input_tokens, exc.output_tokens))
+                except AgentTrouble as exc:
+                    sums = totals(exc.input_tokens, exc.output_tokens)
+                    estimated = estimated or exc.estimated or sums["output_tokens"] > base["output_tokens"] + exc.output_tokens
+                    kept = join_text(kept, exc.text)
+                    use_thinking = use_thinking and exc.thinking_available
+                    base.update(sums)
+                    live.update(sums)
+                    stop.expect_decision()
+                    if not write(
+                        "trouble",
+                        status="trouble",
+                        trouble_reason=exc.reason,
+                        trouble_kind="reported" if exc.reported else "failure",
+                        kept_text=kept,
+                        live_input_tokens=sums["input_tokens"],
+                        live_output_tokens=sums["output_tokens"],
+                        tokens_estimated=estimated,
+                        thinking=shown_thinking(),
+                        thinking_available=use_thinking,
+                    ):
+                        return stopped(**sums)
+                    thinking["dirty"] = False
+                    guidance = stop.await_decision()
+                    if guidance is None:
+                        return stopped(**sums)
+                    # The push saved `executing`; carry on from the text kept.
+                    continuation = (kept, guidance)
+                    continue
+                except AgentCallError as exc:
+                    message = str(exc)
+                    if exc.input_tokens or exc.output_tokens or live:
+                        spent = totals(exc.input_tokens, exc.output_tokens)
+                        estimated = (
+                            estimated or exc.estimated or spent["output_tokens"] > base["output_tokens"] + exc.output_tokens
+                        )
+                except Exception as exc:  # noqa: BLE001 -- any agent error fails only this agent
+                    logger.exception("agent %s in run %s failed", agent_id, run_id)
+                    message = f"Unexpected error: {exc}"
+                    if live:
+                        spent, estimated = totals(0, 0), True
+                else:
+                    text = join_text(kept, outcome.text).strip()
+                    sums = {
+                        "input_tokens": base["input_tokens"] + outcome.input_tokens,
+                        "output_tokens": base["output_tokens"] + outcome.output_tokens,
                     }
-                    estimated = exc.estimated or spent["output_tokens"] > exc.output_tokens
-            except Exception as exc:  # noqa: BLE001 -- any agent error fails only this agent
-                logger.exception("agent %s in run %s failed", agent_id, run_id)
-                message = f"Unexpected error: {exc}"
-                if live:
-                    spent, estimated = dict(live), True
-            else:
-                if write(
-                    "completed",
-                    status="completed",
-                    result=outcome.text,
-                    input_tokens=outcome.input_tokens,
-                    output_tokens=outcome.output_tokens,
-                    file_fingerprints=json.dumps(fingerprints),
-                    # Done: no node is current any more; the record stays.
-                    current_node="",
-                    finished_at=utc_now(),
-                ):
-                    return {"statuses": {agent_id: "completed"}, "results": {agent_id: outcome.text}}
-                return stopped(outcome.input_tokens, outcome.output_tokens)
+                    if write(
+                        "completed",
+                        status="completed",
+                        result=text,
+                        **sums,
+                        # Exact only if every call reported its own output.
+                        tokens_estimated=estimated or None,
+                        file_fingerprints=json.dumps(fingerprints),
+                        # Done: no node is current any more; the record stays.
+                        current_node="",
+                        finished_at=utc_now(),
+                        **({"thinking_available": False} if not outcome.thinking_available else {}),
+                        # The kept text is part of the result now.
+                        **({"kept_text": ""} if kept else {}),
+                    ):
+                        return {"statuses": {agent_id: "completed"}, "results": {agent_id: text}}
+                    return stopped(**sums)
+                break
 
-            if write("failed", status="failed", error=message, finished_at=utc_now(), tokens_estimated=estimated or None, **spent):
+            if write(
+                "failed",
+                status="failed",
+                error=message,
+                finished_at=utc_now(),
+                tokens_estimated=estimated or None,
+                **({"kept_text": ""} if kept else {}),
+                **spent,
+            ):
                 return {"statuses": {agent_id: "failed"}}
             return stopped(**spent)
 

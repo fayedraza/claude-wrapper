@@ -42,6 +42,14 @@ export interface RunAgentView {
   status: AgentStatus | null;
   result: string | null;
   error: string | null;
+  /** Why it is in trouble, in plain words (Story 3.7). Null otherwise. */
+  trouble_reason?: string | null;
+  /** "reported" when Claude reported it, "failure" for a call that stopped early. */
+  trouble_kind?: "reported" | "failure" | null;
+  /** Claude's newest summarized thinking, about 4,000 characters at most. */
+  thinking?: string | null;
+  /** False when the model can't show its thinking (Claude 4.5 and older). */
+  thinking_available?: boolean;
   input_tokens: number | null;
   output_tokens: number | null;
   /** True when the reply ended before Claude reported its output, so the
@@ -236,6 +244,31 @@ async function postStop(path: string): Promise<void> {
  * once the stop is saved; the new statuses arrive through `followRun`. */
 export function stopAgent(runId: string, agentId: string): Promise<void> {
   return postStop(`${encodeURIComponent(runId)}/agents/${encodeURIComponent(agentId)}/stop`);
+}
+
+async function postDecision(path: string, init: RequestInit, fallback: string): Promise<void> {
+  const response = await apiFetch(`${API_BASE_URL}/api/runs/${path}`, { method: "POST", ...init });
+  if (!response.ok) throw new Error(await readErrorMessage(response, `${fallback} (${response.status}).`));
+}
+
+function agentPath(runId: string, agentId: string, action: string): string {
+  return `${encodeURIComponent(runId)}/agents/${encodeURIComponent(agentId)}/${action}`;
+}
+
+/** Push an agent in trouble on (Story 3.7). Empty guidance means "continue".
+ * Fails with the backend's message if it is no longer in trouble. */
+export function pushAgent(runId: string, agentId: string, guidance: string): Promise<void> {
+  return postDecision(
+    agentPath(runId, agentId, "push"),
+    { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ guidance }) },
+    "Pushing failed"
+  );
+}
+
+/** Cancel an agent in trouble, as Stop does (Story 3.7). Fails if it is no
+ * longer in trouble, e.g. because a push got there first. */
+export function cancelAgent(runId: string, agentId: string): Promise<void> {
+  return postDecision(agentPath(runId, agentId, "cancel"), {}, "Cancelling failed");
 }
 
 /** Stop every agent that hasn't finished. */

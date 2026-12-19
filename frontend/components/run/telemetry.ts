@@ -98,6 +98,18 @@ export function agentTelemetry(agent: RunAgentView, now: number): Telemetry {
   return { tokens, time, cancelled };
 }
 
+/** Tokens used and time elapsed as two bare figures, for a stat row (the
+ * trouble drawer, Story 3.7). */
+export function agentStats(agent: RunAgentView, now: number): { tokens: string; time: string } {
+  const atLeast = agent.tokens_estimated ? "at least " : "";
+  const tokens = hasTokens(agent)
+    ? `${atLeast}${((agent.input_tokens ?? 0) + (agent.output_tokens ?? 0)).toLocaleString()}`
+    : NONE_YET;
+  const end = agent.finished_at ? Date.parse(agent.finished_at) : now;
+  const spent = agent.started_at ? seconds(agent.started_at, end) : null;
+  return { tokens, time: spent === null ? NONE_YET : formatDuration(spent) };
+}
+
 /** Whether the run's timer is ticking. */
 export function isRunTiming(run: RunView): boolean {
   return !isRunFinished(run) && run.agents.some((a) => !a.kept_from && a.started_at);

@@ -20,6 +20,8 @@ interface AgentGraphPanelProps {
   /** Called as the panel goes, however it goes, if it had focus: put focus
    * back where it belongs. */
   restoreFocus: () => void;
+  /** Read out politely, e.g. an agent that needs a decision (Story 3.7). */
+  announcement?: string;
 }
 
 /**
@@ -28,7 +30,7 @@ interface AgentGraphPanelProps {
  * stays inside, and Escape closes it. Drawn over the whole page, which is
  * made inert and unscrollable meanwhile. Follows the run live.
  */
-export default function AgentGraphPanel({ agent, onClose, restoreFocus }: AgentGraphPanelProps) {
+export default function AgentGraphPanel({ agent, onClose, restoreFocus, announcement = "" }: AgentGraphPanelProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
@@ -129,6 +131,9 @@ export default function AgentGraphPanel({ agent, onClose, restoreFocus }: AgentG
             }}
           />
         </div>
+        <p aria-live="polite" className="sr-only">
+          {announcement}
+        </p>
       </div>
     </div>,
     document.body

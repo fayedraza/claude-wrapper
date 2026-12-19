@@ -141,6 +141,15 @@ class RunAgentView(BaseModel):
     status: AgentStatus | None = None
     result: str | None = None
     error: str | None = None
+    # Why it is in trouble, in plain words (Story 3.7). None otherwise.
+    trouble_reason: str | None = None
+    # "reported" when Claude reported it, "failure" for a recoverable failure.
+    trouble_kind: Literal["reported", "failure"] | None = None
+    # Claude's newest summarized thinking, at most about 4,000 characters
+    # (Story 3.7). Never saved in run files.
+    thinking: str | None = None
+    # False when the model can't show its thinking (Claude 4.5 and older).
+    thinking_available: bool = True
     input_tokens: int | None = None
     output_tokens: int | None = None
     # The reply ended before Claude reported its output, so the count above

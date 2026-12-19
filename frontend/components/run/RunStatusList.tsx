@@ -21,6 +21,7 @@ import SavePanel from "./SavePanel";
 import TaskTypeLabel from "./TaskTypeLabel";
 import { agentTelemetry, isRunTiming, isTiming, runTelemetry, useNow } from "./telemetry";
 import TelemetryLine from "./TelemetryLine";
+import TroubleDrawer from "./TroubleDrawer";
 import { useRun } from "./useRun";
 import StatusChip, { STATUS_STYLES, type RowStatus } from "./StatusChip";
 
@@ -60,7 +61,7 @@ function summaryLine(agent: RunAgentView): string {
     case "waiting_input":
       return `Waiting for your answer: ${agent.responsibility}`;
     case "trouble":
-      return `Needs your decision: ${agent.responsibility}`;
+      return `Needs your decision: ${agent.trouble_reason || agent.responsibility}`;
     default:
       return `Working on: ${agent.responsibility}`;
   }
@@ -128,15 +129,22 @@ interface RunAgentRowProps {
    * the button to return focus to. Without it, the row is the canvas's
    * detail panel and shows the agent's context itself. */
   onViewGraph?: (button: HTMLButtonElement) => void;
+  /** Open the decision drawer for this agent in trouble (Story 3.7), given
+   * the button to return focus to. */
+  onDecide?: (button: HTMLButtonElement) => void;
 }
 
-function RunAgentRow({ runId, agent, onViewGraph }: RunAgentRowProps) {
+// `key-task-list.html`: a live card that needs a decision gets a soft ring.
+const TROUBLE_RING = "shadow-[0_2px_8px_rgba(0,0,0,.05),0_0_0_2px_rgba(255,140,66,.30)]";
+
+function RunAgentRow({ runId, agent, onViewGraph, onDecide }: RunAgentRowProps) {
   const [resultOpen, setResultOpen] = useState(false);
   // Always open on the canvas, which is where its details are shown.
   const [detailsOpen, setDetailsOpen] = useState(!onViewGraph);
   const id = useId();
   const status: RowStatus = agent.status ?? "planned";
   const planned = agent.status === null;
+  const inTrouble = agent.status === "trouble";
   const stopped = agent.status === "failed" || agent.status === "cancelled";
   const summary = summaryLine(agent);
   const meta = agentMeta(agent);
@@ -152,7 +160,9 @@ function RunAgentRow({ runId, agent, onViewGraph }: RunAgentRowProps) {
       className={
         planned
           ? "flex gap-space-4 rounded-[18px] border-[1.5px] border-dashed border-[#D9D2C0] bg-surface px-space-5 py-space-4 dark:border-white/15 dark:bg-surface-dark"
-          : "flex gap-space-4 rounded-[18px] border border-[#EFE7DA] bg-surface px-space-5 py-space-4 shadow-[0_2px_8px_rgba(0,0,0,.05)] dark:border-white/10 dark:bg-surface-dark"
+          : `flex gap-space-4 rounded-[18px] border border-[#EFE7DA] bg-surface px-space-5 py-space-4 dark:border-white/10 dark:bg-surface-dark ${
+              inTrouble ? TROUBLE_RING : "shadow-[0_2px_8px_rgba(0,0,0,.05)]"
+            }`
       }
     >
       <span aria-hidden className={`w-[6px] flex-shrink-0 self-stretch rounded-full ${STATUS_STYLES[status].rail}`} />
@@ -177,6 +187,16 @@ function RunAgentRow({ runId, agent, onViewGraph }: RunAgentRowProps) {
             )}
           </div>
           <div className="flex flex-shrink-0 gap-space-2">
+            {inTrouble && onDecide && (
+              <button
+                type="button"
+                aria-label={`Decide on ${agent.agent_id}`}
+                onClick={(event) => onDecide(event.currentTarget)}
+                className="rounded-sm border border-status-trouble/60 bg-status-trouble/10 px-space-3 py-[5px] text-label font-semibold text-[#B8571D] focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 dark:border-status-trouble-dark/60 dark:text-status-trouble-dark"
+              >
+                Decide
+              </button>
+            )}
             {agent.result && (
               <button
                 type="button"
@@ -231,7 +251,7 @@ function RunAgentRow({ runId, agent, onViewGraph }: RunAgentRowProps) {
           className={`mt-space-1 text-small ${
             agent.status === "failed"
               ? "break-words text-status-failed dark:text-status-failed-dark"
-              : `text-text2 dark:text-text2-dark ${stopped ? "break-words" : "truncate"}`
+              : `text-text2 dark:text-text2-dark ${stopped ? "break-words" : inTrouble ? "line-clamp-2 break-words" : "truncate"}`
           }`}
         >
           {summary}
@@ -328,7 +348,49 @@ export default function RunStatusList({ runId, mode, onModeChange, focusOnOpen =
   // for good, so it never comes back by itself later.
   if (graphAgentId !== null && !graphAgent) setGraphAgentId(null);
   const closeGraph = useCallback(() => setGraphAgentId(null), []);
+
+  // Story 3.7: the agent whose trouble drawer is open, and the button that
+  // opened it (none when it opened by itself). One drawer at a time.
+  const [troubleAgentId, setTroubleAgentId] = useState<string | null>(null);
+  const [troubleOpener, setTroubleOpener] = useState<HTMLButtonElement | null>(null);
+  const statusRef = useRef<HTMLParagraphElement>(null);
+  const troubleAgent = run?.agents.find((agent) => agent.agent_id === troubleAgentId && agent.status === "trouble");
+  // No longer in trouble (pushed, cancelled, stopped) or gone: it closes.
+  if (troubleAgentId !== null && !troubleAgent) setTroubleAgentId(null);
+  // Which agents were in trouble at the last update, so the drawer opens
+  // by itself only as an agent enters trouble, and only when no other
+  // panel is open. Otherwise the row shows its ring and Decide.
+  const [knownTrouble, setKnownTrouble] = useState<string>("");
+  // Said out loud when an agent enters trouble but its drawer can't open.
+  const [announcement, setAnnouncement] = useState("");
+  // Guidance typed per agent, kept across closing and reopening Decide.
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const inTroubleNow = run ? run.agents.filter((a) => a.status === "trouble").map((a) => a.agent_id) : [];
+  const troubleKey = inTroubleNow.join("\n");
+  if (troubleKey !== knownTrouble) {
+    const before = new Set(knownTrouble ? knownTrouble.split("\n") : []);
+    setKnownTrouble(troubleKey);
+    const entered = inTroubleNow.filter((agentId) => !before.has(agentId));
+    let waiting = entered;
+    if (entered.length > 0 && troubleAgentId === null && graphAgentId === null) {
+      setTroubleOpener(null);
+      setTroubleAgentId(entered[0]);
+      waiting = entered.slice(1);
+    }
+    if (waiting.length > 0) {
+      setAnnouncement(`${waiting.join(", ")} ${waiting.length === 1 ? "needs" : "need"} your decision.`);
+    }
+  }
+  const closeTrouble = useCallback(() => setTroubleAgentId(null), []);
+  const decided = useCallback((agentId: string, kind: "push" | "cancel") => {
+    setTroubleAgentId(null);
+    if (kind === "push") setDrafts((all) => ({ ...all, [agentId]: "" }));
+  }, []);
   const listButtonRef = useRef<HTMLButtonElement>(null);
+  const restoreTroubleFocus = useCallback(() => {
+    const target = troubleOpener?.isConnected ? troubleOpener : (statusRef.current ?? headingRef.current);
+    target?.focus({ preventScroll: true });
+  }, [troubleOpener]);
   const restoreGraphFocus = useCallback(() => {
     const opener = graphOpenerRef.current;
     const target = opener?.isConnected ? opener : (listButtonRef.current ?? headingRef.current);
@@ -337,7 +399,6 @@ export default function RunStatusList({ runId, mode, onModeChange, focusOnOpen =
 
   const finished = run !== null && isRunFinished(run);
   const stop = useStop(() => stopRun(runId));
-  const statusRef = useRef<HTMLParagraphElement>(null);
   const now = useNow(run !== null && isRunTiming(run));
   const totals = run ? runTelemetry(run, now) : null;
   const counts = run
@@ -510,6 +571,10 @@ export default function RunStatusList({ runId, mode, onModeChange, focusOnOpen =
                     graphOpenerRef.current = button;
                     setGraphAgentId(agent.agent_id);
                   }}
+                  onDecide={(button) => {
+                    setTroubleOpener(button);
+                    setTroubleAgentId(agent.agent_id);
+                  }}
                 />
               ))}
             </ul>
@@ -540,12 +605,40 @@ export default function RunStatusList({ runId, mode, onModeChange, focusOnOpen =
           </div>
           {selected && (
             <ul aria-label="Selected agent" className="mx-auto w-full max-w-2xl">
-              <RunAgentRow key={selected.agent_id} runId={runId} agent={selected} />
+              <RunAgentRow
+                key={selected.agent_id}
+                runId={runId}
+                agent={selected}
+                onDecide={(button) => {
+                  setTroubleOpener(button);
+                  setTroubleAgentId(selected.agent_id);
+                }}
+              />
             </ul>
           )}
         </>
       )}
-      {graphAgent && <AgentGraphPanel agent={graphAgent} onClose={closeGraph} restoreFocus={restoreGraphFocus} />}
+      {graphAgent && (
+        <AgentGraphPanel
+          agent={graphAgent}
+          onClose={closeGraph}
+          restoreFocus={restoreGraphFocus}
+          announcement={announcement}
+        />
+      )}
+      {troubleAgent && !graphAgent && (
+        <TroubleDrawer
+          key={troubleAgent.agent_id}
+          runId={runId}
+          agent={troubleAgent}
+          onClose={closeTrouble}
+          restoreFocus={restoreTroubleFocus}
+          guidance={drafts[troubleAgent.agent_id] ?? ""}
+          onGuidanceChange={(text) => setDrafts((all) => ({ ...all, [troubleAgent.agent_id]: text }))}
+          onDecided={(kind) => decided(troubleAgent.agent_id, kind)}
+          announcement={announcement}
+        />
+      )}
     </section>
   );
 }

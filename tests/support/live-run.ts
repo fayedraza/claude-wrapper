@@ -33,7 +33,7 @@ export const contextNodes = [
   { node_id: 'code', topic: 'Auth module', source: 'codebase_file', source_ref: 'backend/auth.py', neighbors: [], required: true, status: null, telemetry: null, live_stream: null, checkpoint_ref: null },
 ];
 
-export type Status = 'waiting_input' | 'executing' | 'completed' | 'failed' | 'cancelled' | null;
+export type Status = 'waiting_input' | 'executing' | 'trouble' | 'completed' | 'failed' | 'cancelled' | null;
 
 export function view(statuses: Record<string, Status>, runStatus: string, extra: Record<string, Partial<Record<string, unknown>>> = {}) {
   return {

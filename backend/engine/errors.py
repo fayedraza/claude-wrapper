@@ -28,3 +28,7 @@ class RunNotSaveableError(RuntimeError):
 
 class SaveFailedError(RuntimeError):
     """The saved run's files could not be written."""
+
+
+class AgentNotInTroubleError(RuntimeError):
+    """A push or cancel for an agent that isn't (any more) in trouble."""
