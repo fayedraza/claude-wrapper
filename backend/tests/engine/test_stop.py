@@ -63,6 +63,13 @@ class FakeClaude:
         # The model's own maximum, if lower than what is asked for.
         self.token_limit: int | None = None
         self.max_tokens: list[int] = []
+        # Story 3.7: each call's request body; the replies each agent gives,
+        # one per call, in order; thinking streamed before the text; and
+        # whether the model refuses the thinking setting.
+        self.bodies: list[dict] = []
+        self.script: dict[str, list[str]] = {}
+        self.thinking = ""
+        self.no_thinking = False
         self.called: list[str] = []
         self.disconnected: list[str] = []
         self.release = threading.Event()
@@ -91,6 +98,7 @@ class FakeClaude:
                 body = self.rfile.read(int(self.headers["content-length"])).decode()
                 agent_id = re.search(r"Your agent id: ([\w-]+)", body).group(1)
                 outer.called.append(agent_id)
+                outer.bodies.append(json.loads(body))
                 _changed()
                 try:
                     self._reply(agent_id, body)
@@ -98,9 +106,21 @@ class FakeClaude:
                     # Hung up while the server was still writing.
                     self._hung_up(agent_id)
 
+            def _refuse(self, message: str) -> None:
+                refusal = json.dumps(
+                    {"type": "error", "error": {"type": "invalid_request_error", "message": message}}
+                ).encode()
+                self.send_response(400)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(refusal)))
+                self.end_headers()
+                self.wfile.write(refusal)
+
             def _reply(self, agent_id: str, body: str) -> None:
                 wanted = json.loads(body)["max_tokens"]
                 outer.max_tokens.append(wanted)
+                if outer.no_thinking and "thinking" in json.loads(body):
+                    return self._refuse("thinking.type: adaptive thinking is not supported on this model")
                 if outer.token_limit is not None and wanted > outer.token_limit:
                     message = (
                         f"max_tokens: {wanted} > {outer.token_limit}, which is the maximum allowed number of "
@@ -128,10 +148,25 @@ class FakeClaude:
                 message = {"id": "m", "type": "message", "role": "assistant", "model": "m", "content": [],
                            "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 500, "output_tokens": 1}}
                 self._event("message_start", message=message)
-                self._event("content_block_start", index=0, content_block={"type": "text", "text": ""})
+                index = 0
+                if outer.thinking:
+                    self._event("content_block_start", index=0, content_block={"type": "thinking", "thinking": "", "signature": ""})
+                    self._event("content_block_delta", index=0, delta={"type": "thinking_delta", "thinking": outer.thinking})
+                    self._event("content_block_delta", index=0, delta={"type": "signature_delta", "signature": "s"})
+                    self._event("content_block_stop", index=0)
+                    index = 1
+                self._event("content_block_start", index=index, content_block={"type": "text", "text": ""})
 
                 def text(value: str) -> None:
-                    self._event("content_block_delta", index=0, delta={"type": "text_delta", "text": value})
+                    self._event("content_block_delta", index=index, delta={"type": "text_delta", "text": value})
+
+                script = outer.script.get(agent_id)
+                if script:
+                    text(script.pop(0))
+                    self._event("content_block_stop", index=index)
+                    self._event("message_delta", delta={"stop_reason": "end_turn"}, usage={"output_tokens": 40})
+                    self._event("message_stop")
+                    return
 
                 if broken:
                     text("half an ans")
@@ -149,7 +184,7 @@ class FakeClaude:
                     if self._hold(agent_id):
                         return
                 text(f"{agent_id} done")
-                self._event("content_block_stop", index=0)
+                self._event("content_block_stop", index=index)
                 self._event("message_delta", delta={"stop_reason": "end_turn"}, usage={"output_tokens": 40})
                 self._event("message_stop")
 
@@ -568,36 +603,49 @@ def test_reconciling_never_overwrites_a_stop_and_the_run_agrees(fake_redis, proj
     assert dispatch._final_statuses("r", bp, mirror, {"a": "completed"}) == ["cancelled"]
 
 
+def _in_trouble(fake_redis, run_id: str, agent_id: str = "a") -> Callable[[], bool]:
+    return lambda: _agents(fake_redis, run_id)[agent_id].status == "trouble"
+
+
 @pytest.mark.parametrize(
     ("how", "message"),
     [
         ("ended", "Claude's reply ended before it was complete."),
         ("empty", "Claude's reply ended before it was complete."),
-        ("dropped", "The connection to Claude dropped before the reply finished."),
-        ("overloaded", "Claude returned an error: Overloaded"),
+        ("dropped", "Connection to Claude dropped before the reply finished."),
     ],
 )
-def test_an_incomplete_reply_fails_the_agent_with_a_clear_reason(
-    fake_redis, claude, start, project_root, how, message
-) -> None:
+def test_a_recoverable_failure_puts_the_agent_in_trouble(fake_redis, claude, start, project_root, how, message) -> None:
+    """Story 3.7: the agent waits for a decision; its dependent waits too."""
     claude.broken = {"a": how}
+    run_id = start(agent("a", project_root, parent_id=None), agent("b", project_root, depends_on=["a"]))
+    _until(_in_trouble(fake_redis, run_id))
+
+    agents = _agents(fake_redis, run_id)
+    assert (agents["a"].trouble_reason, agents["a"].result, agents["a"].error) == (message, None, None)
+    assert agents["b"].status is None
+    assert get_run(fake_redis, run_id).status == "executing"
+    assert claude.called == ["a"]
+
+
+def test_an_error_from_claude_still_fails_the_agent(fake_redis, claude, start, project_root) -> None:
+    claude.broken = {"a": "overloaded"}
     run_id = start(agent("a", project_root, parent_id=None), agent("b", project_root, depends_on=["a"]))
     _until(_finished(fake_redis, run_id))
 
     agents = _agents(fake_redis, run_id)
-    assert (agents["a"].status, agents["a"].error, agents["a"].result) == ("failed", message, None)
-    assert claude.called == ["a"]
+    assert (agents["a"].status, agents["a"].error, agents["a"].result) == ("failed", "Claude returned an error: Overloaded", None)
+    assert agents["b"].status == "cancelled"
 
 
-def test_a_call_that_takes_too_long_fails(fake_redis, claude, start, project_root, monkeypatch) -> None:
+def test_a_call_that_takes_too_long_puts_the_agent_in_trouble(fake_redis, claude, start, project_root, monkeypatch) -> None:
     monkeypatch.setattr(agent_call, "REQUEST_TIMEOUT_SECONDS", 0.2)
     claude.held = {"a"}
     run_id = start(agent("a", project_root, parent_id=None))
-    _until(_finished(fake_redis, run_id))
+    _until(_in_trouble(fake_redis, run_id))
 
     view = _agents(fake_redis, run_id)["a"]
-    assert view.status == "failed"
-    assert view.error.startswith("Claude did not finish within")
+    assert view.trouble_reason.startswith("Claude did not finish within")
     assert view.input_tokens == 500
     assert view.output_tokens >= len(PARTIAL.strip()) // 4
     assert view.tokens_estimated is True
@@ -616,22 +664,22 @@ def test_a_restart_before_the_final_write_keeps_a_stopped_run_cancelled(fake_red
     assert run.finished_at is not None
 
 
-def test_a_reply_cut_off_at_the_limit_still_shows_its_tokens(fake_redis, claude, start, project_root) -> None:
+def test_a_reply_cut_off_at_the_limit_is_trouble_with_its_tokens(fake_redis, claude, start, project_root) -> None:
     claude.broken = {"a": "cut off"}
     run_id = start(agent("a", project_root, parent_id=None))
-    _until(_finished(fake_redis, run_id))
+    _until(_in_trouble(fake_redis, run_id))
 
     view = _agents(fake_redis, run_id)["a"]
-    assert (view.status, view.result) == ("failed", None)
-    assert view.error == f"The reply was cut off at the token limit ({agent_call.MAX_TOKENS} tokens)."
+    assert view.result is None
+    assert view.trouble_reason == f"The reply was cut off at the token limit ({agent_call.MAX_TOKENS} tokens)."
     assert (view.input_tokens, view.output_tokens, view.tokens_estimated) == (500, 900, False)
 
 
-@pytest.mark.parametrize("how", ["dropped", "overloaded", "ended"])
-def test_a_broken_reply_shows_the_tokens_known_so_far(fake_redis, claude, start, project_root, how) -> None:
+@pytest.mark.parametrize(("how", "status"), [("dropped", "trouble"), ("overloaded", "failed"), ("ended", "trouble")])
+def test_a_broken_reply_shows_the_tokens_known_so_far(fake_redis, claude, start, project_root, how, status) -> None:
     claude.broken = {"a": how}
     run_id = start(agent("a", project_root, parent_id=None))
-    _until(_finished(fake_redis, run_id))
+    _until(lambda: _agents(fake_redis, run_id)["a"].status == status)
 
     view = _agents(fake_redis, run_id)["a"]
     assert (view.input_tokens, view.tokens_estimated) == (500, True)

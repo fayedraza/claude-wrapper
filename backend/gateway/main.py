@@ -38,7 +38,7 @@ from fastapi import Depends, FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from langgraph.checkpoint.base import BaseCheckpointSaver
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from brain.claude_model import ResolvedModel, model_rejection_message, resolve_model_with_source
 from brain.meta_planner.decompose import (
@@ -73,7 +73,7 @@ from brain.settings_router.models import (
 from brain.settings_router.router import SettingsPathError, classify_request
 from brain.settings_router.summary import get_current_configuration
 from engine.agent_call import AgentClientFactory
-from engine.errors import PlanNotFoundError, RunCorruptError, RunNotFoundError, RunNotResumableError, RunNotSaveableError, SaveFailedError, StoreUnavailableError
+from engine.errors import AgentNotInTroubleError, PlanNotFoundError, RunCorruptError, RunNotFoundError, RunNotResumableError, RunNotSaveableError, SaveFailedError, StoreUnavailableError
 from engine.models import (
     PlannedBlueprint,
     ResumePreview,
@@ -92,7 +92,7 @@ from engine.resume import agents_to_run, plan_resume, preview_resume
 from engine.saved_runs import import_if_missing, preview_save, save_run
 from engine.runs import Launcher, get_run, launch_in_thread, list_all_runs, start_run
 from engine.mirror import CHECKPOINT_TTL_SECONDS
-from engine.stop import stop_agent, stop_run
+from engine.stop import push_agent, stop_agent, stop_run
 from engine.stream import RunSubscription, stream_run
 from engine.store import STORE_UNAVAILABLE_MESSAGE, redis_call
 from gateway.errors import ErrorEnvelope
@@ -352,6 +352,14 @@ async def handle_run_not_resumable(request: Request, exc: RunNotResumableError) 
     )
 
 
+@app.exception_handler(AgentNotInTroubleError)
+async def handle_not_in_trouble(request: Request, exc: AgentNotInTroubleError) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content=ErrorEnvelope(error_code="runs.not_in_trouble", message=str(exc)).model_dump(),
+    )
+
+
 @app.exception_handler(RunNotFoundError)
 async def handle_run_not_found(request: Request, exc: RunNotFoundError) -> JSONResponse:
     return JSONResponse(
@@ -576,6 +584,27 @@ def stop_run_agent(run_id: str, agent_id: str, redis_client: redis.Redis = Depen
     """Story 3.6: stop one agent now and cancel everything that depends on
     it. Does nothing to an agent that already finished."""
     return stop_agent(redis_client, run_id, agent_id)
+
+
+class PushRequest(BaseModel):
+    # Empty means "continue".
+    guidance: str = Field(default="", max_length=10_000)
+
+
+@app.post("/api/runs/{run_id}/agents/{agent_id}/push", response_model=RunView)
+def push_run_agent(
+    run_id: str, agent_id: str, payload: PushRequest, redis_client: redis.Redis = Depends(get_redis)
+) -> RunView:
+    """Story 3.7: push an agent in trouble on with optional guidance. It
+    continues from the text it had written. 409 if it isn't in trouble."""
+    return push_agent(redis_client, run_id, agent_id, payload.guidance)
+
+
+@app.post("/api/runs/{run_id}/agents/{agent_id}/cancel", response_model=RunView)
+def cancel_run_agent(run_id: str, agent_id: str, redis_client: redis.Redis = Depends(get_redis)) -> RunView:
+    """Story 3.7: cancel an agent in trouble, as Stop does, cancelling what
+    depends on it. 409 if it isn't in trouble (a push got there first)."""
+    return stop_agent(redis_client, run_id, agent_id, only_in_trouble=True)
 
 
 @app.post("/api/runs/{run_id}/stop", response_model=RunView)

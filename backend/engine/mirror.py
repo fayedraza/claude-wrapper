@@ -9,8 +9,9 @@ reads only these (never checkpoint blobs):
 - `node:<run_id>:<agent_id>`: status, result, error, token usage (and,
   while it streams, `live_input_tokens`/`live_output_tokens`, Story 3.5),
   timestamps, and the context nodes it reported entering (`current_node`,
-  `entered_nodes`, Story 3.4). Absent until the agent is first touched
-  ("planned").
+  `entered_nodes`, Story 3.4), and for trouble (Story 3.7) its reason,
+  the text it had written so far (`kept_text`, never shown as a result), and
+  its newest thinking. Absent until the agent is first touched ("planned").
 
 Runs are kept for good, so these keys never expire. Each write is also
 announced on the run's channel, which live streams follow (Story 3.2).
@@ -118,6 +119,9 @@ def _tokens(node: dict[str, str]) -> tuple[int | None, int | None, bool]:
     what it had used so far while streaming (output a lower bound). Work
     that was stopped counts only as cancelled tokens, never here."""
     live_in, live_out = _optional_int(node.get("live_input_tokens")), _optional_int(node.get("live_output_tokens"))
+    if node.get("status") == "trouble":
+        # Every call so far, summed when it went into trouble (Story 3.7).
+        return live_in, live_out, node.get("tokens_estimated") == "True"
     if node.get("status") == "cancelled":
         return _optional_int(node.get("input_tokens")), _optional_int(node.get("output_tokens")), False
     if "input_tokens" not in node and "output_tokens" not in node:
@@ -338,17 +342,25 @@ class Mirror:
         self._write(run_id, node_key(run_id, agent_id), fields)
 
     def transitions(
-        self, run_id: str, changes: dict[str, dict[str, Any]], *, only_if_open: str | None = None
+        self,
+        run_id: str,
+        changes: dict[str, dict[str, Any]],
+        *,
+        only_if_open: str | None = None,
+        only_if_status: str | None = None,
     ) -> list[str]:
         """Write to several agents in one transaction, skipping any that
         already have a terminal status, and return the ones written. With
-        `only_if_open`, write nothing at all if that agent is terminal.
+        `only_if_open`, write nothing at all if that agent is terminal, or,
+        with `only_if_status` too, if it doesn't have that status.
 
         A compare-and-set (WATCH/MULTI), so of a stop and a finish at the
         same moment exactly one wins. Each call leaves its own `write_id`:
         if the connection drops after Redis applied the write, redis-py
         reports a conflict, and the retry must recognise its own write
         instead of taking it for someone else's."""
+        if only_if_status is not None and only_if_open is None:
+            raise ValueError("only_if_status needs only_if_open")
         keys = {agent_id: node_key(run_id, agent_id) for agent_id in changes}
         write_id = uuid.uuid4().hex
         with redis_call():
@@ -362,6 +374,9 @@ class Mirror:
                             break
                         written = [a for a, key in keys.items() if pipe.hget(key, "status") not in TERMINAL_STATUSES]
                         if not written or (only_if_open is not None and only_if_open not in written):
+                            pipe.unwatch()
+                            return []
+                        if only_if_status is not None and pipe.hget(keys[only_if_open], "status") != only_if_status:
                             pipe.unwatch()
                             return []
                         pipe.multi()
@@ -401,7 +416,10 @@ class Mirror:
                         new_status = "cancelled" if current is None else "failed"
                         pipe.multi()
                         pipe.hset(
-                            key, mapping=_encode({"status": new_status, "error": message, "finished_at": utc_now()})
+                            key,
+                            mapping=_encode(
+                                {"status": new_status, "error": message, "finished_at": utc_now(), "kept_text": ""}
+                            ),
                         )
                         pipe.persist(key)
                         pipe.execute()
@@ -438,6 +456,10 @@ class Mirror:
                     status=node.get("status"),
                     result=node.get("result"),
                     error=node.get("error"),
+                    trouble_reason=(node.get("trouble_reason") or None) if node.get("status") == "trouble" else None,
+                    trouble_kind=(node.get("trouble_kind") or None) if node.get("status") == "trouble" else None,
+                    thinking=node.get("thinking") or None,
+                    thinking_available=node.get("thinking_available") != "False",
                     input_tokens=input_tokens,
                     output_tokens=output_tokens,
                     cancelled_input_tokens=_optional_int(node.get("cancelled_input_tokens")),

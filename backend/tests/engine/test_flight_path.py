@@ -19,11 +19,12 @@ from engine.mirror import Mirror
 from engine.models import MAX_ENTERED_NODES
 from engine.plan_store import save_plan
 from engine.resume import plan_resume
-from engine.runs import get_run, start_run
+from engine.runs import get_run, launch_in_thread, start_run
 from engine.saved_runs import import_if_missing, save_run
+from engine.stop import stop_agent
 from tests.conftest import FakeRedis
 
-from .conftest import agent, agent_client_factory, blueprint, node
+from .conftest import agent, agent_client_factory, blueprint, node, wait_until
 
 # --- the marker parser ------------------------------------------------------
 
@@ -128,7 +129,7 @@ def test_an_agent_without_context_gets_no_node_list(project_root: Path) -> None:
 # --- the engine ---------------------------------------------------------------
 
 
-def _start(fake_redis, client, project_root: Path, agents) -> str:
+def _start(fake_redis, client, project_root: Path, agents, launch=lambda task: task()) -> str:
     bp = blueprint(agents)
     decisions = [
         PreflightDecision(agent_id=i.agent_id, node_id=i.node_id, approved=True)
@@ -143,7 +144,7 @@ def _start(fake_redis, client, project_root: Path, agents) -> str:
         model=ResolvedModel("m", "test"),
         make_client=agent_client_factory(client),
         checkpointer=InMemorySaver(),
-        launch=lambda task: task(),
+        launch=launch,
     )
 
 
@@ -206,13 +207,15 @@ def test_no_markers_means_no_record(fake_redis, fake_agent_client, project_root)
     assert (a.flight_path, a.entered_nodes, a.current_node) == (["n1", "n2", "n3"], [], None)
 
 
-def test_a_failed_agent_keeps_where_it_was(fake_redis, fake_agent_client, project_root) -> None:
+def test_an_agent_in_trouble_keeps_where_it_was(fake_redis, fake_agent_client, project_root) -> None:
     fake_agent_client.behaviors["a"] = lambda _kw: "@@node: n1\n@@node: n2\n"  # nothing but markers: no text
 
-    run_id = _start(fake_redis, fake_agent_client, project_root, [_path_agent("a", project_root, parent_id=None)])
+    run_id = _start(
+        fake_redis, fake_agent_client, project_root, [_path_agent("a", project_root, parent_id=None)], launch=launch_in_thread
+    )
+    wait_until(lambda: _agents(fake_redis, run_id)["a"].status == "trouble")
 
     a = _agents(fake_redis, run_id)["a"]
-    assert a.status == "failed"
     assert (a.current_node, [e.node_id for e in a.entered_nodes]) == ("n2", ["n1", "n2"])
 
 
@@ -284,13 +287,17 @@ def test_a_kept_agent_carries_its_record_into_a_resumed_run(fake_redis, fake_age
 
 def test_the_record_is_saved_in_run_json_and_read_back(fake_redis, fake_agent_client, project_root) -> None:
     fake_agent_client.behaviors["a"] = lambda _kw: "@@node: n1\n@@node: n3\nDone."
-    fake_agent_client.behaviors["b"] = lambda _kw: "@@node: n2\n"  # no text, so it fails
+    fake_agent_client.behaviors["b"] = lambda _kw: "@@node: n2\n"  # no text, so trouble; then cancelled
     run_id = _start(
         fake_redis,
         fake_agent_client,
         project_root,
         [_path_agent("a", project_root, parent_id=None), _path_agent("b", project_root, depends_on=["a"])],
+        launch=launch_in_thread,
     )
+    wait_until(lambda: _agents(fake_redis, run_id)["b"].status == "trouble")
+    stop_agent(fake_redis, run_id, "b")
+    wait_until(lambda: get_run(fake_redis, run_id).finished_at is not None)
     original = _agents(fake_redis, run_id)
 
     folder = project_root / save_run(fake_redis, run_id, project_root)
@@ -299,7 +306,7 @@ def test_the_record_is_saved_in_run_json_and_read_back(fake_redis, fake_agent_cl
     by_id = {a["agent_id"]: a for a in saved["agents"]}
     assert [e["node_id"] for e in by_id["a"]["entered_nodes"]] == ["n1", "n3"]
     assert by_id["a"]["flight_path"] == ["n1", "n2", "n3"]
-    assert (by_id["b"]["status"], by_id["b"]["current_node"]) == ("failed", "n2")
+    assert (by_id["b"]["status"], by_id["b"]["current_node"]) == ("cancelled", "n2")
     assert "@@node" not in (folder / "agents/a.md").read_text()
     assert "**Context nodes entered:** n1 → n3" in (folder / "agents/a.md").read_text()
 

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import re
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,7 +26,8 @@ def agent_id_of(kwargs: dict) -> str:
 class FakeAgentClient:
     """`messages.create(**kwargs)` records kwargs, then runs the behavior
     registered for the calling agent: return a string (the reply text), a
-    list of strings (the reply streamed in those pieces), or raise.
+    list of strings (the reply streamed in those pieces), or raise. A push
+    (Story 3.7) is another call, with more messages.
     Unregistered agents reply "<id> done"."""
 
     def __init__(self) -> None:
@@ -59,6 +61,15 @@ class _FakeStream:
     def __init__(self, create: Callable, kwargs: dict) -> None:
         self._create, self._kwargs = create, kwargs
         self._message = None
+        self._sent: list[str] = []
+
+    @property
+    def current_message_snapshot(self):
+        """The reply so far, as when a stream is left early."""
+        message = self._final()
+        return SimpleNamespace(
+            content=[SimpleNamespace(type="text", text="".join(self._sent))], usage=message.usage, stop_reason=None
+        )
 
     async def __aenter__(self) -> "_FakeStream":
         return self
@@ -74,6 +85,7 @@ class _FakeStream:
         message = self._final()
         yield SimpleNamespace(type="message_start", message=SimpleNamespace(usage=message.usage))
         for piece in getattr(message, "pieces", [block.text for block in message.content]):
+            self._sent.append(piece)
             yield SimpleNamespace(type="content_block_delta", delta=SimpleNamespace(type="text_delta", text=piece))
         yield SimpleNamespace(type="content_block_stop")
 
@@ -94,6 +106,31 @@ class _AsyncFake:
 def agent_client_factory(client) -> Callable:
     """A fake client in the form agents use: a factory of async clients."""
     return lambda: _AsyncFake(client)
+
+
+def wait_until(condition: Callable[[], bool], seconds: float = 5.0) -> None:
+    deadline = time.monotonic() + seconds
+    while not condition():
+        if time.monotonic() > deadline:
+            raise AssertionError("timed out waiting")
+        time.sleep(0.01)
+
+
+@pytest.fixture(autouse=True)
+def _wake_waiting_agents():
+    """An agent left in trouble (Story 3.7) waits for good: stop every run
+    still registered, so no thread outlives its test."""
+    yield
+    from engine import stop as stop_module
+    from engine.runs import _run_threads
+
+    with stop_module._controls_lock:
+        controls = list(stop_module._controls.values())
+    for control in controls:
+        for signal in control._signals.values():
+            signal.stop()
+    for thread in list(_run_threads):
+        thread.join(5)
 
 
 @pytest.fixture

@@ -232,3 +232,18 @@ Findings surfaced incidentally during review that are pre-existing or out of sco
 - source_spec: `_bmad-output/implementation-artifacts/spec-3-5-live-telemetry.md`
   summary: Live elapsed timers compute browser `Date.now()` minus the server's `started_at`, so a skewed client clock shows wrong times (negative values are clamped to "0s"); a server-time offset from the SSE stream would correct it.
   evidence: Raised in Story 3.5 review; `frontend/components/run/telemetry.ts` `useNow` + `started_at` subtraction has no offset. The same pattern existed for "done in" durations before, but 3.5 makes it a live, always-visible figure.
+- source_spec: `_bmad-output/implementation-artifacts/spec-3-7-trouble-push-cancel.md`
+  summary: Overloaded (529) and other transient 5xx errors that arrive mid-reply still mark an agent failed for good, losing its partial text; they are the most retryable failures and could become trouble like a dropped connection.
+  evidence: Story 3.7 review; the spec's recoverable list is transport drop, timeout, max_tokens and empty reply only, and test_stop.py asserts ("overloaded", "failed").
+- source_spec: `_bmad-output/implementation-artifacts/spec-3-7-trouble-push-cancel.md`
+  summary: Repeated pushes after a max_tokens cut-off resend an ever-growing kept text and can exceed the context window; the resulting 400 fails the agent and discards all kept work, and a failure after any push likewise discards it.
+  evidence: Story 3.7 review; no size guard before the continuation call in agent_call.py, and the failed path doesn't preserve earlier text.
+- source_spec: `_bmad-output/implementation-artifacts/spec-3-7-trouble-push-cancel.md`
+  summary: Time spent waiting in trouble for the developer counts toward the agent's and run's elapsed time, skewing Story 3.5's expected-vs-actual comparison; consider pausing or showing waiting time separately.
+  evidence: Story 3.7 review; telemetry.ts isTiming keeps ticking for trouble from started_at.
+- source_spec: `_bmad-output/implementation-artifacts/spec-3-7-trouble-push-cancel.md`
+  summary: The "model refuses thinking" retry matches any 400 whose message mentions "thinking"; it is tested only against a fake server, not a real Claude 4.5 model, and could misfire on unrelated thinking errors.
+  evidence: Story 3.7 review of agent_call._about_thinking.
+- source_spec: `_bmad-output/implementation-artifacts/spec-3-7-trouble-push-cancel.md`
+  summary: An agent in trouble waits forever with no "waiting since" indicator and no notification outside the page (title, browser notification), so a user on another tab isn't told.
+  evidence: Story 3.7 review; await_decision has no limit and notification is in-page only.

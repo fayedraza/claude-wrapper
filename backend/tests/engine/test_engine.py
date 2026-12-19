@@ -176,7 +176,11 @@ def test_failed_agent_cancels_dependents_and_others_continue(fake_redis, fake_ag
     )
 
     def boom(kwargs) -> str:
-        raise anthropic.APIConnectionError(request=None)  # type: ignore[arg-type]
+        # Not one pushing on could recover from, so no trouble (Story 3.7).
+        import httpx
+
+        request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+        raise anthropic.PermissionDeniedError("forbidden", response=httpx.Response(403, request=request), body=None)
 
     fake_agent_client.behaviors["a"] = boom
 
@@ -240,7 +244,9 @@ def test_agent_call_is_read_only_with_configured_model(fake_redis, fake_agent_cl
     (call,) = fake_agent_client.calls
     assert call["model"] == "claude-haiku-5-5"
     assert call["max_tokens"] == MAX_TOKENS == 128000
-    assert "tools" not in call and "thinking" not in call
+    assert "tools" not in call
+    # Story 3.7: summarized thinking, so it can be shown live.
+    assert call["thinking"] == {"type": "adaptive", "display": "summarized"}
     assert call["timeout"] == 1800
     assert "read-only" in call["system"]
 
@@ -320,30 +326,6 @@ def test_durable_checkpoint_has_dependency_completed_before_dependent_runs(
     _run(bp, fake_redis, fake_agent_client, project_root, checkpointer=saver)
 
     assert seen == [{"a": "completed"}]
-
-
-def test_truncated_reply_fails_agent_and_cancels_dependent(fake_redis, project_root) -> None:
-    from .conftest import FakeAgentClient, agent_id_of
-
-    client = FakeAgentClient()
-    original = client.messages.create
-
-    def create(**kwargs):
-        if agent_id_of(kwargs) == "a":
-            client.calls.append(kwargs)
-            return _response("half an answ", stop_reason="max_tokens")
-        return original(**kwargs)
-
-    client.messages.create = create
-    bp = blueprint([agent("a", project_root, parent_id=None), agent("b", project_root, depends_on=["a"])])
-
-    _, run = _run(bp, fake_redis, client, project_root)
-
-    agents = _by_id(run)
-    assert agents["a"].status == "failed"
-    assert "The reply was cut off at the token limit" in agents["a"].error
-    assert agents["b"].status == "cancelled"
-    assert client.calls_for("b") == []
 
 
 def test_model_rejected_error_names_model_and_source(fake_redis, fake_agent_client, project_root) -> None:
