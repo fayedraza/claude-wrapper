@@ -1,7 +1,7 @@
 /** Where cards and arrows go. Pure, so it can be checked without a browser. */
 
-export const CARD_WIDTH = 230;
-export const CARD_HEIGHT = 112;
+export const CARD_WIDTH = 250;
+export const CARD_HEIGHT = 144;
 const GAP_X = 36;
 const GAP_Y = 72;
 /** Space kept in a row for an arrow passing through it. */

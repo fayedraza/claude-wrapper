@@ -6,7 +6,8 @@ reads only these (never checkpoint blobs):
 
 - `run:<run_id>`: model (and where it was configured), agent order (with
   each agent's responsibility and `depends_on`), overall status, timestamps.
-- `node:<run_id>:<agent_id>`: status, result, error, token usage,
+- `node:<run_id>:<agent_id>`: status, result, error, token usage (and,
+  while it streams, `live_input_tokens`/`live_output_tokens`, Story 3.5),
   timestamps, and the context nodes it reported entering (`current_node`,
   `entered_nodes`, Story 3.4). Absent until the agent is first touched
   ("planned").
@@ -92,7 +93,16 @@ def _kept_fields(agent: RunAgentView, source_run_id: str) -> dict[str, str]:
 
 
 # What the run hash keeps per agent; the rest is in each agent's node hash.
-_RUN_AGENT_FIELDS = {"agent_id", "responsibility", "task_type", "depends_on", "nodes", "flight_path"}
+_RUN_AGENT_FIELDS = {
+    "agent_id",
+    "responsibility",
+    "task_type",
+    "depends_on",
+    "nodes",
+    "flight_path",
+    "estimated_tokens",
+    "estimated_duration_seconds",
+}
 
 
 def _encode(fields: dict[str, Any]) -> dict[str, str]:
@@ -101,6 +111,26 @@ def _encode(fields: dict[str, Any]) -> dict[str, str]:
 
 def _optional_int(raw: str | None) -> int | None:
     return None if raw is None else int(raw)
+
+
+def _tokens(node: dict[str, str]) -> tuple[int | None, int | None, bool]:
+    """An agent's actual tokens: the final count once written, otherwise
+    what it had used so far while streaming (output a lower bound). Work
+    that was stopped counts only as cancelled tokens, never here."""
+    live_in, live_out = _optional_int(node.get("live_input_tokens")), _optional_int(node.get("live_output_tokens"))
+    if node.get("status") == "cancelled":
+        return _optional_int(node.get("input_tokens")), _optional_int(node.get("output_tokens")), False
+    if "input_tokens" not in node and "output_tokens" not in node:
+        return live_in, live_out, live_in is not None or live_out is not None
+    final_in, final_out = _optional_int(node.get("input_tokens")), _optional_int(node.get("output_tokens"))
+    estimated = node.get("tokens_estimated") == "True"
+    if node.get("status") == "failed":
+        # A partial count never shows less than was already shown live.
+        if live_out is not None and (final_out is None or live_out > final_out):
+            final_out, estimated = live_out, True
+        if live_in is not None and (final_in is None or live_in > final_in):
+            final_in = live_in
+    return final_in, final_out, estimated
 
 
 class Mirror:
@@ -139,7 +169,11 @@ class Mirror:
         """`blueprint` is what runs; `plan` is the full plan it came from,
         kept so the run can be resumed. With a `source`, the run continues
         it, with the `kept` agents already completed. Returns the run to
-        use, which is another one if the source was continued meanwhile."""
+        use, which is another one if the source was continued meanwhile.
+        Each agent that runs keeps its approved estimate (Story 3.5); kept
+        agents spend nothing here, so they have none."""
+        kept = list(kept)
+        kept_ids = {a.agent_id for a in kept}
         agents = [
             {
                 "agent_id": a.node_id,
@@ -148,6 +182,8 @@ class Mirror:
                 "depends_on": list(a.depends_on),
                 "nodes": _used_nodes(a),
                 "flight_path": _planned_path(a),
+                "estimated_tokens": None if a.node_id in kept_ids else a.estimated_tokens,
+                "estimated_duration_seconds": None if a.node_id in kept_ids else a.estimated_duration_seconds,
             }
             for a in blueprint.agents
         ]
@@ -388,6 +424,7 @@ class Mirror:
                     pipe.hgetall(node_key(run_id, agent["agent_id"]))
                 pipe.exists(f"plan:{run['plan_id']}")
                 *nodes, plan_stored = pipe.execute()
+            tokens = [_tokens(node) for node in nodes]
             views = [
                 RunAgentView(
                     agent_id=agent["agent_id"],
@@ -401,17 +438,21 @@ class Mirror:
                     status=node.get("status"),
                     result=node.get("result"),
                     error=node.get("error"),
-                    input_tokens=_optional_int(node.get("input_tokens")),
-                    output_tokens=_optional_int(node.get("output_tokens")),
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
                     cancelled_input_tokens=_optional_int(node.get("cancelled_input_tokens")),
                     cancelled_output_tokens=_optional_int(node.get("cancelled_output_tokens")),
                     kept_from=node.get("kept_from"),
                     file_fingerprints=json.loads(node["file_fingerprints"]) if "file_fingerprints" in node else None,
-                    tokens_estimated=node.get("tokens_estimated") == "True",
+                    tokens_estimated=tokens_estimated,
                     started_at=node.get("started_at"),
                     finished_at=node.get("finished_at"),
+                    estimated_tokens=agent.get("estimated_tokens"),
+                    estimated_duration_seconds=agent.get("estimated_duration_seconds"),
                 )
-                for agent, node in zip(agents, nodes, strict=True)
+                for agent, node, (input_tokens, output_tokens, tokens_estimated) in zip(
+                    agents, nodes, tokens, strict=True
+                )
             ]
             unfinished = run["status"] in TERMINAL_STATUSES and any(v.status != "completed" for v in views)
             has_plan = "plan" in run or bool(plan_stored)

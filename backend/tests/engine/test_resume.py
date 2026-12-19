@@ -116,6 +116,12 @@ def test_resume_keeps_finished_agents_and_runs_the_rest(
     assert (agents["a"].result, agents["a"].kept_from, agents["a"].input_tokens) == ("a done", unfinished, None)
     assert [n.source_ref for n in agents["a"].nodes] == ["a.py", "gone.py"]
     assert agents["b"].kept_from is None
+    # Story 3.5: only agents that run carry an estimate.
+    assert agents["a"].estimated_tokens is agents["d"].estimated_tokens is None
+    assert agents["a"].estimated_duration_seconds is None
+    running = {a.node_id: a for a in plan.agents}
+    assert agents["b"].estimated_tokens == running["b"].estimated_tokens
+    assert agents["c"].estimated_duration_seconds == running["c"].estimated_duration_seconds
     # The old run only gains a link.
     after = get_run(fake_redis, unfinished)
     assert after == before.model_copy(update={"resumed_by": new_id, "can_resume": False})

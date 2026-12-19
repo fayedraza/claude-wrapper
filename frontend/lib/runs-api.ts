@@ -55,6 +55,11 @@ export interface RunAgentView {
   kept_from?: string | null;
   started_at: string | null;
   finished_at: string | null;
+  /** The approved estimate it ran with (Story 3.5). It covers planned
+   * context, i.e. input, only. Null for kept agents; missing for runs from
+   * before Story 3.5. */
+  estimated_tokens?: number | null;
+  estimated_duration_seconds?: number | null;
 }
 
 export interface RunView {

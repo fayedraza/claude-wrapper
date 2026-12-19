@@ -72,6 +72,7 @@ class _FakeStream:
 
     async def __aiter__(self):
         message = self._final()
+        yield SimpleNamespace(type="message_start", message=SimpleNamespace(usage=message.usage))
         for piece in getattr(message, "pieces", [block.text for block in message.content]):
             yield SimpleNamespace(type="content_block_delta", delta=SimpleNamespace(type="text_delta", text=piece))
         yield SimpleNamespace(type="content_block_stop")

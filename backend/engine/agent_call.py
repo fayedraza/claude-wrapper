@@ -360,12 +360,15 @@ def call_agent(
     project_root: Path,
     stop: StopSignal | None = None,
     on_node: Callable[[str], None] | None = None,
+    on_usage: Callable[[int, int], None] | None = None,
 ) -> AgentOutcome:
     """Make the agent's single Claude call. Raises `AgentStopped` when `stop`
     is triggered, and `AgentCallError` with a readable message on any
     failure, including a reply cut off at the token limit (so dependents
     never build on half an answer). `on_node` is called, as the reply
-    streams in, with each context node the agent reports entering."""
+    streams in, with each context node the agent reports entering, and
+    `on_usage` with the tokens used so far (input, then output as a lower
+    bound) after each piece of the reply (Story 3.5)."""
     request = {
         "model": model.model,
         "max_tokens": MAX_TOKENS,
@@ -380,12 +383,14 @@ def call_agent(
     def markers() -> NodeMarkers:
         return NodeMarkers(known, on_node or (lambda _node_id: None), agent.node_id)
 
+    usage = on_usage or (lambda _input, _output: None)
+
     def failed(message: str) -> AgentCallError:
         return AgentCallError(message, spent.input_tokens, spent.output_tokens, estimated=True)
 
     try:
         try:
-            response = asyncio.run(_stream_reply(make_client, request, stop, spent, markers()))
+            response = asyncio.run(_stream_reply(make_client, request, stop, spent, markers(), usage))
         except anthropic.BadRequestError as exc:
             # Nothing was generated or billed. A model with a smaller maximum
             # says what it is; use that.
@@ -393,7 +398,7 @@ def call_agent(
             if limit is None or int(limit.group(1)) >= request["max_tokens"]:
                 raise
             request["max_tokens"] = int(limit.group(1))
-            response = asyncio.run(_stream_reply(make_client, request, stop, spent, markers()))
+            response = asyncio.run(_stream_reply(make_client, request, stop, spent, markers(), usage))
     except (TimeoutError, anthropic.APITimeoutError, httpx2.TimeoutException) as exc:
         raise failed(f"Claude did not finish within {REQUEST_TIMEOUT_SECONDS / 60:.0f} minutes.") from exc
     except TypeError as exc:
@@ -424,24 +429,47 @@ def call_agent(
 
 
 async def _stream_reply(
-    make_client: AgentClientFactory, request: dict[str, Any], stop: StopSignal, spent: _Spent, markers: NodeMarkers
+    make_client: AgentClientFactory,
+    request: dict[str, Any],
+    stop: StopSignal,
+    spent: _Spent,
+    markers: NodeMarkers,
+    on_usage: Callable[[int, int], None],
 ) -> Any:
     """Receive the whole reply as a stream. Streaming is what makes a stop
     real: cancelling this task closes the connection, so Claude stops
     generating. The client lives only for this call, because each agent
     thread has its own event loop. Reply text (never thinking) goes to
-    `markers` as it arrives."""
+    `markers` as it arrives, and the tokens used so far to `on_usage`:
+    input as Claude reports it up front, output counted from the text and
+    thinking received, or what Claude reports if more (a lower bound, kept
+    as a running count so a long reply isn't re-read on every piece)."""
     stream = None
+    input_tokens = output_tokens = chars = 0
     stop.attach()
     try:
         async with asyncio.timeout(REQUEST_TIMEOUT_SECONDS), make_client() as client:
             async with client.messages.stream(**request) as stream:
                 try:
                     async for event in stream:
-                        if event.type == "content_block_delta" and getattr(event.delta, "type", None) == "text_delta":
+                        delta_type = getattr(getattr(event, "delta", None), "type", None)
+                        if event.type == "message_start":
+                            input_tokens, output_tokens = _usage_of(event.message)
+                        elif event.type == "content_block_delta" and delta_type == "text_delta":
+                            chars += len(event.delta.text)
                             markers.feed(event.delta.text)
+                        elif event.type == "content_block_delta" and delta_type == "thinking_delta":
+                            # Thinking is output too; counting it keeps the
+                            # figure moving while Claude thinks.
+                            chars += len(getattr(event.delta, "thinking", "") or "")
+                        elif event.type == "message_delta":
+                            reported = getattr(getattr(event, "usage", None), "output_tokens", None)
+                            output_tokens = max(output_tokens, int(reported or 0))
                         elif event.type == "content_block_stop":
                             markers.end_block()
+                        else:
+                            continue
+                        on_usage(input_tokens, max(output_tokens, chars // CHARS_PER_TOKEN))
                     return await stream.get_final_message()
                 except AssertionError as exc:
                     # The SDK asserts that at least one event arrived.

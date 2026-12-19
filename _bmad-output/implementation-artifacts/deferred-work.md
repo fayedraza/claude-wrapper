@@ -229,3 +229,6 @@ Findings surfaced incidentally during review that are pre-existing or out of sco
 - source_spec: `_bmad-output/implementation-artifacts/spec-3-4b-drawn-context-graph.md`
   summary: `tests/e2e/permission-manager.spec.ts` is flaky under parallel workers (intermittent `toBeVisible` timeouts and "Network errors detected"), most likely because its tests share one E2E `.claude/` directory.
   evidence: On the Story 3.4b baseline (`421f24a`, no 3.4b changes) it failed in 2 of 5 runs (1–3 tests each); same pattern with 3.4b applied.
+- source_spec: `_bmad-output/implementation-artifacts/spec-3-5-live-telemetry.md`
+  summary: Live elapsed timers compute browser `Date.now()` minus the server's `started_at`, so a skewed client clock shows wrong times (negative values are clamped to "0s"); a server-time offset from the SSE stream would correct it.
+  evidence: Raised in Story 3.5 review; `frontend/components/run/telemetry.ts` `useNow` + `started_at` subtraction has no offset. The same pattern existed for "done in" durations before, but 3.5 makes it a live, always-visible figure.
