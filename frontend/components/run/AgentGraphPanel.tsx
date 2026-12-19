@@ -7,6 +7,8 @@ import AgentContextGraph from "@/components/task-list/AgentContextGraph";
 import type { RunAgentView } from "@/lib/runs-api";
 import StatusChip from "./StatusChip";
 import { SECONDARY_BUTTON } from "./buttons";
+import { agentTelemetry, isTiming, useNow } from "./telemetry";
+import TelemetryLine from "./TelemetryLine";
 
 const HEADING_ID = "agent-graph-panel-heading";
 const FOCUSABLE_SELECTOR = 'button:not([disabled]), [href], input, [tabindex]:not([tabindex="-1"])';
@@ -31,6 +33,7 @@ export default function AgentGraphPanel({ agent, onClose, restoreFocus }: AgentG
   const dialogRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const restoreRef = useRef(restoreFocus);
+  const telemetry = agentTelemetry(agent, useNow(isTiming(agent)));
   useLayoutEffect(() => {
     restoreRef.current = restoreFocus;
   }, [restoreFocus]);
@@ -106,6 +109,7 @@ export default function AgentGraphPanel({ agent, onClose, restoreFocus }: AgentG
               <StatusChip status={agent.status ?? "planned"} />
               <span className="min-w-0 break-words">{agent.responsibility}</span>
             </div>
+            <TelemetryLine telemetry={telemetry} testId="panel-telemetry" />
           </div>
           <button ref={closeRef} type="button" onClick={onClose} className={`flex-shrink-0 ${SECONDARY_BUTTON}`}>
             Close

@@ -40,7 +40,7 @@ test.describe('Live task list', () => {
     await live.send(allDone, { end: true });
     await expect(row(page, 'api-worker')).toHaveAttribute('data-status', 'completed');
     await expect(summary(page, 'api-worker')).toHaveText('api-worker finished its part');
-    await expect(row(page, 'main').getByText('1,500 tokens')).toBeVisible();
+    await expect(row(page, 'main').getByText('Tokens: 1.5k (in 1.2k · out 300) · estimated 500')).toBeVisible();
     await expect(page.getByText('Run finished: 3 completed, 0 failed, 0 cancelled.')).toBeVisible();
 
     await log.step('A finished run is never requested again');

@@ -248,6 +248,10 @@ def test_stopping_closes_the_connection_and_discards_the_reply(fake_redis, claud
     )
     # d's whole reply, then a's partial one.
     _until(lambda: received.count("content_block_delta") == 2)
+    # Story 3.5: what it has used so far shows while it streams.
+    _until(lambda: _agents(fake_redis, run_id)["a"].input_tokens == 500)
+    live = _agents(fake_redis, run_id)["a"]
+    assert (live.status, live.tokens_estimated) == ("executing", True)
 
     pressed = time.monotonic()
     view = stop_agent(fake_redis, run_id, "a")
@@ -509,10 +513,10 @@ def test_redis_failing_after_the_save_is_still_a_success(fake_redis, claude, sta
 def test_a_stop_just_before_the_call_prevents_it(fake_redis, claude, start, project_root, monkeypatch) -> None:
     call = dispatch.call_agent
 
-    def stop_then_call(*args):
+    def stop_then_call(*args, **kwargs):
         run_id = next(k for k in fake_redis.hashes if k.startswith("run:")).removeprefix("run:")
         stop_agent(fake_redis, run_id, "a")
-        return call(*args)
+        return call(*args, **kwargs)
 
     monkeypatch.setattr(dispatch, "call_agent", stop_then_call)
     run_id = start(agent("a", project_root, parent_id=None))

@@ -21,25 +21,35 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 
 import TaskTypeLabel from "@/components/run/TaskTypeLabel";
 import StatusChip, { STATUS_STYLES, type RowStatus } from "@/components/run/StatusChip";
+import { cancelledOf, estimated, NONE_YET, REUSED } from "@/components/run/telemetry";
+import { formatTokenCount } from "@/lib/format";
 import type { RunAgentView } from "@/lib/runs-api";
 import { CARD_HEIGHT, CARD_WIDTH, edgeId, layoutAgents, routePath, type Point } from "./layout";
 
 type AgentNode = Node<{ agent: RunAgentView }, "agent">;
 type RouteEdge = Edge<{ points: Point[] }, "route">;
 
-/** A short token count for a card; the details have the exact one. */
+/** Actual against expected tokens for a card, worded as in the list; the
+ * details have the rest. */
 function tokenSummary(agent: RunAgentView): string | null {
-  if (agent.kept_from) return "kept";
+  if (agent.kept_from) return REUSED;
+  const hasActual = agent.input_tokens != null || agent.output_tokens != null;
+  if (!hasActual && agent.estimated_tokens == null) return null;
   const used = (agent.input_tokens ?? 0) + (agent.output_tokens ?? 0);
-  const cancelled = (agent.cancelled_input_tokens ?? 0) + (agent.cancelled_output_tokens ?? 0);
-  const total = used || cancelled;
-  if (total === 0) return null;
-  return `${total < 1000 ? total : `${(total / 1000).toFixed(1)}k`} tokens`;
+  const actual = hasActual ? `${agent.tokens_estimated ? "at least " : ""}${formatTokenCount(used)}` : NONE_YET;
+  return `Tokens ${actual} · ${estimated(agent.estimated_tokens == null ? null : formatTokenCount(agent.estimated_tokens))}`;
+}
+
+/** Tokens spent on work that was stopped, kept apart from the rest. */
+function cancelledSummary(agent: RunAgentView): string | null {
+  const cancelled = cancelledOf(agent);
+  return cancelled > 0 ? `at least ${formatTokenCount(cancelled)} cancelled` : null;
 }
 
 function AgentCard({ data: { agent }, selected }: NodeProps<AgentNode>) {
   const status: RowStatus = agent.status ?? "planned";
   const tokens = tokenSummary(agent);
+  const cancelled = cancelledSummary(agent);
   return (
     <div
       data-testid={`card-${agent.agent_id}`}
@@ -65,12 +75,20 @@ function AgentCard({ data: { agent }, selected }: NodeProps<AgentNode>) {
         )}
         {agent.responsibility}
       </span>
-      <span className="mt-auto flex items-center justify-between gap-space-2">
+      {tokens && (
+        <span className="mt-auto truncate text-label text-text2 dark:text-text2-dark" title={tokens}>
+          {tokens}
+        </span>
+      )}
+      {cancelled && (
+        <span className={`${tokens ? "" : "mt-auto"} truncate text-label text-text2 dark:text-text2-dark`} title={cancelled}>
+          {cancelled}
+        </span>
+      )}
+      <span className={`${tokens || cancelled ? "mt-[4px]" : "mt-auto"} flex min-w-0 items-center justify-between gap-space-2`}>
         <StatusChip status={status} />
-        {agent.status === "waiting_input" ? (
+        {agent.status === "waiting_input" && (
           <span className="text-label font-bold text-text1 dark:text-text1-dark">? Question</span>
-        ) : (
-          tokens && <span className="truncate text-label text-text2 dark:text-text2-dark">{tokens}</span>
         )}
       </span>
       <Handle type="source" position={Position.Bottom} isConnectable={false} className="!opacity-0" />

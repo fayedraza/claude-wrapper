@@ -22,6 +22,7 @@ import logging
 import time
 from collections.abc import Callable
 from pathlib import Path
+from time import monotonic
 from typing import Annotated, Any, TypedDict
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -38,6 +39,10 @@ from .stop import RunControl, overall_status
 logger = logging.getLogger(__name__)
 
 CANCELLED_MESSAGE = "Not run because a dependency did not complete."
+
+# Least time (seconds) between two live token writes for one agent, so a
+# fast stream writes at most twice a second (Story 3.5).
+USAGE_WRITE_INTERVAL = 0.5
 
 # Backoff (seconds) between attempts for the run's final mirror writes.
 FINAL_WRITE_BACKOFF = (0.5, 1.0, 2.0)
@@ -160,6 +165,27 @@ def build_graph(
                 entered.append({"node_id": node_id, "at": utc_now()})
                 write("entered node", current_node=node_id, entered_nodes=json.dumps(entered))
 
+            last_usage_write: float | None = None
+            # The highest counts shown live, so a failure never shows less.
+            live: dict[str, int] = {}
+
+            def on_usage(input_tokens: int, output_tokens: int) -> None:
+                """Record the tokens used so far, at most twice a second.
+                Never after a stop, so the stop alone records cancelled
+                tokens; the final count is written on completion."""
+                nonlocal last_usage_write
+                now = monotonic()
+                if stop.stopped or (last_usage_write is not None and now - last_usage_write < USAGE_WRITE_INTERVAL):
+                    return
+                last_usage_write = now
+                live["input_tokens"] = max(live.get("input_tokens", 0), input_tokens)
+                live["output_tokens"] = max(live.get("output_tokens", 0), output_tokens)
+                try:
+                    # Straight to the mirror: telemetry must never fail the agent.
+                    mirror.transition(run_id, agent_id, live_input_tokens=input_tokens, live_output_tokens=output_tokens)
+                except Exception:  # noqa: BLE001
+                    logger.exception("live token write failed: %s/%s", run_id, agent_id)
+
             spent: dict[str, int] = {}
             estimated = False
             try:
@@ -171,19 +197,25 @@ def build_graph(
                     agent,
                     {dep: results.get(dep, "") for dep in deps},
                     project_root,
-                    stop,
-                    on_node,
+                    stop=stop,
+                    on_node=on_node,
+                    on_usage=on_usage,
                 )
             except AgentStopped as exc:
                 return stopped(exc.input_tokens, exc.output_tokens)
             except AgentCallError as exc:
                 message = str(exc)
-                if exc.input_tokens or exc.output_tokens:
-                    spent = {"input_tokens": exc.input_tokens, "output_tokens": exc.output_tokens}
-                    estimated = exc.estimated
+                if exc.input_tokens or exc.output_tokens or live:
+                    spent = {
+                        "input_tokens": max(exc.input_tokens, live.get("input_tokens", 0)),
+                        "output_tokens": max(exc.output_tokens, live.get("output_tokens", 0)),
+                    }
+                    estimated = exc.estimated or spent["output_tokens"] > exc.output_tokens
             except Exception as exc:  # noqa: BLE001 -- any agent error fails only this agent
                 logger.exception("agent %s in run %s failed", agent_id, run_id)
                 message = f"Unexpected error: {exc}"
+                if live:
+                    spent, estimated = dict(live), True
             else:
                 if write(
                     "completed",

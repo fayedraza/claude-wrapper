@@ -295,7 +295,7 @@ def test_the_record_is_saved_in_run_json_and_read_back(fake_redis, fake_agent_cl
 
     folder = project_root / save_run(fake_redis, run_id, project_root)
     saved = json.loads((folder / "run.json").read_text())
-    assert saved["version"] == 3
+    assert saved["version"] == saved_runs.FORMAT_VERSION
     by_id = {a["agent_id"]: a for a in saved["agents"]}
     assert [e["node_id"] for e in by_id["a"]["entered_nodes"]] == ["n1", "n3"]
     assert by_id["a"]["flight_path"] == ["n1", "n2", "n3"]

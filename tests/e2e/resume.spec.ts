@@ -66,7 +66,7 @@ test.describe('Reopen a run', () => {
 
     await page.goto('/?run=old');
     await expect(page.getByRole('region', { name: 'Run', exact: true }).getByText('add OAuth2 login')).toBeVisible();
-    await expect(row(page, 'api-worker').getByText('at least 1,000 tokens')).toBeVisible();
+    await expect(row(page, 'api-worker').getByText('Tokens: at least 1k (in 400 · out at least 600) · No estimate')).toBeVisible();
 
     await page.reload();
     await expect(row(page, 'main')).toHaveAttribute('data-status', 'completed');
@@ -178,7 +178,7 @@ test.describe('Resume a run', () => {
     await page.getByRole('dialog').getByRole('button', { name: 'Approve & Run' }).click();
 
     await expect(page).toHaveURL(/\?run=new$/);
-    await expect(row(page, 'main').getByText('Kept from an earlier run')).toBeVisible();
+    await expect(row(page, 'main').getByText('Reused — no new tokens')).toBeVisible();
     await expect(page.getByRole('heading', { name: 'Run', exact: true })).toBeFocused();
     expect(starts).toEqual([{ plan_id: 'resume-plan', decisions: [] }]);
 

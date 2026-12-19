@@ -36,7 +36,7 @@ test.describe('Canvas layout', () => {
         expect(cards.get(agent_id)!.y).toBeGreaterThan(cards.get(dep)!.y);
         const points = routes.get(edgeId(dep, agent_id))!;
         // One pair of points for every row passed on the way.
-        const rowsApart = (cards.get(agent_id)!.y - cards.get(dep)!.y) / 184;
+        const rowsApart = (cards.get(agent_id)!.y - cards.get(dep)!.y) / (CARD_HEIGHT + 72);
         expect(points.length).toBe((rowsApart - 1) * 2);
         for (const { x, y } of points) {
           const behind = placed.filter(([, c]) => x > c.x && x < c.x + CARD_WIDTH && y >= c.y && y <= c.y + CARD_HEIGHT);
@@ -97,7 +97,7 @@ test.describe('Run canvas', () => {
     const { opens } = await live.state();
     await live.send(view({ main: 'completed', 'api-worker': 'executing' }, 'executing', typed));
     await expect(card(page, 'main')).toHaveAttribute('data-status', 'completed');
-    await expect(card(page, 'main').getByText('1.5k tokens')).toBeVisible();
+    await expect(card(page, 'main').getByText('Tokens 1.5k · estimated 500')).toBeVisible();
     await expect(canvas(page).locator('.react-flow__edge.animated')).toHaveCount(1);
     expect(await card(page, 'api-worker').boundingBox()).toEqual(before);
 

@@ -4,6 +4,7 @@ import { useState } from "react";
 
 import type { AgentSpec } from "@/lib/meta-planner-api";
 import TaskTypeLabel from "@/components/run/TaskTypeLabel";
+import { formatDuration, formatTokens } from "@/lib/format";
 import AgentContextGraph from "./AgentContextGraph";
 
 interface ProposedAgentListProps {
@@ -15,23 +16,6 @@ interface ProposedAgentListProps {
   aggregateEstimatedDurationSeconds: number;
   /** Story 2.3, `DagBlueprint.aggregate_estimated_cost_usd`. */
   aggregateEstimatedCostUsd: number;
-}
-
-/** Whole seconds/minutes, e.g. "3s" or "2m 5s" -- no fractional seconds
- * (Story 2.3's `estimated_duration_seconds` is a float estimate, not a
- * precise measurement, so sub-second precision would be misleading). */
-function formatDuration(seconds: number): string {
-  const rounded = Math.round(seconds);
-  const minutes = Math.floor(rounded / 60);
-  const remainingSeconds = rounded % 60;
-  if (minutes === 0) return `${remainingSeconds}s`;
-  return `${minutes}m ${remainingSeconds}s`;
-}
-
-/** e.g. "12,000 tokens" -- grouped for readability, since these are
- * potentially large aggregate sums. */
-function formatTokens(tokens: number): string {
-  return `${tokens.toLocaleString()} token${tokens === 1 ? "" : "s"}`;
 }
 
 /** e.g. "$0.02" or "$0.0006" for a sub-cent estimate -- a raw token count

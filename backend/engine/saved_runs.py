@@ -43,8 +43,9 @@ from .secret_scan import SecretFinding, SecretScanner
 logger = logging.getLogger(__name__)
 
 OUTPUT_DIR_NAME = "claude-wrapper-output"
-# 2 added task types, 3 the flight path record. Older files can still be read.
-FORMAT_VERSION = 3
+# 2 added task types, 3 the flight path record, 4 each agent's approved
+# estimate. Older files can still be read.
+FORMAT_VERSION = 4
 MAX_RUN_FILE_BYTES = 20 * 1024 * 1024
 # Far beyond any real plan; they bound the work a hostile file can cause.
 MAX_AGENTS = 200
@@ -54,6 +55,7 @@ RunId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 AgentId = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]{0,99}$")]
 Timestamp = Annotated[str, Field(pattern=r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z$")]
 Tokens = Annotated[int, Field(ge=0)]
+Seconds = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 FinalStatus = Literal["completed", "cancelled", "failed"]
 
 # One save at a time: two would pick the same folder or lose an index entry.
@@ -96,10 +98,14 @@ class SavedAgent(_Strict):
     flight_path: Annotated[list[NodeId], Field(max_length=MAX_NODES)] = []
     current_node: NodeId | None = None
     entered_nodes: Annotated[list[SavedEnteredNode], Field(max_length=MAX_ENTERED_NODES)] = []
+    # Story 3.5 (format 4): the approved estimate. None for kept agents and
+    # older files.
+    estimated_tokens: Tokens | None = None
+    estimated_duration_seconds: Seconds | None = None
 
 
 class SavedRun(_Strict):
-    version: Literal[1, 2, 3]
+    version: Literal[1, 2, 3, 4]
     run_id: RunId
     intent: str
     model: str

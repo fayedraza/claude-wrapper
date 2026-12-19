@@ -58,6 +58,9 @@ export function view(statuses: Record<string, Status>, runStatus: string, extra:
         input_tokens: done ? 1200 : null,
         output_tokens: done ? 300 : null,
         started_at: status ? '2026-12-15T10:00:00Z' : null,
+        // The approved estimate, as in the plan (Story 3.5).
+        estimated_tokens: a.estimated_tokens,
+        estimated_duration_seconds: a.estimated_duration_seconds,
         finished_at: done || status === 'failed' || status === 'cancelled' ? '2026-12-15T10:00:04Z' : null,
         ...(extra[a.node_id] ?? {}),
       };
@@ -175,12 +178,20 @@ interface StartOptions {
   onStart?: (route: Route) => Promise<void>;
   /** Wait for the run view after clicking Approve & Run (default true). */
   expectRunView?: boolean;
+  /** Stop the faked page clock at this time (default: now, running). */
+  clockTime?: string;
 }
 
 /** Plans, approves and starts a run, then pushes `first`. The page clock is
  * faked, so reconnect delays pass only via `page.clock.runFor`. */
 export async function startRun(page: Page, first: unknown, options: StartOptions & { end?: boolean } = {}) {
-  await page.clock.install();
+  if (options.clockTime) {
+    // Stopped at that time, so elapsed time moves only via page.clock.
+    await page.clock.install({ time: Date.parse(options.clockTime) - 1000 });
+    await page.clock.pauseAt(Date.parse(options.clockTime));
+  } else {
+    await page.clock.install();
+  }
   await page.addInitScript(installFakeStream);
   await page.route('**/api/meta-planner/decompose', (route: Route) => route.fulfill(json(plan)));
   await page.route('**/api/preflight/checklist', (route: Route) =>

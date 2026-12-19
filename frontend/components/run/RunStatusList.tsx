@@ -19,6 +19,8 @@ import AgentGraphPanel from "./AgentGraphPanel";
 import ResumePanel from "./ResumePanel";
 import SavePanel from "./SavePanel";
 import TaskTypeLabel from "./TaskTypeLabel";
+import { agentTelemetry, isRunTiming, isTiming, runTelemetry, useNow } from "./telemetry";
+import TelemetryLine from "./TelemetryLine";
 import { useRun } from "./useRun";
 import StatusChip, { STATUS_STYLES, type RowStatus } from "./StatusChip";
 
@@ -28,34 +30,9 @@ const RunCanvas = dynamic(() => import("@/components/canvas/RunCanvas"), {
   loading: () => <p className="mt-space-3 text-small text-text2 dark:text-text2-dark">Drawing the canvas…</p>,
 });
 
-function formatSeconds(totalSeconds: number): string {
-  const rounded = Math.max(0, Math.round(totalSeconds));
-  const minutes = Math.floor(rounded / 60);
-  const seconds = rounded % 60;
-  return minutes === 0 ? `${seconds}s` : `${minutes}m ${String(seconds).padStart(2, "0")}s`;
-}
-
+/** Status notes under a row; telemetry has its own line. */
 function agentMeta(agent: RunAgentView): string[] {
   const meta: string[] = [];
-  if (agent.input_tokens !== null || agent.output_tokens !== null) {
-    const total = (agent.input_tokens ?? 0) + (agent.output_tokens ?? 0);
-    meta.push(`${agent.tokens_estimated ? "at least " : ""}${total.toLocaleString()} tokens`);
-  }
-  if (agent.cancelled_input_tokens || agent.cancelled_output_tokens) {
-    const total = (agent.cancelled_input_tokens ?? 0) + (agent.cancelled_output_tokens ?? 0);
-    meta.push(`at least ${total.toLocaleString()} tokens cancelled`);
-  }
-  if (agent.kept_from) meta.push("Kept from an earlier run");
-  if (agent.status === null) {
-    meta.push("not started");
-  } else if (agent.started_at && agent.finished_at) {
-    const seconds = (Date.parse(agent.finished_at) - Date.parse(agent.started_at)) / 1000;
-    if (Number.isFinite(seconds)) {
-      meta.push(`${agent.status === "cancelled" ? "stopped after" : "done in"} ${formatSeconds(seconds)}`);
-    };
-  } else if (agent.status === "executing") {
-    meta.push("running");
-  }
   if (agent.status === "completed" || agent.status === "failed") meta.push("Finished, nothing to stop");
   return meta;
 }
@@ -163,6 +140,7 @@ function RunAgentRow({ runId, agent, onViewGraph }: RunAgentRowProps) {
   const stopped = agent.status === "failed" || agent.status === "cancelled";
   const summary = summaryLine(agent);
   const meta = agentMeta(agent);
+  const telemetry = agentTelemetry(agent, useNow(isTiming(agent)));
   const finished = agent.status !== null && TERMINAL_STATUSES.has(agent.status);
   const stop = useStop(() => stopAgent(runId, agent.agent_id));
   const graphButtonRef = useRef<HTMLButtonElement>(null);
@@ -263,8 +241,9 @@ function RunAgentRow({ runId, agent, onViewGraph }: RunAgentRowProps) {
             Not stopped. {stop.error}
           </p>
         )}
+        <TelemetryLine telemetry={telemetry} testId="agent-telemetry" />
         {meta.length > 0 && (
-          <div className="mt-space-2 flex flex-wrap gap-space-4 text-label text-text2 dark:text-text2-dark">
+          <div className="mt-space-1 flex flex-wrap gap-space-4 text-label text-text2 dark:text-text2-dark">
             {meta.map((item) => (
               <span key={item}>{item}</span>
             ))}
@@ -359,6 +338,8 @@ export default function RunStatusList({ runId, mode, onModeChange, focusOnOpen =
   const finished = run !== null && isRunFinished(run);
   const stop = useStop(() => stopRun(runId));
   const statusRef = useRef<HTMLParagraphElement>(null);
+  const now = useNow(run !== null && isRunTiming(run));
+  const totals = run ? runTelemetry(run, now) : null;
   const counts = run
     ? {
         completed: run.agents.filter((a) => a.status === "completed").length,
@@ -426,6 +407,14 @@ export default function RunStatusList({ runId, mode, onModeChange, focusOnOpen =
             </>
           )}
         </p>
+      )}
+      {totals && (
+        <TelemetryLine
+          telemetry={totals}
+          testId="run-telemetry"
+          label="Whole run"
+          extra={totals.reused ? `${totals.reused} reused agent${totals.reused === 1 ? "" : "s"} not counted` : undefined}
+        />
       )}
       <div className="mt-space-2 flex flex-wrap items-center justify-between gap-space-3">
         <p
