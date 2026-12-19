@@ -438,15 +438,31 @@ def test_a_push_continues_inside_a_code_block_left_open(project_root) -> None:
     assert seen[0]["messages"][1] == {"role": "assistant", "content": "Code:\n```\nx = 1"}
 
 
-def test_text_cut_mid_line_joins_directly() -> None:
-    assert join_text("half an ans", "wer.") == "half an answer."
+def test_the_reply_to_a_push_starts_on_a_fresh_line() -> None:
+    assert join_text("half an ans", "Here is the rest") == "half an ans\nHere is the rest"
     assert join_text("A line.\n", "Next.") == "A line.\n\nNext."
     assert join_text("", "Only.") == "Only."
 
 
-def test_a_push_finishing_a_line_keeps_its_first_line(project_root) -> None:
-    outcome, nodes, _ = _call(project_root, "@@node: n1 rest\nMore.", continuation=("start of ", ""))
-    assert outcome.text == "@@node: n1 rest\nMore."
+def test_after_a_mid_line_cut_a_first_line_marker_still_counts(project_root) -> None:
+    outcome, nodes, _ = _call(project_root, "@@node: n1\nMore.", continuation=("half an ans", ""))
+    assert (nodes, outcome.text) == (["n1"], "More.")
+    with pytest.raises(AgentTrouble) as raised:
+        _call(project_root, "@@trouble: x\nnever kept", continuation=("half an ans", ""))
+    assert (raised.value.reason, raised.value.text) == ("x", "")
+
+
+def test_a_push_after_a_mid_line_cut_joins_with_a_line_break(fake_redis, claude, start, project_root) -> None:  # noqa: F811
+    claude.broken = {"a": "dropped"}  # sends "half an ans", then the connection drops
+    run_id = start(agent("a", project_root, parent_id=None))
+    _until(_in_trouble(fake_redis, run_id))
+    assert Mirror(fake_redis).read_node(run_id, "a")["kept_text"] == "half an ans"
+
+    claude.broken = {}
+    claude.script = {"a": ["Here is the rest."]}
+    push_agent(fake_redis, run_id, "a", "")
+    _until(_finished(fake_redis, run_id))
+    assert _agents(fake_redis, run_id)["a"].result == "half an ans\nHere is the rest."
 
 
 def test_no_connection_at_all_says_claude_could_not_be_reached(fake_redis, project_root) -> None:
@@ -488,13 +504,50 @@ def test_stopping_a_pushed_call_counts_both_calls_as_cancelled(fake_redis, claud
     assert (a.status, a.cancelled_input_tokens) == ("cancelled", 1000)
 
 
-def test_a_pushed_call_that_fails_counts_both_calls(fake_redis, claude, troubled) -> None:  # noqa: F811
+def test_a_pushed_call_that_fails_goes_back_to_trouble_keeping_the_work(fake_redis, claude, troubled) -> None:  # noqa: F811
     claude.broken = {"a": "overloaded"}
     push_agent(fake_redis, troubled, "a", "go")
-    _until(_finished(fake_redis, troubled))
+    _until(lambda: _agents(fake_redis, troubled)["a"].trouble_reason == "Claude returned an error: Overloaded")
+
     a = _agents(fake_redis, troubled)["a"]
-    assert (a.status, a.input_tokens, a.tokens_estimated) == ("failed", 1000, True)
-    assert Mirror(fake_redis).read_node(troubled, "a")["kept_text"] == ""
+    assert (a.status, a.trouble_kind, a.input_tokens, a.tokens_estimated) == ("trouble", "failure", 1000, True)
+    assert Mirror(fake_redis).read_node(troubled, "a")["kept_text"] == "Looking at the auth code.\n"
+
+    # And it can be pushed again.
+    claude.broken = {}
+    push_agent(fake_redis, troubled, "a", "try again")
+    _until(_finished(fake_redis, troubled))
+    done = _agents(fake_redis, troubled)["a"]
+    assert (done.status, done.result, done.input_tokens) == ("completed", "Looking at the auth code.\n\na done", 1500)
+    assert claude.bodies[2]["messages"][1]["content"] == "Looking at the auth code."
+
+
+def test_a_trouble_that_cannot_be_saved_fails_the_agent(fake_redis, claude, start, project_root, monkeypatch) -> None:  # noqa: F811
+    """Waiting while the mirror says executing would hang for good."""
+    monkeypatch.setattr(dispatch, "TROUBLE_WRITE_BACKOFF", (0, 0))
+    transition = Mirror.transition
+    attempts: list[str] = []
+
+    def no_trouble(self, run_id, agent_id, **fields):
+        if fields.get("status") == "trouble":
+            attempts.append(agent_id)
+            raise StoreUnavailableError("Run storage (Redis) is not reachable.")
+        return transition(self, run_id, agent_id, **fields)
+
+    monkeypatch.setattr(Mirror, "transition", no_trouble)
+    claude.held = {"a"}
+    claude.partial = ["Draft.\n@@trouble: unsure\n"]
+    run_id = start(agent("a", project_root, parent_id=None), agent("b", project_root, depends_on=["a"]))
+    _until(_finished(fake_redis, run_id))
+
+    agents = _agents(fake_redis, run_id)
+    assert agents["a"].status == "failed"
+    assert agents["a"].error == f"{dispatch.TROUBLE_NOT_SAVED_MESSAGE}: unsure"
+    assert agents["b"].status == "cancelled"
+    assert attempts == ["a", "a", "a"]
+    assert Mirror(fake_redis).read_node(run_id, "a").get("kept_text", "") == ""
+    with pytest.raises(AgentNotInTroubleError):
+        push_agent(fake_redis, run_id, "a", "go")
 
 
 def test_thinking_shows_live_while_executing(fake_redis, claude, start, project_root, monkeypatch) -> None:  # noqa: F811
