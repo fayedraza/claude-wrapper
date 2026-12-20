@@ -145,6 +145,9 @@ class RunAgentView(BaseModel):
     trouble_reason: str | None = None
     # "reported" when Claude reported it, "failure" for a recoverable failure.
     trouble_kind: Literal["reported", "failure"] | None = None
+    # The question it is waiting on an answer to (Story 3.8), while
+    # `waiting_input`. None otherwise. Never saved in run files.
+    question: str | None = None
     # Claude's newest summarized thinking, at most about 4,000 characters
     # (Story 3.7). Never saved in run files.
     thinking: str | None = None

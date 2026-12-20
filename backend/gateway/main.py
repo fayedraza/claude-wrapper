@@ -38,7 +38,7 @@ from fastapi import Depends, FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from langgraph.checkpoint.base import BaseCheckpointSaver
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from brain.claude_model import ResolvedModel, model_rejection_message, resolve_model_with_source
 from brain.meta_planner.decompose import (
@@ -73,7 +73,7 @@ from brain.settings_router.models import (
 from brain.settings_router.router import SettingsPathError, classify_request
 from brain.settings_router.summary import get_current_configuration
 from engine.agent_call import AgentClientFactory
-from engine.errors import AgentNotInTroubleError, PlanNotFoundError, RunCorruptError, RunNotFoundError, RunNotResumableError, RunNotSaveableError, SaveFailedError, StoreUnavailableError
+from engine.errors import AgentNotInTroubleError, AgentNotWaitingError, PlanNotFoundError, RunCorruptError, RunNotFoundError, RunNotResumableError, RunNotSaveableError, SaveFailedError, StoreUnavailableError
 from engine.models import (
     PlannedBlueprint,
     ResumePreview,
@@ -92,7 +92,7 @@ from engine.resume import agents_to_run, plan_resume, preview_resume
 from engine.saved_runs import import_if_missing, preview_save, save_run
 from engine.runs import Launcher, get_run, launch_in_thread, list_all_runs, start_run
 from engine.mirror import CHECKPOINT_TTL_SECONDS
-from engine.stop import push_agent, stop_agent, stop_run
+from engine.stop import answer_agent, push_agent, stop_agent, stop_run
 from engine.stream import RunSubscription, stream_run
 from engine.store import STORE_UNAVAILABLE_MESSAGE, redis_call
 from gateway.errors import ErrorEnvelope
@@ -360,6 +360,14 @@ async def handle_not_in_trouble(request: Request, exc: AgentNotInTroubleError) -
     )
 
 
+@app.exception_handler(AgentNotWaitingError)
+async def handle_not_waiting(request: Request, exc: AgentNotWaitingError) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content=ErrorEnvelope(error_code="runs.not_waiting_input", message=str(exc)).model_dump(),
+    )
+
+
 @app.exception_handler(RunNotFoundError)
 async def handle_run_not_found(request: Request, exc: RunNotFoundError) -> JSONResponse:
     return JSONResponse(
@@ -598,6 +606,34 @@ def push_run_agent(
     """Story 3.7: push an agent in trouble on with optional guidance. It
     continues from the text it had written. 409 if it isn't in trouble."""
     return push_agent(redis_client, run_id, agent_id, payload.guidance)
+
+
+class AnswerRequest(BaseModel):
+    answer: str = Field(max_length=10_000)
+
+    @field_validator("answer")
+    @classmethod
+    def _not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Write an answer first.")
+        return value
+
+
+@app.post("/api/runs/{run_id}/agents/{agent_id}/answer", response_model=RunView)
+def answer_run_agent(
+    run_id: str, agent_id: str, payload: AnswerRequest, redis_client: redis.Redis = Depends(get_redis)
+) -> RunView:
+    """Story 3.8: answer the question an agent is waiting on. It continues
+    from the text it had written. 409 if it isn't waiting on a question."""
+    return answer_agent(redis_client, run_id, agent_id, payload.answer)
+
+
+@app.post("/api/runs/{run_id}/agents/{agent_id}/stop-waiting", response_model=RunView)
+def stop_waiting_run_agent(run_id: str, agent_id: str, redis_client: redis.Redis = Depends(get_redis)) -> RunView:
+    """Story 3.8: Stop on an agent's question, as Stop does, cancelling what
+    depends on it. 409 if it isn't waiting on an answer any more (an answer
+    got there first), so a resumed agent is never stopped by a stale drawer."""
+    return stop_agent(redis_client, run_id, agent_id, only_if_waiting=True)
 
 
 @app.post("/api/runs/{run_id}/agents/{agent_id}/cancel", response_model=RunView)

@@ -19,6 +19,7 @@ from engine.agent_call import (
     DEFAULT_TROUBLE_REASON,
     AgentTrouble,
     NodeMarkers,
+    Reply,
     call_agent,
     continuation_messages,
     join_text,
@@ -83,7 +84,7 @@ def test_a_trouble_line_inside_a_code_block_is_ignored() -> None:
 def test_trouble_lines_are_stripped_and_text_after_one_can_be_cut() -> None:
     text = "First.\n@@trouble: why\nAfter.\n```\n@@trouble: code\n```"
     assert strip_markers(text) == "First.\nAfter.\n```\n@@trouble: code\n```"
-    assert strip_markers(text, upto_trouble=True) == "First."
+    assert strip_markers(text, upto_pause=True) == "First."
 
 
 def test_the_prompt_says_when_to_report_trouble() -> None:
@@ -91,7 +92,7 @@ def test_the_prompt_says_when_to_report_trouble() -> None:
 
 
 def test_a_push_continues_from_the_kept_text() -> None:
-    assert continuation_messages("task", "kept so far", "use bcrypt") == [
+    assert continuation_messages("task", [("kept so far", Reply("guidance", "use bcrypt"))]) == [
         {"role": "user", "content": "task"},
         {"role": "assistant", "content": "kept so far"},
         {
@@ -101,7 +102,7 @@ def test_a_push_continues_from_the_kept_text() -> None:
         },
     ]
     # Nothing written yet: no empty assistant turn.
-    (only,) = continuation_messages("task", "", "")
+    (only,) = continuation_messages("task", [("", Reply("guidance", ""))])
     assert only["role"] == "user" and only["content"].startswith("task\n\n---\n\nGuidance from the developer: Continue.")
 
 
@@ -196,7 +197,13 @@ def test_trouble_again_after_a_push_sums_the_tokens(fake_redis, claude, troubled
     claude.script = {"a": ["Done."]}
     push_agent(fake_redis, troubled, "a", "bump it")
     _until(_finished(fake_redis, troubled))
-    assert claude.bodies[2]["messages"][1]["content"] == "Looking at the auth code.\n\nTried bcrypt."
+    # The whole exchange, each push after the text it answered.
+    third = claude.bodies[2]["messages"]
+    assert [m["role"] for m in third] == ["user", "assistant", "user", "assistant", "user"]
+    assert third[1]["content"] == "Looking at the auth code."
+    assert third[2]["content"].startswith("Guidance from the developer: use bcrypt")
+    assert third[3]["content"] == "Tried bcrypt."
+    assert third[4]["content"].startswith("Guidance from the developer: bump it")
     done = _agents(fake_redis, troubled)["a"]
     assert (done.result, done.input_tokens) == ("Looking at the auth code.\n\nTried bcrypt.\n\nDone.", 1500)
 
@@ -431,7 +438,7 @@ def test_a_trouble_line_ending_the_reply_with_no_newline_still_counts(project_ro
 def test_a_push_continues_inside_a_code_block_left_open(project_root) -> None:
     """Markers inside the continued code are neither acted on nor stripped."""
     reply = "@@node: n1\n@@trouble: not real\n```\nDone."
-    outcome, nodes, seen = _call(project_root, reply, continuation=("Code:\n```\nx = 1\n", "go"))
+    outcome, nodes, seen = _call(project_root, reply, continuation=[("Code:\n```\nx = 1\n", Reply("guidance", "go"))])
     assert nodes == []
     assert outcome.text == reply
     assert join_text("Code:\n```\nx = 1\n", outcome.text) == "Code:\n```\nx = 1\n\n" + reply
@@ -445,10 +452,10 @@ def test_the_reply_to_a_push_starts_on_a_fresh_line() -> None:
 
 
 def test_after_a_mid_line_cut_a_first_line_marker_still_counts(project_root) -> None:
-    outcome, nodes, _ = _call(project_root, "@@node: n1\nMore.", continuation=("half an ans", ""))
+    outcome, nodes, _ = _call(project_root, "@@node: n1\nMore.", continuation=[("half an ans", Reply("guidance", ""))])
     assert (nodes, outcome.text) == (["n1"], "More.")
     with pytest.raises(AgentTrouble) as raised:
-        _call(project_root, "@@trouble: x\nnever kept", continuation=("half an ans", ""))
+        _call(project_root, "@@trouble: x\nnever kept", continuation=[("half an ans", Reply("guidance", ""))])
     assert (raised.value.reason, raised.value.text) == ("x", "")
 
 

@@ -46,6 +46,9 @@ export interface RunAgentView {
   trouble_reason?: string | null;
   /** "reported" when Claude reported it, "failure" for a call that stopped early. */
   trouble_kind?: "reported" | "failure" | null;
+  /** The question it is waiting on an answer to (Story 3.8), while
+   * `waiting_input`. Null otherwise. */
+  question?: string | null;
   /** Claude's newest summarized thinking, about 4,000 characters at most. */
   thinking?: string | null;
   /** False when the model can't show its thinking (Claude 4.5 and older). */
@@ -263,6 +266,29 @@ export function pushAgent(runId: string, agentId: string, guidance: string): Pro
     { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ guidance }) },
     "Pushing failed"
   );
+}
+
+/** Answer the question an agent is waiting on (Story 3.8). The answer must
+ * not be empty. Fails with the backend's message if it is no longer waiting,
+ * e.g. because it was stopped first. */
+export async function answerAgent(runId: string, agentId: string, answer: string): Promise<void> {
+  const response = await apiFetch(`${API_BASE_URL}/api/runs/${agentPath(runId, agentId, "answer")}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ answer }),
+  });
+  if (response.status === 422) throw new Error(ANSWER_REJECTED_MESSAGE);
+  if (!response.ok) throw new Error(await readErrorMessage(response, `Sending failed (${response.status}).`));
+}
+
+/** Shown when the backend refuses an answer's text (empty, or too long). */
+export const ANSWER_REJECTED_MESSAGE = "The answer must have text and be at most 10,000 characters.";
+
+/** Stop an agent waiting on a question, as Stop does (Story 3.8). Fails,
+ * stopping nothing, if it is no longer waiting, e.g. because it was
+ * answered first, so a resumed agent is never stopped from a stale drawer. */
+export function stopWaitingAgent(runId: string, agentId: string): Promise<void> {
+  return postDecision(agentPath(runId, agentId, "stop-waiting"), {}, "Stopping failed");
 }
 
 /** Cancel an agent in trouble, as Stop does (Story 3.7). Fails if it is no

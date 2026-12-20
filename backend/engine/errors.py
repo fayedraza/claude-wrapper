@@ -32,3 +32,7 @@ class SaveFailedError(RuntimeError):
 
 class AgentNotInTroubleError(RuntimeError):
     """A push or cancel for an agent that isn't (any more) in trouble."""
+
+
+class AgentNotWaitingError(RuntimeError):
+    """An answer for an agent that isn't (any more) waiting on a question."""

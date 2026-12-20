@@ -11,7 +11,9 @@ reads only these (never checkpoint blobs):
   timestamps, and the context nodes it reported entering (`current_node`,
   `entered_nodes`, Story 3.4), and for trouble (Story 3.7) its reason,
   the text it had written so far (`kept_text`, never shown as a result), and
-  its newest thinking. Absent until the agent is first touched ("planned").
+  its newest thinking; for a question (Story 3.8), the question, with the
+  same kept text and thinking. Absent until the agent is first touched
+  ("planned").
 
 Runs are kept for good, so these keys never expire. Each write is also
 announced on the run's channel, which live streams follow (Story 3.2).
@@ -119,8 +121,9 @@ def _tokens(node: dict[str, str]) -> tuple[int | None, int | None, bool]:
     what it had used so far while streaming (output a lower bound). Work
     that was stopped counts only as cancelled tokens, never here."""
     live_in, live_out = _optional_int(node.get("live_input_tokens")), _optional_int(node.get("live_output_tokens"))
-    if node.get("status") == "trouble":
-        # Every call so far, summed when it went into trouble (Story 3.7).
+    if node.get("status") in ("trouble", "waiting_input"):
+        # Every call so far, summed when it went into trouble (Story 3.7)
+        # or asked a question (Story 3.8).
         return live_in, live_out, node.get("tokens_estimated") == "True"
     if node.get("status") == "cancelled":
         return _optional_int(node.get("input_tokens")), _optional_int(node.get("output_tokens")), False
@@ -418,7 +421,7 @@ class Mirror:
                         pipe.hset(
                             key,
                             mapping=_encode(
-                                {"status": new_status, "error": message, "finished_at": utc_now(), "kept_text": ""}
+                                {"status": new_status, "error": message, "finished_at": utc_now(), "kept_text": "", "question": ""}
                             ),
                         )
                         pipe.persist(key)
@@ -458,6 +461,7 @@ class Mirror:
                     error=node.get("error"),
                     trouble_reason=(node.get("trouble_reason") or None) if node.get("status") == "trouble" else None,
                     trouble_kind=(node.get("trouble_kind") or None) if node.get("status") == "trouble" else None,
+                    question=(node.get("question") or None) if node.get("status") == "waiting_input" else None,
                     thinking=node.get("thinking") or None,
                     thinking_available=node.get("thinking_available") != "False",
                     input_tokens=input_tokens,

@@ -13,6 +13,10 @@ Trouble (Story 3.7): an agent in trouble waits, on its thread, for a
 decision. Push saves `executing` (only if the agent is still in trouble, so
 of a push and a cancel exactly one wins) and then wakes it with the
 guidance; Cancel is a stop, which wakes it too.
+
+Questions (Story 3.8): an agent waiting on a question (`waiting_input`)
+waits the same way. An answer saves `executing` only if it is still
+waiting, then wakes it with the answer; Stop wakes it too.
 """
 
 from __future__ import annotations
@@ -24,7 +28,7 @@ from collections.abc import Iterable
 
 import redis
 
-from .errors import AgentNotInTroubleError, RunNotFoundError, StoreUnavailableError
+from .errors import AgentNotInTroubleError, AgentNotWaitingError, RunNotFoundError, StoreUnavailableError
 from .mirror import Mirror, utc_now
 from .models import TERMINAL_STATUSES, RunView
 
@@ -35,6 +39,10 @@ STOPPED_MESSAGE = "Stopped by you"
 NOT_IN_TROUBLE_MESSAGE = "This agent isn't waiting for a decision any more."
 
 NOT_RESUMABLE_MESSAGE = "This agent can no longer be resumed — cancel it instead."
+
+NOT_WAITING_MESSAGE = "This agent isn't waiting for an answer any more."
+
+NOT_ANSWERABLE_MESSAGE = "This agent can no longer be answered — stop it instead."
 
 
 def dependent_message(agent_id: str) -> str:
@@ -61,7 +69,8 @@ class StopSignal:
 
     @property
     def waiting(self) -> bool:
-        """True while the agent waits for a decision on its trouble."""
+        """True while the agent waits for a decision on its trouble, or for
+        an answer to its question."""
         return self._waiting
 
     def stop(self, reason: str = STOPPED_MESSAGE) -> None:
@@ -97,7 +106,8 @@ class StopSignal:
             return None if self._stopped else self._guidance
 
     def push(self, guidance: str) -> bool:
-        """Wake the waiting agent with `guidance`. False if it isn't waiting."""
+        """Wake the waiting agent with `guidance` (or an answer). False if it
+        isn't waiting."""
         with self._lock:
             if not self._waiting or self._stopped or self._decided.is_set():
                 return False
@@ -180,19 +190,25 @@ def _stop(
 ) -> RunView:
     """Save the stop of every unfinished agent in `messages` in one
     transaction, then close their calls. Raises only if nothing was saved.
-    With `only_if_status`, raises `AgentNotInTroubleError` unless the
-    `only_if_open` agent had that status (a cancel that lost to a push)."""
+    With `only_if_status`, raises `AgentNotInTroubleError` (or, for
+    `waiting_input`, `AgentNotWaitingError`) unless the `only_if_open` agent
+    had that status (a cancel or stop that lost to a push or answer)."""
     now = utc_now()
-    changes = {a: {"status": "cancelled", "error": m, "finished_at": now, "kept_text": ""} for a, m in messages.items()}
+    changes = {
+        a: {"status": "cancelled", "error": m, "finished_at": now, "kept_text": "", "question": ""}
+        for a, m in messages.items()
+    }
     written = mirror.transitions(run.run_id, changes, only_if_open=only_if_open, only_if_status=only_if_status)
     if only_if_status is not None and only_if_open not in written:
+        if only_if_status == "waiting_input":
+            raise AgentNotWaitingError(NOT_WAITING_MESSAGE)
         raise AgentNotInTroubleError(NOT_IN_TROUBLE_MESSAGE)
     try:
         latest = mirror.read_run(run.run_id)
     except StoreUnavailableError:
         # The stop is saved, so don't report it as failed.
         latest = run.model_copy(
-            update={"agents": [a.model_copy(update={k: v for k, v in changes[a.agent_id].items() if k != "kept_text"}) if a.agent_id in written else a for a in run.agents]}
+            update={"agents": [a.model_copy(update={k: v for k, v in changes[a.agent_id].items() if k not in ("kept_text", "question")}) if a.agent_id in written else a for a in run.agents]}
         )
     # Includes agents that were cancelled already: pressing Stop again must
     # still close a call that an earlier, interrupted stop left open.
@@ -228,20 +244,72 @@ def overall_status(statuses: Iterable[str | None]) -> str:
     return "cancelled" if found <= {"completed", "cancelled"} else "failed"
 
 
-def stop_agent(client: redis.Redis, run_id: str, agent_id: str, *, only_in_trouble: bool = False) -> RunView:
+def stop_agent(
+    client: redis.Redis,
+    run_id: str,
+    agent_id: str,
+    *,
+    only_in_trouble: bool = False,
+    only_if_waiting: bool = False,
+) -> RunView:
     """Stop one agent, and cancel everything that depends on it. If it
     finished first nothing changes: its dependents carry on with its result.
     `only_in_trouble` is Cancel on trouble (Story 3.7): it raises
     `AgentNotInTroubleError`, changing nothing, unless the agent is in
-    trouble."""
+    trouble. `only_if_waiting` is Stop on a question (Story 3.8): it raises
+    `AgentNotWaitingError`, changing nothing, unless the agent is still
+    waiting on an answer, so of an answer and a stop exactly one wins."""
     mirror = Mirror(client)
     run = mirror.read_run(run_id)
     if all(a.agent_id != agent_id for a in run.agents):
         raise RunNotFoundError(f"Run {run_id!r} has no agent {agent_id!r}.")
     messages = {agent_id: STOPPED_MESSAGE, **dict.fromkeys(_dependents(run, agent_id), dependent_message(agent_id))}
-    return _stop(
-        mirror, run, messages, only_if_open=agent_id, only_if_status="trouble" if only_in_trouble else None
+    status = "trouble" if only_in_trouble else "waiting_input" if only_if_waiting else None
+    return _stop(mirror, run, messages, only_if_open=agent_id, only_if_status=status)
+
+
+def _resume(
+    client: redis.Redis,
+    run_id: str,
+    agent_id: str,
+    reply: str,
+    *,
+    status: str,
+    field: str,
+    error: type[Exception],
+    messages: tuple[str, str],
+) -> RunView:
+    """Wake an agent paused with `status` with `reply`: save `executing`
+    (clearing `field`) only if it still has that status, then wake it.
+    Raises `error`, changing nothing, if it doesn't or nothing here is
+    waiting on it. `messages`: not paused any more, and paused with
+    nothing here to resume it."""
+    mirror = Mirror(client)
+    run = mirror.read_run(run_id)
+    if all(a.agent_id != agent_id for a in run.agents):
+        raise RunNotFoundError(f"Run {run_id!r} has no agent {agent_id!r}.")
+    not_paused, gone = messages
+    control = _control(run_id)
+    signal = control.signal(agent_id) if control is not None and control.has(agent_id) else None
+    if signal is None or not signal.waiting:
+        current = next(a.status for a in run.agents if a.agent_id == agent_id)
+        # Paused with nothing here to resume it (its process is gone).
+        raise error(gone if current == status else not_paused)
+    written = mirror.transitions(
+        run_id,
+        {agent_id: {"status": "executing", field: ""}},
+        only_if_open=agent_id,
+        only_if_status=status,
     )
+    if agent_id not in written:
+        raise error(not_paused)
+    if not signal.push(reply):
+        # Stopped in between: the stop decides, and it is saved already.
+        logger.warning("resuming %s/%s found it no longer waiting", run_id, agent_id)
+    try:
+        return mirror.read_run(run_id)
+    except StoreUnavailableError:
+        return run
 
 
 def push_agent(client: redis.Redis, run_id: str, agent_id: str, guidance: str) -> RunView:
@@ -249,31 +317,34 @@ def push_agent(client: redis.Redis, run_id: str, agent_id: str, guidance: str) -
     `executing` only if it is still in trouble, then wakes it. Raises
     `AgentNotInTroubleError` if it isn't in trouble or nothing here is
     waiting on it, changing nothing."""
-    mirror = Mirror(client)
-    run = mirror.read_run(run_id)
-    if all(a.agent_id != agent_id for a in run.agents):
-        raise RunNotFoundError(f"Run {run_id!r} has no agent {agent_id!r}.")
-    control = _control(run_id)
-    signal = control.signal(agent_id) if control is not None and control.has(agent_id) else None
-    if signal is None or not signal.waiting:
-        status = next(a.status for a in run.agents if a.agent_id == agent_id)
-        # In trouble with nothing here to resume it (its process is gone).
-        raise AgentNotInTroubleError(NOT_RESUMABLE_MESSAGE if status == "trouble" else NOT_IN_TROUBLE_MESSAGE)
-    written = mirror.transitions(
+    return _resume(
+        client,
         run_id,
-        {agent_id: {"status": "executing", "trouble_reason": ""}},
-        only_if_open=agent_id,
-        only_if_status="trouble",
+        agent_id,
+        guidance,
+        status="trouble",
+        field="trouble_reason",
+        error=AgentNotInTroubleError,
+        messages=(NOT_IN_TROUBLE_MESSAGE, NOT_RESUMABLE_MESSAGE),
     )
-    if agent_id not in written:
-        raise AgentNotInTroubleError(NOT_IN_TROUBLE_MESSAGE)
-    if not signal.push(guidance):
-        # Stopped in between: the stop decides, and it is saved already.
-        logger.warning("push of %s/%s found it no longer waiting", run_id, agent_id)
-    try:
-        return mirror.read_run(run_id)
-    except StoreUnavailableError:
-        return run
+
+
+def answer_agent(client: redis.Redis, run_id: str, agent_id: str, answer: str) -> RunView:
+    """Answer the question an agent is waiting on (Story 3.8). Saves
+    `executing` only if it is still waiting, then wakes it with the answer.
+    Raises `AgentNotWaitingError` if it isn't waiting or nothing here is
+    waiting on it, changing nothing. Of an answer and a stop, exactly one
+    wins."""
+    return _resume(
+        client,
+        run_id,
+        agent_id,
+        answer,
+        status="waiting_input",
+        field="question",
+        error=AgentNotWaitingError,
+        messages=(NOT_WAITING_MESSAGE, NOT_ANSWERABLE_MESSAGE),
+    )
 
 
 def stop_run(client: redis.Redis, run_id: str) -> RunView:
