@@ -68,6 +68,11 @@ Rules:
   unique identifier.
 - responsibility is one short, plain-language sentence describing what that
   agent does -- not a multi-step plan or a list.
+- If the intent leaves a choice open for the developer (they say they
+  haven't decided, aren't sure, or want to be asked), never make an agent
+  responsible for deciding it. Word the responsibility so the agent asks the
+  developer, e.g. "Asks the developer whether to use cookies or token
+  headers, then designs session storage."
 - task_type is the kind of work the agent does:
   - "coordinate" -- directs the others or combines their results. The main
     orchestrator is this whenever there are other agents. An agent working

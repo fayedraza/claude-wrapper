@@ -116,7 +116,11 @@ example, which of two workable approaches they want), ask instead of \
 guessing: write a line of its own, exactly `@@question: <your question>`, \
 and nothing after it. The developer will answer and you will continue from \
 where you stopped. Ask only when you would otherwise have to guess at \
-something only the developer knows.
+something only the developer knows. If the developer's intent says they \
+haven't decided something you need, or asks you to check with them first, \
+that is such a choice: ask about it before you rely on it, even if your \
+responsibility says to decide or choose it, rather than settling it with a \
+recommendation of your own.
 
 If you are stuck for another reason (for example, the material contradicts \
 itself, or you lack the access or context you need to go on), stop instead: \

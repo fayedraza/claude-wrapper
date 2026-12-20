@@ -131,6 +131,14 @@ def test_the_prompt_says_which_marker_to_use() -> None:
     assert "conflicting approaches the developer wants" not in prompt
 
 
+def test_the_prompt_says_an_undecided_choice_in_the_intent_is_asked_about() -> None:
+    prompt = " ".join(agent_call.SYSTEM_PROMPT.split())
+    question_part = prompt[prompt.index("preference or a choice") : prompt.index("stuck for another reason")]
+    assert "haven't decided something you need" in question_part
+    assert "even if your responsibility says to decide or choose it" in question_part
+    assert "rather than settling it with a recommendation" in question_part
+
+
 ANSWER = (
     "The developer answered your question.\n\n"
     "Your question:\n```\ncookie or header?\n```\n\n"
