@@ -15,6 +15,11 @@ from .secret_scan import SecretFinding
 # started has no status at all (the UI shows it as "planned").
 AgentStatus = Literal["waiting_input", "executing", "trouble", "completed", "cancelled", "failed"]
 TERMINAL_STATUSES: frozenset[str] = frozenset({"completed", "cancelled", "failed"})
+# Statuses in which an agent waits on the developer: a decision in trouble
+# (Story 3.7) or an answer to its question (Story 3.8, `waiting_input`, which
+# the engine writes only for a question). Entering one opens a pause;
+# leaving it, or finishing, closes the pause.
+PAUSE_STATUSES: frozenset[str] = frozenset({"trouble", "waiting_input"})
 
 
 class PlannedBlueprint(DagBlueprint):
@@ -168,6 +173,9 @@ class RunAgentView(BaseModel):
     file_fingerprints: dict[str, str | None] | None = None
     started_at: str | None = None
     finished_at: str | None = None
+    # Each time it waited on the developer, as [start, end]; end is None
+    # while it waits. Working time leaves these out (`engine.timing`).
+    pauses: list[tuple[str, str | None]] = []
     # The approved estimate it ran with (Story 3.5): input and output
     # together. None for kept agents and runs from before 3.5.
     estimated_tokens: int | None = None

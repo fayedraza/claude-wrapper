@@ -61,7 +61,7 @@ def asking(fake_redis, claude, start, project_root):  # noqa: F811
     claude.thinking = THOUGHT
     claude.held = {"a"}
     claude.partial = ["Reading the session code.\n", "@@question: cookie or header?\nnever kept"]
-    run_id = start(agent("a", project_root, parent_id=None), agent("b", project_root, depends_on=["a"]))
+    run_id = start(agent("a", parent_id=None), agent("b", depends_on=["a"]))
     # Within a second of the marker.
     _until(_waiting(fake_redis, run_id), seconds=1)
     claude.held = set()
@@ -231,7 +231,7 @@ def test_the_question_never_reaches_the_checkpoint(fake_redis, claude, project_r
     claude.held = {"a"}
     claude.partial = ["Secret draft.\n@@question: secret question?\n"]
     run_id = start_run(
-        save_plan(fake_redis, blueprint([agent("a", project_root, parent_id=None)])),
+        save_plan(fake_redis, blueprint([agent("a", parent_id=None)])),
         [],
         redis_client=fake_redis,
         project_root=project_root,
@@ -344,7 +344,7 @@ def test_a_failed_call_after_an_answer_goes_to_trouble_keeping_the_work(fake_red
 def test_a_question_after_trouble_shows_as_a_question(fake_redis, claude, start, project_root) -> None:  # noqa: F811
     claude.held = {"a"}
     claude.partial = ["Draft.\n@@trouble: unsure\n"]
-    run_id = start(agent("a", project_root, parent_id=None))
+    run_id = start(agent("a", parent_id=None))
     _until(_status(fake_redis, run_id, "a", "trouble"))
     claude.held = set()
     claude.script = {"a": ["More.\n@@question: which one?\n"]}
@@ -413,7 +413,7 @@ def test_answer_and_push_only_fit_their_own_pause(fake_redis, claude, asking) ->
 
 def test_answering_an_agent_not_waiting_changes_nothing(fake_redis, claude, start, project_root) -> None:  # noqa: F811
     claude.held = {"a"}
-    run_id = start(agent("a", project_root, parent_id=None), agent("c", project_root))
+    run_id = start(agent("a", parent_id=None), agent("c"))
     _until(_status(fake_redis, run_id, "c", "completed"))
     _until(lambda: "a" in claude.called)
 
@@ -426,7 +426,7 @@ def test_answering_an_agent_not_waiting_changes_nothing(fake_redis, claude, star
 
 def test_a_question_marker_in_a_code_block_is_just_text(fake_redis, claude, start, project_root) -> None:  # noqa: F811
     claude.script = {"a": ["Example:\n```\n@@question: not real\n```\nDone."]}
-    run_id = start(agent("a", project_root, parent_id=None))
+    run_id = start(agent("a", parent_id=None))
     _until(_finished(fake_redis, run_id))
     a = _agents(fake_redis, run_id)["a"]
     assert (a.status, a.result) == ("completed", "Example:\n```\n@@question: not real\n```\nDone.")
@@ -435,7 +435,7 @@ def test_a_question_marker_in_a_code_block_is_just_text(fake_redis, claude, star
 def test_both_markers_the_question_first_wins(fake_redis, claude, start, project_root) -> None:  # noqa: F811
     claude.held = {"a"}
     claude.partial = ["Draft.\n@@question: which?\n@@trouble: stuck\n"]
-    run_id = start(agent("a", project_root, parent_id=None))
+    run_id = start(agent("a", parent_id=None))
     _until(_waiting(fake_redis, run_id))
     a = _agents(fake_redis, run_id)["a"]
     assert (a.question, a.trouble_reason) == ("which?", None)
@@ -447,7 +447,7 @@ def test_reasoning_shows_live_for_an_executing_agent_and_not_for_one_not_started
     monkeypatch.setattr(dispatch, "USAGE_WRITE_INTERVAL", 0)
     claude.thinking = THOUGHT
     claude.held = {"a"}
-    run_id = start(agent("a", project_root, parent_id=None), agent("b", project_root, depends_on=["a"]))
+    run_id = start(agent("a", parent_id=None), agent("b", depends_on=["a"]))
     _until(lambda: _agents(fake_redis, run_id)["a"].thinking == THOUGHT)
     agents = _agents(fake_redis, run_id)
     # Reading it changes nothing.
@@ -457,7 +457,7 @@ def test_reasoning_shows_live_for_an_executing_agent_and_not_for_one_not_started
 
 def test_a_restart_while_waiting_is_handled_as_interrupted(fake_redis, project_root) -> None:
     mirror = Mirror(fake_redis)
-    mirror.provision_run("r", "p", blueprint([agent("a", project_root, parent_id=None)]), "m")
+    mirror.provision_run("r", "p", blueprint([agent("a", parent_id=None)]), "m")
     mirror.write_node("r", "a", status="waiting_input", question="which?", kept_text="draft")
 
     assert recover_interrupted_runs(fake_redis) == ["r"]
@@ -471,7 +471,7 @@ def test_a_restart_while_waiting_is_handled_as_interrupted(fake_redis, project_r
 
 def test_a_waiting_agent_with_no_one_waiting_must_be_stopped(fake_redis, project_root) -> None:
     mirror = Mirror(fake_redis)
-    mirror.provision_run("r", "p", blueprint([agent("a", project_root, parent_id=None)]), "m")
+    mirror.provision_run("r", "p", blueprint([agent("a", parent_id=None)]), "m")
     mirror.write_node("r", "a", status="waiting_input", question="which?")
 
     with pytest.raises(AgentNotWaitingError, match="can no longer be answered"):
@@ -493,7 +493,7 @@ def test_a_question_that_cannot_be_saved_fails_the_agent(fake_redis, claude, sta
     monkeypatch.setattr(Mirror, "transition", no_waiting)
     claude.held = {"a"}
     claude.partial = ["Draft.\n@@question: which?\n"]
-    run_id = start(agent("a", project_root, parent_id=None))
+    run_id = start(agent("a", parent_id=None))
     _until(_finished(fake_redis, run_id))
     a = _agents(fake_redis, run_id)["a"]
     assert (a.status, a.error) == ("failed", f"{dispatch.QUESTION_NOT_SAVED_MESSAGE}: which?")

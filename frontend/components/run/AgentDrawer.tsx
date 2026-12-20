@@ -63,6 +63,9 @@ const REASONING_ACCENT: Record<Framing, { rail: string; label: string; dot: stri
 interface AgentDrawerProps {
   runId: string;
   agent: RunAgentView;
+  /** The run's end once it has finished, else null (`runEndOf`), so a
+   * finished run's agent stops ticking. */
+  runEnd?: number | null;
   /** Close, by the Close button, the backdrop or Escape. The agent is unchanged. */
   onClose: () => void;
   /** Called as the drawer goes, however it goes, if it had focus: put focus
@@ -93,6 +96,7 @@ interface AgentDrawerProps {
 export default function AgentDrawer({
   runId,
   agent,
+  runEnd = null,
   onClose,
   restoreFocus,
   draft,
@@ -124,7 +128,7 @@ export default function AgentDrawer({
     currentPause.current = pauseKey;
   }, [pauseKey]);
   const id = useId();
-  const stats = agentStats(agent, useNow(isTiming(agent)));
+  const stats = agentStats(agent, useNow(isTiming(agent, runEnd)), runEnd);
   useLayoutEffect(() => {
     restoreRef.current = restoreFocus;
   }, [restoreFocus]);
@@ -274,11 +278,17 @@ export default function AgentDrawer({
           </dd>
         </div>
         <div className={STAT_CARD}>
-          <dt className="text-[10.5px] uppercase tracking-wide text-text2 dark:text-text2-dark">Time elapsed</dt>
+          <dt className="text-[10.5px] uppercase tracking-wide text-text2 dark:text-text2-dark">Time working</dt>
           <dd className="mt-[2px] text-[16px] font-bold text-text1 dark:text-text1-dark">
             {stats.time === NONE_YET ? <span aria-label="none yet">{NONE_YET}</span> : stats.time}
           </dd>
         </div>
+        {stats.waited !== null && (
+          <div className={STAT_CARD}>
+            <dt className="text-[10.5px] uppercase tracking-wide text-text2 dark:text-text2-dark">Waiting for you</dt>
+            <dd className="mt-[2px] text-[16px] font-bold text-text1 dark:text-text1-dark">{stats.waited}</dd>
+          </div>
+        )}
       </dl>
     </section>
   );

@@ -19,7 +19,7 @@ import AgentGraphPanel from "./AgentGraphPanel";
 import ResumePanel from "./ResumePanel";
 import SavePanel from "./SavePanel";
 import TaskTypeLabel from "./TaskTypeLabel";
-import { agentTelemetry, isRunTiming, isTiming, runTelemetry, useNow } from "./telemetry";
+import { agentTelemetry, isRunTiming, isTiming, runEndOf, runTelemetry, useNow } from "./telemetry";
 import TelemetryLine from "./TelemetryLine";
 import AgentDrawer, { type Decision } from "./AgentDrawer";
 import { useRun } from "./useRun";
@@ -131,6 +131,8 @@ function StopButton({ stopping, onPress, label, focusAfter, children }: StopButt
 interface RunAgentRowProps {
   runId: string;
   agent: RunAgentView;
+  /** The run's end once it has finished, else null (`runEndOf`). */
+  runEnd: number | null;
   /** In the list: open this agent's drawn context graph in a panel, given
    * the button to return focus to. Without it, the row is the canvas's
    * detail panel and shows the agent's context itself. */
@@ -145,7 +147,7 @@ interface RunAgentRowProps {
 const TROUBLE_RING = "shadow-[0_2px_8px_rgba(0,0,0,.05),0_0_0_2px_rgba(255,140,66,.30)]";
 const QUESTION_RING = "shadow-[0_2px_8px_rgba(0,0,0,.05),0_0_0_2px_rgba(245,166,35,.32)]";
 
-function RunAgentRow({ runId, agent, onViewGraph, onOpenDrawer }: RunAgentRowProps) {
+function RunAgentRow({ runId, agent, runEnd, onViewGraph, onOpenDrawer }: RunAgentRowProps) {
   const [resultOpen, setResultOpen] = useState(false);
   // Always open on the canvas, which is where its details are shown.
   const [detailsOpen, setDetailsOpen] = useState(!onViewGraph);
@@ -157,7 +159,7 @@ function RunAgentRow({ runId, agent, onViewGraph, onOpenDrawer }: RunAgentRowPro
   const stopped = agent.status === "failed" || agent.status === "cancelled";
   const summary = summaryLine(agent);
   const meta = agentMeta(agent);
-  const telemetry = agentTelemetry(agent, useNow(isTiming(agent)));
+  const telemetry = agentTelemetry(agent, useNow(isTiming(agent, runEnd)), runEnd);
   const finished = agent.status !== null && TERMINAL_STATUSES.has(agent.status);
   const stop = useStop(() => stopAgent(runId, agent.agent_id));
   const graphButtonRef = useRef<HTMLButtonElement>(null);
@@ -457,6 +459,7 @@ export default function RunStatusList({ runId, mode, onModeChange, focusOnOpen =
   const stop = useStop(() => stopRun(runId));
   const now = useNow(run !== null && isRunTiming(run));
   const totals = run ? runTelemetry(run, now) : null;
+  const runEnd = run ? runEndOf(run) : null;
   const counts = run
     ? {
         completed: run.agents.filter((a) => a.status === "completed").length,
@@ -623,6 +626,7 @@ export default function RunStatusList({ runId, mode, onModeChange, focusOnOpen =
                   key={agent.agent_id}
                   runId={runId}
                   agent={agent}
+                  runEnd={runEnd}
                   onViewGraph={(button) => {
                     graphOpenerRef.current = button;
                     setGraphAgentId(agent.agent_id);
@@ -662,6 +666,7 @@ export default function RunStatusList({ runId, mode, onModeChange, focusOnOpen =
                 key={selected.agent_id}
                 runId={runId}
                 agent={selected}
+                runEnd={runEnd}
                 onOpenDrawer={(button) => openDrawer(selected.agent_id, button)}
               />
             </ul>
@@ -671,6 +676,7 @@ export default function RunStatusList({ runId, mode, onModeChange, focusOnOpen =
       {graphAgent && (
         <AgentGraphPanel
           agent={graphAgent}
+          runEnd={runEnd}
           onClose={closeGraph}
           restoreFocus={restoreGraphFocus}
           announcement={announcement}
@@ -681,6 +687,7 @@ export default function RunStatusList({ runId, mode, onModeChange, focusOnOpen =
           key={drawerAgent.agent_id}
           runId={runId}
           agent={drawerAgent}
+          runEnd={runEnd}
           onClose={closeDrawer}
           restoreFocus={restoreDrawerFocus}
           draft={drafts[draftKey(drawerAgent)] ?? ""}

@@ -15,6 +15,8 @@ const FOCUSABLE_SELECTOR = 'button:not([disabled]), [href], input, [tabindex]:no
 
 interface AgentGraphPanelProps {
   agent: RunAgentView;
+  /** The run's end once it has finished, else null (`runEndOf`). */
+  runEnd?: number | null;
   /** Close, by the Close button, the backdrop or Escape. */
   onClose: () => void;
   /** Called as the panel goes, however it goes, if it had focus: put focus
@@ -30,12 +32,18 @@ interface AgentGraphPanelProps {
  * stays inside, and Escape closes it. Drawn over the whole page, which is
  * made inert and unscrollable meanwhile. Follows the run live.
  */
-export default function AgentGraphPanel({ agent, onClose, restoreFocus, announcement = "" }: AgentGraphPanelProps) {
+export default function AgentGraphPanel({
+  agent,
+  runEnd = null,
+  onClose,
+  restoreFocus,
+  announcement = "",
+}: AgentGraphPanelProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const restoreRef = useRef(restoreFocus);
-  const telemetry = agentTelemetry(agent, useNow(isTiming(agent)));
+  const telemetry = agentTelemetry(agent, useNow(isTiming(agent, runEnd)), runEnd);
   useLayoutEffect(() => {
     restoreRef.current = restoreFocus;
   }, [restoreFocus]);

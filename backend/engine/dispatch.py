@@ -20,7 +20,10 @@ Trouble (Story 3.7): an agent whose call ends in `AgentTrouble` is saved as
 only (never in the checkpoint), and waits on its thread, with no time
 limit, for a push or a cancel. Its dependents keep waiting with it. A push
 makes another call that continues from that text; tokens add up across
-calls, and the result is all of the text.
+calls, and the result is all of the text. Saving `trouble` opens a pause,
+and the push's `executing` (or the agent's final status) closes it, in the
+same mirror write (`Mirror.transitions`), so working time leaves the wait
+out (`engine.timing`).
 
 Questions (Story 3.8) take the same path: an agent whose call ends in
 `AgentQuestion` is saved as `waiting_input` with its question, and waits

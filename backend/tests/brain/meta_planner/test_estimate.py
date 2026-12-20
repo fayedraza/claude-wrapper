@@ -3,7 +3,6 @@ token, time and cost estimate (I/O matrix of spec-estimate-accuracy)."""
 
 import json
 import statistics
-from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -23,6 +22,7 @@ from brain.meta_planner.estimate import (
 from brain.meta_planner.models import AgentSpec, DagBlueprint, Node
 from brain.meta_planner.preflight import PreflightDecision, apply_decisions
 from brain.meta_planner.prompt_limits import MAX_EMBEDDED_CHARS, MAX_FILE_CHARS
+from engine.timing import agent_timing
 
 FIXTURE = Path(__file__).parent / "fixtures" / "recorded_runs.json"
 NOWHERE = Path("/nonexistent")
@@ -60,8 +60,12 @@ def _framing_tokens(agent: AgentSpec, intent: str = "i") -> int:
 
 
 def _seconds(agent: dict) -> float:
-    start, end = (datetime.fromisoformat(agent[k].replace("Z", "+00:00")) for k in ("started_at", "finished_at"))
-    return (end - start).total_seconds()
+    """Working time: time waited on the developer is not the agent's work.
+    Agents recorded before pauses were kept had none recorded."""
+    assert agent["started_at"] and agent["finished_at"], f"{agent['agent_id']} has no start or finish recorded"
+    timing = agent_timing(agent["started_at"], agent["finished_at"], agent.get("pauses", []), now=0)
+    assert timing is not None, f"{agent['agent_id']} has an unreadable start"
+    return timing.working
 
 
 def _recorded_runs() -> list[tuple[dict, DagBlueprint]]:

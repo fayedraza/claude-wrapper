@@ -10,6 +10,7 @@ import { apiFetch } from "@/lib/api-fetch";
 import type { ContextGraphNode, PlannedBlueprint, TaskType } from "@/lib/meta-planner-api";
 import type { PreflightDecision } from "@/lib/preflight-api";
 import { readErrorMessage } from "@/lib/settings-api";
+import type { Pause } from "@/lib/timing";
 
 /** Architecture status enum. Only the Engine writes it. */
 export type AgentStatus = "waiting_input" | "executing" | "trouble" | "completed" | "cancelled" | "failed";
@@ -66,6 +67,10 @@ export interface RunAgentView {
   kept_from?: string | null;
   started_at: string | null;
   finished_at: string | null;
+  /** Each time it waited on the developer, as [start, end]; end is null
+   * while it waits. Working time leaves these out (`lib/timing.ts`).
+   * Missing for runs from before pauses were recorded. */
+  pauses?: Pause[] | null;
   /** The approved estimate it ran with (Story 3.5), input and output
    * together. Null for kept agents; missing for runs from before Story 3.5. */
   estimated_tokens?: number | null;

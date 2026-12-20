@@ -1,0 +1,575 @@
+{
+  "note": "Working time vs time waited on the developer. Shared by backend/tests/engine/test_timing.py (engine/timing.py) and tests/e2e/timing.spec.ts (frontend/lib/timing.ts), so both sides apply one rule. A number is seconds after `base`, a string is used as written (to test unreadable times), null is no time; anything else in `pauses` is passed as is. An agent without `pauses` is from an older run and had none. `end` is where the run is measured to (now while it runs, else its end); with `run_finished`, the run has ended at `end`.",
+  "base": "2026-12-20T10:00:00Z",
+  "cases": [
+    {
+      "name": "no pause",
+      "now": 500,
+      "end": 90,
+      "agents": [
+        {
+          "started_at": 0,
+          "finished_at": 90,
+          "pauses": []
+        }
+      ],
+      "expect_agents": [
+        {
+          "working": 90,
+          "waited": 0,
+          "paused": false
+        }
+      ],
+      "expect_run": {
+        "working": 90,
+        "waited": 0,
+        "paused": false
+      }
+    },
+    {
+      "name": "paused then pushed",
+      "now": 20000,
+      "end": 10890,
+      "agents": [
+        {
+          "started_at": 0,
+          "finished_at": 10890,
+          "pauses": [
+            [
+              60,
+              10860
+            ]
+          ]
+        }
+      ],
+      "expect_agents": [
+        {
+          "working": 90,
+          "waited": 10800,
+          "paused": false
+        }
+      ],
+      "expect_run": {
+        "working": 90,
+        "waited": 10800,
+        "paused": false
+      }
+    },
+    {
+      "name": "live, paused now",
+      "now": 60,
+      "end": 60,
+      "agents": [
+        {
+          "started_at": 0,
+          "finished_at": null,
+          "pauses": [
+            [
+              40,
+              null
+            ]
+          ]
+        }
+      ],
+      "expect_agents": [
+        {
+          "working": 40,
+          "waited": 20,
+          "paused": true
+        }
+      ],
+      "expect_run": {
+        "working": 40,
+        "waited": 20,
+        "paused": true
+      }
+    },
+    {
+      "name": "two pauses",
+      "now": 500,
+      "end": 100,
+      "agents": [
+        {
+          "started_at": 0,
+          "finished_at": 100,
+          "pauses": [
+            [
+              10,
+              20
+            ],
+            [
+              30,
+              80
+            ]
+          ]
+        }
+      ],
+      "expect_agents": [
+        {
+          "working": 40,
+          "waited": 60,
+          "paused": false
+        }
+      ],
+      "expect_run": {
+        "working": 40,
+        "waited": 60,
+        "paused": false
+      }
+    },
+    {
+      "name": "stopped while paused",
+      "now": 9000,
+      "end": 3660,
+      "agents": [
+        {
+          "started_at": 0,
+          "finished_at": 3660,
+          "pauses": [
+            [
+              60,
+              3660
+            ]
+          ]
+        }
+      ],
+      "expect_agents": [
+        {
+          "working": 60,
+          "waited": 3600,
+          "paused": false
+        }
+      ],
+      "expect_run": {
+        "working": 60,
+        "waited": 3600,
+        "paused": false
+      }
+    },
+    {
+      "name": "run, one agent paused while another works",
+      "now": 500,
+      "end": 120,
+      "agents": [
+        {
+          "started_at": 0,
+          "finished_at": 120,
+          "pauses": [
+            [
+              10,
+              110
+            ]
+          ]
+        },
+        {
+          "started_at": 0,
+          "finished_at": 100,
+          "pauses": []
+        }
+      ],
+      "expect_agents": [
+        {
+          "working": 20,
+          "waited": 100,
+          "paused": false
+        },
+        {
+          "working": 100,
+          "waited": 0,
+          "paused": false
+        }
+      ],
+      "expect_run": {
+        "working": 110,
+        "waited": 10,
+        "paused": false
+      }
+    },
+    {
+      "name": "run, only paused agents, a dependent waiting",
+      "now": 9000,
+      "end": 7350,
+      "agents": [
+        {
+          "started_at": 0,
+          "finished_at": 7290,
+          "pauses": [
+            [
+              60,
+              7260
+            ]
+          ]
+        },
+        {
+          "started_at": 7290,
+          "finished_at": 7350,
+          "pauses": []
+        },
+        {
+          "started_at": null,
+          "finished_at": null,
+          "pauses": []
+        }
+      ],
+      "expect_agents": [
+        {
+          "working": 90,
+          "waited": 7200,
+          "paused": false
+        },
+        {
+          "working": 60,
+          "waited": 0,
+          "paused": false
+        },
+        null
+      ],
+      "expect_run": {
+        "working": 150,
+        "waited": 7200,
+        "paused": false
+      }
+    },
+    {
+      "name": "live run blocked now while another agent is waiting to start",
+      "now": 100,
+      "end": 100,
+      "agents": [
+        {
+          "started_at": 0,
+          "finished_at": 30,
+          "pauses": []
+        },
+        {
+          "started_at": 30,
+          "finished_at": null,
+          "pauses": [
+            [
+              50,
+              null
+            ]
+          ]
+        }
+      ],
+      "expect_agents": [
+        {
+          "working": 30,
+          "waited": 0,
+          "paused": false
+        },
+        {
+          "working": 20,
+          "waited": 50,
+          "paused": true
+        }
+      ],
+      "expect_run": {
+        "working": 50,
+        "waited": 50,
+        "paused": true
+      }
+    },
+    {
+      "name": "live run, paused agent while another still works",
+      "now": 100,
+      "end": 100,
+      "agents": [
+        {
+          "started_at": 0,
+          "finished_at": null,
+          "pauses": []
+        },
+        {
+          "started_at": 0,
+          "finished_at": null,
+          "pauses": [
+            [
+              50,
+              null
+            ]
+          ]
+        }
+      ],
+      "expect_agents": [
+        {
+          "working": 100,
+          "waited": 0,
+          "paused": false
+        },
+        {
+          "working": 50,
+          "waited": 50,
+          "paused": true
+        }
+      ],
+      "expect_run": {
+        "working": 100,
+        "waited": 0,
+        "paused": false
+      }
+    },
+    {
+      "name": "older saved run, no pauses recorded",
+      "now": 500,
+      "end": 45,
+      "agents": [
+        {
+          "started_at": 0,
+          "finished_at": 45
+        }
+      ],
+      "expect_agents": [
+        {
+          "working": 45,
+          "waited": 0,
+          "paused": false
+        }
+      ],
+      "expect_run": {
+        "working": 45,
+        "waited": 0,
+        "paused": false
+      }
+    },
+    {
+      "name": "not started",
+      "now": 500,
+      "end": 500,
+      "agents": [
+        {
+          "started_at": null,
+          "finished_at": null,
+          "pauses": []
+        }
+      ],
+      "expect_agents": [
+        null
+      ],
+      "expect_run": null
+    },
+    {
+      "name": "a pause with a missing or null end is open",
+      "now": 60,
+      "end": 60,
+      "agents": [
+        {
+          "started_at": 0,
+          "finished_at": null,
+          "pauses": [
+            [
+              40
+            ]
+          ]
+        },
+        {
+          "started_at": 0,
+          "finished_at": null,
+          "pauses": [
+            [
+              45,
+              null
+            ]
+          ]
+        }
+      ],
+      "expect_agents": [
+        {
+          "working": 40,
+          "waited": 20,
+          "paused": true
+        },
+        {
+          "working": 45,
+          "waited": 15,
+          "paused": true
+        }
+      ],
+      "expect_run": {
+        "working": 45,
+        "waited": 15,
+        "paused": true
+      }
+    },
+    {
+      "name": "an unreadable pause start or end is ignored",
+      "now": 500,
+      "end": 100,
+      "agents": [
+        {
+          "started_at": 0,
+          "finished_at": 100,
+          "pauses": [
+            [
+              "garbage",
+              50
+            ],
+            [
+              10,
+              "not a time"
+            ],
+            [
+              15,
+              "2026-13-45T00:00:00Z"
+            ],
+            [
+              20,
+              30
+            ],
+            "x",
+            []
+          ]
+        }
+      ],
+      "expect_agents": [
+        {
+          "working": 90,
+          "waited": 10,
+          "paused": false
+        }
+      ],
+      "expect_run": {
+        "working": 90,
+        "waited": 10,
+        "paused": false
+      }
+    },
+    {
+      "name": "an unreadable started_at leaves the agent out",
+      "now": 500,
+      "end": 30,
+      "agents": [
+        {
+          "started_at": "yesterday",
+          "finished_at": 50,
+          "pauses": [
+            [
+              0,
+              null
+            ]
+          ]
+        },
+        {
+          "started_at": 0,
+          "finished_at": 30,
+          "pauses": []
+        }
+      ],
+      "expect_agents": [
+        null,
+        {
+          "working": 30,
+          "waited": 0,
+          "paused": false
+        }
+      ],
+      "expect_run": {
+        "working": 30,
+        "waited": 0,
+        "paused": false
+      }
+    },
+    {
+      "name": "paused at the very moment it started",
+      "now": 0,
+      "end": 0,
+      "agents": [
+        {
+          "started_at": 0,
+          "finished_at": null,
+          "pauses": [
+            [
+              0,
+              null
+            ]
+          ]
+        }
+      ],
+      "expect_agents": [
+        {
+          "working": 0,
+          "waited": 0,
+          "paused": true
+        }
+      ],
+      "expect_run": {
+        "working": 0,
+        "waited": 0,
+        "paused": true
+      }
+    },
+    {
+      "name": "finished run: an agent with no finish measures to the run end and is not paused",
+      "now": 9999,
+      "end": 100,
+      "run_finished": true,
+      "agents": [
+        {
+          "started_at": 0,
+          "finished_at": null,
+          "pauses": [
+            [
+              50,
+              null
+            ]
+          ]
+        },
+        {
+          "started_at": 0,
+          "finished_at": 20,
+          "pauses": []
+        }
+      ],
+      "expect_agents": [
+        {
+          "working": 50,
+          "waited": 50,
+          "paused": false
+        },
+        {
+          "working": 20,
+          "waited": 0,
+          "paused": false
+        }
+      ],
+      "expect_run": {
+        "working": 50,
+        "waited": 50,
+        "paused": false
+      }
+    },
+    {
+      "name": "a gap with no agent active counts as working",
+      "now": 500,
+      "end": 20,
+      "agents": [
+        {
+          "started_at": 0,
+          "finished_at": 10,
+          "pauses": []
+        },
+        {
+          "started_at": 15,
+          "finished_at": 20,
+          "pauses": []
+        }
+      ],
+      "expect_agents": [
+        {
+          "working": 10,
+          "waited": 0,
+          "paused": false
+        },
+        {
+          "working": 5,
+          "waited": 0,
+          "paused": false
+        }
+      ],
+      "expect_run": {
+        "working": 20,
+        "waited": 0,
+        "paused": false
+      }
+    }
+  ]
+}

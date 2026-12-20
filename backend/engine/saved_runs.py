@@ -44,8 +44,8 @@ logger = logging.getLogger(__name__)
 
 OUTPUT_DIR_NAME = "claude-wrapper-output"
 # 2 added task types, 3 the flight path record, 4 each agent's approved
-# estimate. Older files can still be read.
-FORMAT_VERSION = 4
+# estimate, 5 each agent's pauses. Older files can still be read.
+FORMAT_VERSION = 5
 MAX_RUN_FILE_BYTES = 20 * 1024 * 1024
 # Far beyond any real plan; they bound the work a hostile file can cause.
 MAX_AGENTS = 200
@@ -75,6 +75,10 @@ class SavedEnteredNode(_Strict):
     at: Timestamp
 
 
+# Far beyond any real run: one pause per time an agent waited on you.
+MAX_PAUSES = 1000
+
+
 class SavedAgent(_Strict):
     agent_id: AgentId
     responsibility: str
@@ -102,10 +106,13 @@ class SavedAgent(_Strict):
     # older files.
     estimated_tokens: Tokens | None = None
     estimated_duration_seconds: Seconds | None = None
+    # Format 5: each wait on the developer, [start, end]. Older files had
+    # none recorded. A finished agent has no open pause.
+    pauses: Annotated[list[tuple[Timestamp, Timestamp]], Field(max_length=MAX_PAUSES)] = []
 
 
 class SavedRun(_Strict):
-    version: Literal[1, 2, 3, 4]
+    version: Literal[1, 2, 3, 4, 5]
     run_id: RunId
     intent: str
     model: str
@@ -307,6 +314,10 @@ def _snapshot(client: redis.Redis, run_id: str) -> SavedRun:
     agents = []
     for agent in run.agents:
         data = agent.model_dump(include=set(SavedAgent.model_fields))
+        # Finishing closes a pause; one left open ends where the agent did,
+        # or the run, or else (no end known) where it began: never at None.
+        end = agent.finished_at or run.finished_at
+        data["pauses"] = [(start, stop or end or start) for start, stop in data["pauses"]]
         agents.append({**data, "status": data["status"] if data["status"] in TERMINAL_STATUSES else None})
     try:
         return SavedRun.model_validate(

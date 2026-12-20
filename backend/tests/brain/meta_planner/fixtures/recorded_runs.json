@@ -1,5 +1,5 @@
 {
- "note": "Recorded runs (all on this machine as of 2026-12-20) used to check the pre-run estimate against real usage. Results and reasoning removed.",
+ "note": "Recorded runs (all on this machine as of 2026-12-20) used to check the pre-run estimate against real usage. Results and reasoning removed. Times are compared as working time (engine.timing): these runs predate recorded pauses, so an agent without `pauses` had none.",
  "runs": [
   {
    "run_id": "f4e74bc3e38245a7b7444d7e9f14dba1",
