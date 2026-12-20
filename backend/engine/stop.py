@@ -83,6 +83,11 @@ class StopSignal:
             if self._stopped:
                 self._decided.set()
 
+    def drop_decision(self) -> None:
+        """The agent won't wait after all (its trouble wasn't saved)."""
+        with self._lock:
+            self._waiting = False
+
     def await_decision(self) -> str | None:
         """Wait, with no time limit, for a push or a stop. The guidance
         pushed, or None if the agent was stopped."""

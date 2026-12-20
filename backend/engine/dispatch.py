@@ -64,6 +64,11 @@ USAGE_WRITE_INTERVAL = 0.5
 # Backoff (seconds) between attempts for the run's final mirror writes.
 FINAL_WRITE_BACKOFF = (0.5, 1.0, 2.0)
 
+# Backoff (seconds) between attempts to save that an agent is in trouble.
+TROUBLE_WRITE_BACKOFF = (0.2, 0.5)
+
+TROUBLE_NOT_SAVED_MESSAGE = "This agent needed a decision, but that couldn't be saved"
+
 
 def _guarded(description: str, write: Callable[[], object]) -> None:
     """One agent's mirror write must never abort the graph: the checkpointed
@@ -248,6 +253,19 @@ def build_graph(
             continuation: tuple[str, str] | None = None
             use_thinking = True
             fingerprints = None
+
+            def save_trouble(fields: dict[str, Any]) -> bool | None:
+                """Save the trouble status: True once saved, False if the
+                agent was stopped meanwhile, None if Redis kept failing."""
+                for attempt in range(len(TROUBLE_WRITE_BACKOFF) + 1):
+                    try:
+                        return mirror.transition(run_id, agent_id, **fields)
+                    except Exception:  # noqa: BLE001
+                        logger.exception("trouble write failed: %s/%s", run_id, agent_id)
+                        if attempt < len(TROUBLE_WRITE_BACKOFF):
+                            time.sleep(TROUBLE_WRITE_BACKOFF[attempt])
+                return None
+
             while True:
                 thinking.update(text="", cut=False, dirty=continuation is not None)
                 try:
@@ -270,45 +288,31 @@ def build_graph(
                 except AgentStopped as exc:
                     return stopped(**totals(exc.input_tokens, exc.output_tokens))
                 except AgentTrouble as exc:
+                    trouble = (exc.reason, "reported" if exc.reported else "failure")
                     sums = totals(exc.input_tokens, exc.output_tokens)
                     estimated = estimated or exc.estimated or sums["output_tokens"] > base["output_tokens"] + exc.output_tokens
                     kept = join_text(kept, exc.text)
                     use_thinking = use_thinking and exc.thinking_available
-                    base.update(sums)
-                    live.update(sums)
-                    stop.expect_decision()
-                    if not write(
-                        "trouble",
-                        status="trouble",
-                        trouble_reason=exc.reason,
-                        trouble_kind="reported" if exc.reported else "failure",
-                        kept_text=kept,
-                        live_input_tokens=sums["input_tokens"],
-                        live_output_tokens=sums["output_tokens"],
-                        tokens_estimated=estimated,
-                        thinking=shown_thinking(),
-                        thinking_available=use_thinking,
-                    ):
-                        return stopped(**sums)
-                    thinking["dirty"] = False
-                    guidance = stop.await_decision()
-                    if guidance is None:
-                        return stopped(**sums)
-                    # The push saved `executing`; carry on from the text kept.
-                    continuation = (kept, guidance)
-                    continue
                 except AgentCallError as exc:
-                    message = str(exc)
-                    if exc.input_tokens or exc.output_tokens or live:
-                        spent = totals(exc.input_tokens, exc.output_tokens)
-                        estimated = (
-                            estimated or exc.estimated or spent["output_tokens"] > base["output_tokens"] + exc.output_tokens
-                        )
+                    if continuation is None:
+                        message = str(exc)
+                        if exc.input_tokens or exc.output_tokens or live:
+                            spent = totals(exc.input_tokens, exc.output_tokens)
+                            estimated = (
+                                estimated or exc.estimated or spent["output_tokens"] > base["output_tokens"] + exc.output_tokens
+                            )
+                        break
+                    # After a push, a failure must not throw away the work so
+                    # far: back to trouble, so the developer can push again.
+                    trouble = (str(exc), "failure")
+                    sums = totals(exc.input_tokens, exc.output_tokens)
+                    estimated = estimated or exc.estimated or sums["output_tokens"] > base["output_tokens"] + exc.output_tokens
                 except Exception as exc:  # noqa: BLE001 -- any agent error fails only this agent
                     logger.exception("agent %s in run %s failed", agent_id, run_id)
                     message = f"Unexpected error: {exc}"
                     if live:
                         spent, estimated = totals(0, 0), True
+                    break
                 else:
                     text = join_text(kept, outcome.text).strip()
                     sums = {
@@ -332,7 +336,39 @@ def build_graph(
                     ):
                         return {"statuses": {agent_id: "completed"}, "results": {agent_id: text}}
                     return stopped(**sums)
-                break
+
+                # In trouble: save it, then wait for a push or a stop.
+                base.update(sums)
+                live.update(sums)
+                stop.expect_decision()
+                fields = {
+                    "status": "trouble",
+                    "trouble_reason": trouble[0],
+                    "trouble_kind": trouble[1],
+                    "kept_text": kept,
+                    "live_input_tokens": sums["input_tokens"],
+                    "live_output_tokens": sums["output_tokens"],
+                    "tokens_estimated": estimated,
+                    "thinking": shown_thinking(),
+                    "thinking_available": use_thinking,
+                }
+                saved = save_trouble(fields)
+                if saved is False:
+                    stop.drop_decision()
+                    return stopped(**sums)
+                if saved is None:
+                    # Waiting while the mirror says executing would hang for
+                    # good, with nothing able to push it: fail it instead.
+                    stop.drop_decision()
+                    message = f"{TROUBLE_NOT_SAVED_MESSAGE}: {trouble[0]}"
+                    spent = dict(sums)
+                    break
+                thinking["dirty"] = False
+                guidance = stop.await_decision()
+                if guidance is None:
+                    return stopped(**sums)
+                # The push saved `executing`; carry on from the text kept.
+                continuation = (kept, guidance)
 
             if write(
                 "failed",

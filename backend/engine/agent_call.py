@@ -164,32 +164,26 @@ def trouble_of(line: str) -> str | None:
     return match.group(1).strip()[:MAX_REASON_CHARS] or DEFAULT_TROUBLE_REASON
 
 
-def _seeded_fences(prefix: str) -> tuple[_Fences, str]:
-    """Fence state after the text written before a push (Story 3.7), and
-    that text's unfinished last line, which the next reply continues."""
+def _seeded_fences(prefix: str) -> _Fences:
+    """Fence state after the text written before a push (Story 3.7). The
+    reply to a push starts on a fresh line, so every line of it counts,
+    an unfinished last one included."""
     fences = _Fences()
-    if not prefix:
-        return fences, ""
-    *complete, partial = prefix.split("\n")
-    for line in complete:
+    for line in prefix.split("\n") if prefix else []:
         fences.inside_after(line)
-    return fences, partial
+    return fences
 
 
 def strip_markers(text: str, *, upto_trouble: bool = False, prefix: str = "") -> str:
     """`text` without its marker lines (any id, known or not, and trouble
     lines). Lines inside fenced code blocks are kept as they are. With
     `upto_trouble`, only the text before the first trouble line. `prefix`
-    is text written before this, which `text` continues: a code block it
-    left open is still open, and a line it left unfinished is finished by
-    the first line here, which is never a marker."""
-    fences, partial = _seeded_fences(prefix)
+    is text written before a push: a code block it left open is still
+    open here."""
+    fences = _seeded_fences(prefix)
     kept: list[str] = []
-    for index, line in enumerate(text.split("\n")):
-        if index == 0 and partial:
-            fences.inside_after(partial + line)
-            kept.append(line)
-        elif fences.inside_after(line):
+    for line in text.split("\n"):
+        if fences.inside_after(line):
             kept.append(line)
         elif trouble_of(line) is not None:
             if upto_trouble:
@@ -217,11 +211,10 @@ class NodeMarkers:
         self._agent_id = agent_id
         self._on_node = on_node
         self._on_trouble = on_trouble
-        # Continuing text written before a push: its fences, and whether
-        # the first line here finishes a line of it (never a marker then).
+        # Continuing text written before a push: a code block it left open
+        # is still open.
         self.prefix_text = prefix
-        self._fences, partial = _seeded_fences(prefix)
-        self._continuing = bool(partial)
+        self._fences = _seeded_fences(prefix)
         self._buffer = ""
         self.current: str | None = None
         # The reason of the first trouble line, once one is seen.
@@ -240,10 +233,6 @@ class NodeMarkers:
             self._line(line)
 
     def _line(self, line: str) -> None:
-        if self._continuing:
-            self._continuing = False
-            self._fences.inside_after(line)
-            return
         if self._fences.inside_after(line):
             return
         reason = trouble_of(line)
@@ -528,10 +517,9 @@ def call_agent(
     written before and the developer's guidance, for a push. Without
     `thinking`, or if the model refuses it, no thinking is asked for.
 
-    Text is returned (and carried by `AgentTrouble`) unstripped at the end
-    where that matters for a push: it ends with a newline if the reply
-    stopped at the end of a line, and a continuation keeps its leading
-    text if it finishes an unfinished line. `join_text` joins the parts."""
+    Text is returned (and carried by `AgentTrouble`) with a trailing
+    newline if the reply stopped at the end of a line; `join_text` joins
+    the parts."""
     user_message = build_user_message(intent, agent, dependency_results, project_root)
     request: dict[str, Any] = {
         "model": model.model,
@@ -557,7 +545,7 @@ def call_agent(
     def trouble(reason: str) -> AgentTrouble:
         return AgentTrouble(
             reason,
-            _finish(spent.text, prefix),
+            _finish(spent.text),
             spent.input_tokens,
             spent.output_tokens,
             estimated=True,
@@ -604,7 +592,7 @@ def call_agent(
         # after that a retry would pay for the whole reply again.
         raise trouble(DROPPED_MESSAGE if spent.text or spent.input_tokens else UNREACHABLE_MESSAGE) from exc
 
-    text = _finish(_text_of(response, upto_trouble=marks.trouble is not None, prefix=prefix), prefix)
+    text = _finish(_text_of(response, upto_trouble=marks.trouble is not None, prefix=prefix))
     if marks.trouble is not None:
         # The stream was ended at the marker, so Claude never reported its
         # output: the counts are a lower bound.
@@ -749,12 +737,10 @@ def _text_of(message: Any, *, upto_trouble: bool = False, prefix: str = "") -> s
     return stripped
 
 
-def _finish(text: str, prefix: str = "") -> str:
+def _finish(text: str) -> str:
     """Trim a reply's text, keeping what a push needs: whether it ended at
-    the end of a line (a trailing newline), and, when it finishes an
-    unfinished line of `prefix`, its leading text."""
-    if not (prefix and not prefix.endswith("\n")):
-        text = text.lstrip()
+    the end of a line (a trailing newline)."""
+    text = text.lstrip()
     if not text.strip():
         return ""
     body = text.rstrip(" \t")
@@ -762,15 +748,16 @@ def _finish(text: str, prefix: str = "") -> str:
 
 
 def join_text(kept: str, more: str) -> str:
-    """Text written before a push, then what followed it. Cut mid-line,
-    the two join directly; at the end of a line, as paragraphs."""
+    """Text written before a push, then what followed it. The reply to a
+    push starts on a fresh line: cut mid-line, the two join with a line
+    break; at the end of a line, as paragraphs."""
     if not kept.strip():
         return more
     if not more.strip():
         return kept
     if kept.endswith("\n"):
         return f"{kept.rstrip()}\n\n{more.lstrip()}"
-    return kept + more
+    return f"{kept.rstrip()}\n{more.lstrip()}"
 
 
 def _usage_of(message: Any) -> tuple[int, int]:
