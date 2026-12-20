@@ -222,6 +222,7 @@ Findings surfaced incidentally during review that are pre-existing or out of sco
 
 - source_spec: `_bmad-output/implementation-artifacts/spec-3-6-stop-agent.md`
   summary: Stopping an agent must also end the tool processes it started, once agents can use MCP servers (Epic 4).
+  PLANNED: Story 4.1 (agents use the MCP servers I approve) owns this, per the approved change proposal of 2026-12-20 (`_bmad-output/planning-artifacts/sprint-change-proposal-2026-12-20.md`).
   evidence: FR-16 and NFR-3 require no orphaned processes after a stop. Agents start none today, so Story 3.6 only closes the Claude connection. When MCP servers run per agent, tie their lifetime to the agent's `StopSignal` in `backend/engine/stop.py`, and clean up after a backend restart.
 
 - source_spec: `_bmad-output/implementation-artifacts/spec-3-4b-drawn-context-graph.md`
@@ -262,3 +263,7 @@ Findings surfaced incidentally during review that are pre-existing or out of sco
 - source_spec: `_bmad-output/implementation-artifacts/spec-1-5-choose-project.md`
   summary: Story 1.5b, git actions in the project chooser: clone a repo into a chosen folder, a branch step for git repos (keep, switch to, or create a branch), and an option to create a repo (`git init`) for a new folder or an existing folder without git.
   evidence: Split from Story 1.5 by the developer (2026-12-20) to keep git process handling in its own review. Decisions already made: clone uses the developer's own git setup (SSH keys, credential helper) with `GIT_TERMINAL_PROMPT=0`, credentials are never asked for, stored, logged or shown; only https, ssh and user@host:path URLs; cancellable, 10-minute timeout, partial folder removed on cancel or failure, git's error shown; the branch step lists local and remote branches with the current one preselected, and switching or creating is refused while the folder has uncommitted changes (never stash, discard or commit); `git init` uses the developer's own git identity. Build right after 1.5a.
+  RESOLVED: built as Story 1.5b in PR #30 (`_bmad-output/implementation-artifacts/spec-1-5b-git-actions.md`).
+- source_spec: `_bmad-output/planning-artifacts/sprint-change-proposal-2026-12-20.md`
+  summary: The live DAG canvas card doesn't show an agent's "context gained so far" (Story 3.3 AC); it is shown only on the per-agent context graph (Story 3.4).
+  evidence: Found by the Epic 3 audit for the 2026-12-20 change proposal. Minor and not MCP-related; Epic 3 was closed with this left open.
