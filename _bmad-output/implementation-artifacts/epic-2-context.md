@@ -4,7 +4,7 @@
 
 ## Goal
 
-After a developer submits a plain-language intent, the Meta-Planner decomposes it into a concrete set of agents, builds a per-agent context graph, selects a token-efficient route through that graph (the "flight path"), and predicts token/time cost — all before anything executes and before any file/MCP access is gated. This is the product's core differentiator: it replaces an opaque terminal hand-off with a visible, inspectable plan the developer can judge for correctness and efficiency before committing to a run. Epic 2 is the critical-path epic — every downstream epic (Approve & Run, Dynamic Tool Synthesis, Post-Run Audit) depends entirely on the DAG blueprint, context graphs, and flight paths it produces, so correctness here matters more than in any other epic.
+After a developer submits a plain-language intent, the Meta-Planner decomposes it into a concrete set of agents, builds a per-agent context graph, selects a token-efficient route through that graph (the "flight path"), and predicts token/time cost — all before anything executes and before any file/MCP access is gated. This is the product's core differentiator: it replaces an opaque terminal hand-off with a visible, inspectable plan the developer can judge for correctness and efficiency before committing to a run. Epic 2 is the critical-path epic — every downstream epic (Approve & Run, MCP Tools: Use, Find, Build, Post-Run Audit) depends entirely on the DAG blueprint, context graphs, and flight paths it produces, so correctness here matters more than in any other epic.
 
 ## Stories
 
