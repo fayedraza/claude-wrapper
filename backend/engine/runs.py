@@ -27,7 +27,7 @@ from .git_state import git_state
 from .mirror import CHECKPOINT_TTL_SECONDS, Mirror, run_key, utc_now
 from .models import RunAgentView, RunList, RunSummary, RunView
 from .plan_store import load_plan, load_resume_note
-from .resume import agents_to_run, with_kept_agents
+from .resume import agents_to_run, kept_results, with_kept_agents
 from .saved_runs import list_saved
 from .stop import RunControl, register, unregister
 from .store import redis_call
@@ -75,11 +75,18 @@ def start_run(
         return existing
     mirror = Mirror(redis_client)
     note = load_resume_note(redis_client, plan_id)
-    approved = apply_decisions(agents_to_run(plan, note), decisions, project_root)
-    source: RunView | None = None
+    # A resumed run's kept results are part of its agents' estimates.
+    source = mirror.read_run(note.run_id) if note is not None else None
+    approved = apply_decisions(
+        agents_to_run(plan, note),
+        decisions,
+        project_root,
+        model=model.model,
+        kept_results=kept_results(source, note),
+        planned=plan,
+    )
     kept: list[RunAgentView] = []
-    if note is not None:
-        source = mirror.read_run(note.run_id)
+    if source is not None and note is not None:
         if source.resumed_by:
             return source.resumed_by
         approved = with_kept_agents(approved, plan, source)

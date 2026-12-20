@@ -48,26 +48,26 @@ export interface AgentSpec {
   /** Story 2.3, always server-computed: ordered node_ids of this agent's
    * `required` nodes only. */
   flight_path: string[];
-  /** Story 2.3, always server-computed: total token-cost estimate across
-   * `flight_path`. */
+  /** Always server-computed (backend `estimate.py`): estimated input plus output tokens for this
+   * agent's call. */
   estimated_tokens: number;
-  /** Story 2.3, always server-computed: total duration estimate (seconds)
-   * across `flight_path`. */
+  /** Always server-computed (backend `estimate.py`): estimated duration (seconds) of this agent's
+   * call. */
   estimated_duration_seconds: number;
-  /** Story 2.3, always server-computed: dollar-cost estimate for
-   * `estimated_tokens`, at a placeholder fixed rate (no per-agent model is
-   * pinned yet). */
+  /** Always server-computed (backend `estimate.py`): estimated dollar cost of this agent's call at
+   * the configured model's input and output prices. */
   estimated_cost_usd: number;
 }
 
 export interface DagBlueprint {
   intent: string;
   agents: AgentSpec[];
-  /** Story 2.3, always server-computed: sum of every agent's own `estimated_tokens`. */
+  /** Always server-computed (backend `estimate.py`): sum of every agent's own `estimated_tokens`. */
   aggregate_estimated_tokens: number;
-  /** Story 2.3, always server-computed: sum of every agent's own `estimated_duration_seconds`. */
+  /** Always server-computed (backend `estimate.py`): the longest chain of `estimated_duration_seconds`
+   * through `depends_on`, since independent agents run in parallel. */
   aggregate_estimated_duration_seconds: number;
-  /** Story 2.3, always server-computed: sum of every agent's own `estimated_cost_usd`. */
+  /** Always server-computed (backend `estimate.py`): sum of every agent's own `estimated_cost_usd`. */
   aggregate_estimated_cost_usd: number;
 }
 

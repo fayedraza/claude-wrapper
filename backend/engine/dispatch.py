@@ -20,7 +20,15 @@ Trouble (Story 3.7): an agent whose call ends in `AgentTrouble` is saved as
 only (never in the checkpoint), and waits on its thread, with no time
 limit, for a push or a cancel. Its dependents keep waiting with it. A push
 makes another call that continues from that text; tokens add up across
-calls, and the result is all of the text.
+calls, and the result is all of the text. Saving `trouble` opens a pause,
+and the push's `executing` (or the agent's final status) closes it, in the
+same mirror write (`Mirror.transitions`), so working time leaves the wait
+out (`engine.timing`).
+
+Questions (Story 3.8) take the same path: an agent whose call ends in
+`AgentQuestion` is saved as `waiting_input` with its question, and waits
+the same way for an answer or a stop. The answer continues it as a push
+does.
 """
 
 from __future__ import annotations
@@ -44,7 +52,11 @@ from .agent_call import (
     AgentCallError,
     AgentClientFactory,
     AgentStopped,
+    AgentPause,
+    AgentQuestion,
     AgentTrouble,
+    Reply,
+    Turn,
     call_agent,
     file_fingerprints,
     join_text,
@@ -68,6 +80,8 @@ FINAL_WRITE_BACKOFF = (0.5, 1.0, 2.0)
 TROUBLE_WRITE_BACKOFF = (0.2, 0.5)
 
 TROUBLE_NOT_SAVED_MESSAGE = "This agent needed a decision, but that couldn't be saved"
+
+QUESTION_NOT_SAVED_MESSAGE = "This agent had a question for you, but it couldn't be saved"
 
 
 def _guarded(description: str, write: Callable[[], object]) -> None:
@@ -147,7 +161,7 @@ def build_graph(
 
             def stopped(input_tokens: int = 0, output_tokens: int = 0) -> dict[str, Any]:
                 """Discard the work: nothing but the status is saved."""
-                write("stopped", status="cancelled", error=stop.reason, finished_at=utc_now(), kept_text="")
+                write("stopped", status="cancelled", error=stop.reason, finished_at=utc_now(), kept_text="", question="")
 
                 def record_tokens() -> None:
                     if mirror.read_node(run_id, agent_id).get("status") == "cancelled":
@@ -248,26 +262,50 @@ def build_graph(
 
             spent: dict[str, int] = {}
             estimated = False
-            # The text written before a push, and the guidance pushed.
+            # Every pause so far: the text written in that call and the
+            # developer's reply (Stories 3.7 and 3.8). The next call is sent
+            # the whole exchange; the result is all the text, joined.
+            turns: list[Turn] = []
+            # All the text written so far.
             kept = ""
-            continuation: tuple[str, str] | None = None
+            # The text written in the call that just paused, until replied to.
+            written = ""
             use_thinking = True
             fingerprints = None
+            # The question it is waiting on an answer to (Story 3.8), else None.
+            question: str | None = None
 
             def save_trouble(fields: dict[str, Any]) -> bool | None:
-                """Save the trouble status: True once saved, False if the
-                agent was stopped meanwhile, None if Redis kept failing."""
+                """Save the pause: True once saved, False if the agent was
+                stopped meanwhile, None if Redis kept failing."""
                 for attempt in range(len(TROUBLE_WRITE_BACKOFF) + 1):
                     try:
                         return mirror.transition(run_id, agent_id, **fields)
                     except Exception:  # noqa: BLE001
-                        logger.exception("trouble write failed: %s/%s", run_id, agent_id)
+                        logger.exception("pause write failed: %s/%s", run_id, agent_id)
                         if attempt < len(TROUBLE_WRITE_BACKOFF):
                             time.sleep(TROUBLE_WRITE_BACKOFF[attempt])
                 return None
 
+            def absorb(input_tokens: int, output_tokens: int, exc_estimated: bool) -> dict[str, int]:
+                """Totals with an unfinished call's tokens added, noting
+                whether they are only a lower bound."""
+                nonlocal estimated
+                sums = totals(input_tokens, output_tokens)
+                estimated = estimated or exc_estimated or sums["output_tokens"] > base["output_tokens"] + output_tokens
+                return sums
+
+            def paused(exc: AgentPause) -> dict[str, int]:
+                """Take in a pause: its tokens, its text, and whether the
+                model can show thinking."""
+                nonlocal kept, written, use_thinking
+                written = exc.text
+                kept = join_text(kept, exc.text)
+                use_thinking = use_thinking and exc.thinking_available
+                return absorb(exc.input_tokens, exc.output_tokens, exc.estimated)
+
             while True:
-                thinking.update(text="", cut=False, dirty=continuation is not None)
+                thinking.update(text="", cut=False, dirty=bool(turns))
                 try:
                     if fingerprints is None:
                         fingerprints = file_fingerprints(agent, project_root)
@@ -282,31 +320,31 @@ def build_graph(
                         on_node=on_node,
                         on_usage=on_usage,
                         on_thinking=on_thinking,
-                        continuation=continuation,
+                        continuation=turns or None,
                         thinking=use_thinking,
                     )
                 except AgentStopped as exc:
                     return stopped(**totals(exc.input_tokens, exc.output_tokens))
+                except AgentQuestion as exc:
+                    question = exc.question
+                    sums = paused(exc)
                 except AgentTrouble as exc:
+                    question = None
                     trouble = (exc.reason, "reported" if exc.reported else "failure")
-                    sums = totals(exc.input_tokens, exc.output_tokens)
-                    estimated = estimated or exc.estimated or sums["output_tokens"] > base["output_tokens"] + exc.output_tokens
-                    kept = join_text(kept, exc.text)
-                    use_thinking = use_thinking and exc.thinking_available
+                    sums = paused(exc)
                 except AgentCallError as exc:
-                    if continuation is None:
+                    if not turns:
                         message = str(exc)
                         if exc.input_tokens or exc.output_tokens or live:
-                            spent = totals(exc.input_tokens, exc.output_tokens)
-                            estimated = (
-                                estimated or exc.estimated or spent["output_tokens"] > base["output_tokens"] + exc.output_tokens
-                            )
+                            spent = absorb(exc.input_tokens, exc.output_tokens, exc.estimated)
                         break
-                    # After a push, a failure must not throw away the work so
-                    # far: back to trouble, so the developer can push again.
+                    # After a push or an answer, a failure must not throw
+                    # away the work so far: back to trouble, so the developer
+                    # can push again. This call wrote nothing that is kept.
+                    question = None
+                    written = ""
                     trouble = (str(exc), "failure")
-                    sums = totals(exc.input_tokens, exc.output_tokens)
-                    estimated = estimated or exc.estimated or sums["output_tokens"] > base["output_tokens"] + exc.output_tokens
+                    sums = absorb(exc.input_tokens, exc.output_tokens, exc.estimated)
                 except Exception as exc:  # noqa: BLE001 -- any agent error fails only this agent
                     logger.exception("agent %s in run %s failed", agent_id, run_id)
                     message = f"Unexpected error: {exc}"
@@ -332,19 +370,23 @@ def build_graph(
                         finished_at=utc_now(),
                         **({"thinking_available": False} if not outcome.thinking_available else {}),
                         # The kept text is part of the result now.
-                        **({"kept_text": ""} if kept else {}),
+                        **({"kept_text": "", "question": ""} if kept else {}),
                     ):
                         return {"statuses": {agent_id: "completed"}, "results": {agent_id: text}}
                     return stopped(**sums)
 
-                # In trouble: save it, then wait for a push or a stop.
+                # In trouble or asking: save it, then wait for a push (or an
+                # answer) or a stop.
                 base.update(sums)
                 live.update(sums)
                 stop.expect_decision()
+                pause: dict[str, Any] = (
+                    {"status": "waiting_input", "question": question, "trouble_reason": "", "trouble_kind": ""}
+                    if question is not None
+                    else {"status": "trouble", "trouble_reason": trouble[0], "trouble_kind": trouble[1], "question": ""}
+                )
                 fields = {
-                    "status": "trouble",
-                    "trouble_reason": trouble[0],
-                    "trouble_kind": trouble[1],
+                    **pause,
                     "kept_text": kept,
                     "live_input_tokens": sums["input_tokens"],
                     "live_output_tokens": sums["output_tokens"],
@@ -360,15 +402,22 @@ def build_graph(
                     # Waiting while the mirror says executing would hang for
                     # good, with nothing able to push it: fail it instead.
                     stop.drop_decision()
-                    message = f"{TROUBLE_NOT_SAVED_MESSAGE}: {trouble[0]}"
+                    message = (
+                        f"{QUESTION_NOT_SAVED_MESSAGE}: {question}"
+                        if question is not None
+                        else f"{TROUBLE_NOT_SAVED_MESSAGE}: {trouble[0]}"
+                    )
                     spent = dict(sums)
                     break
                 thinking["dirty"] = False
-                guidance = stop.await_decision()
-                if guidance is None:
+                reply = stop.await_decision()
+                if reply is None:
                     return stopped(**sums)
-                # The push saved `executing`; carry on from the text kept.
-                continuation = (kept, guidance)
+                # The push (or answer) saved `executing`; carry on from the
+                # whole exchange so far.
+                turns.append(
+                    (written, Reply("guidance", reply) if question is None else Reply("answer", reply, question))
+                )
 
             if write(
                 "failed",
@@ -376,7 +425,7 @@ def build_graph(
                 error=message,
                 finished_at=utc_now(),
                 tokens_estimated=estimated or None,
-                **({"kept_text": ""} if kept else {}),
+                **({"kept_text": "", "question": ""} if kept else {}),
                 **spent,
             ):
                 return {"statuses": {agent_id: "failed"}}

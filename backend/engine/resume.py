@@ -12,6 +12,7 @@ from pathlib import Path
 
 import redis
 
+from brain.meta_planner.estimate import estimate_plan, with_aggregates
 from brain.meta_planner.models import DagBlueprint
 
 from .agent_call import fingerprint
@@ -96,30 +97,36 @@ def preview_resume(client: redis.Redis, run_id: str, rerun: set[str], project_ro
     )
 
 
-def plan_resume(client: redis.Redis, run_id: str, rerun: set[str]) -> PlannedBlueprint:
+def plan_resume(client: redis.Redis, run_id: str, rerun: set[str], project_root: Path, model: str) -> PlannedBlueprint:
     """Save a plan that continues the run. Returns only the agents that will
-    run, which is what Pre-Flight then asks about."""
+    run, which is what Pre-Flight then asks about, estimated for `model`
+    with the kept agents' real results as their dependents' input."""
     run = _resumable_run(client, run_id)
     reasons = _reasons_to_run(run, rerun)
     plan = original_plan(client, run)
     note = ResumeNote(run_id=run_id, kept=[a.agent_id for a in run.agents if a.agent_id not in reasons])
     plan_id = save_plan(client, plan, resume=note)
-    return PlannedBlueprint(**agents_to_run(plan, note).model_dump(), plan_id=plan_id)
+    estimated = estimate_plan(agents_to_run(plan, note), project_root, model, kept_results(run, note), planned=plan)
+    return PlannedBlueprint(**estimated.model_dump(), plan_id=plan_id)
+
+
+def kept_results(source: RunView | None, note: ResumeNote | None) -> dict[str, str | None]:
+    """The results of the agents a resumed run keeps, by agent id: None
+    for one whose result is missing."""
+    if source is None or note is None:
+        return {}
+    results: dict[str, str | None] = dict.fromkeys(note.kept)
+    results |= {a.agent_id: a.result for a in source.agents if a.agent_id in note.kept}
+    return results
 
 
 def agents_to_run(plan: DagBlueprint, note: ResumeNote | None) -> DagBlueprint:
-    """The part of a plan that will run: all of it, unless it resumes."""
+    """The part of a plan that will run: all of it, unless it resumes. Its
+    estimates are the plan's own; `estimate_plan` them again with the kept
+    results to count those at their real length."""
     if note is None:
         return plan
-    agents = [a for a in plan.agents if a.node_id not in note.kept]
-    return plan.model_copy(
-        update={
-            "agents": agents,
-            "aggregate_estimated_tokens": sum(a.estimated_tokens for a in agents),
-            "aggregate_estimated_duration_seconds": sum(a.estimated_duration_seconds for a in agents),
-            "aggregate_estimated_cost_usd": sum(a.estimated_cost_usd for a in agents),
-        }
-    )
+    return with_aggregates(plan.model_copy(update={"agents": [a for a in plan.agents if a.node_id not in note.kept]}))
 
 
 def with_kept_agents(approved: DagBlueprint, plan: DagBlueprint, source: RunView) -> DagBlueprint:

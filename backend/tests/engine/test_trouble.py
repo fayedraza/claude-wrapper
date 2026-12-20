@@ -19,6 +19,7 @@ from engine.agent_call import (
     DEFAULT_TROUBLE_REASON,
     AgentTrouble,
     NodeMarkers,
+    Reply,
     call_agent,
     continuation_messages,
     join_text,
@@ -53,7 +54,7 @@ def troubled(fake_redis, claude, start, project_root):  # noqa: F811
     claude.thinking = THOUGHT
     claude.held = {"a"}
     claude.partial = ["Looking at the auth code.\n", "@@trouble: two auth libraries\nnever kept"]
-    run_id = start(agent("a", project_root, parent_id=None), agent("b", project_root, depends_on=["a"]))
+    run_id = start(agent("a", parent_id=None), agent("b", depends_on=["a"]))
     _until(_in_trouble(fake_redis, run_id))
     claude.held = set()
     return run_id
@@ -83,7 +84,7 @@ def test_a_trouble_line_inside_a_code_block_is_ignored() -> None:
 def test_trouble_lines_are_stripped_and_text_after_one_can_be_cut() -> None:
     text = "First.\n@@trouble: why\nAfter.\n```\n@@trouble: code\n```"
     assert strip_markers(text) == "First.\nAfter.\n```\n@@trouble: code\n```"
-    assert strip_markers(text, upto_trouble=True) == "First."
+    assert strip_markers(text, upto_pause=True) == "First."
 
 
 def test_the_prompt_says_when_to_report_trouble() -> None:
@@ -91,7 +92,7 @@ def test_the_prompt_says_when_to_report_trouble() -> None:
 
 
 def test_a_push_continues_from_the_kept_text() -> None:
-    assert continuation_messages("task", "kept so far", "use bcrypt") == [
+    assert continuation_messages("task", [("kept so far", Reply("guidance", "use bcrypt"))]) == [
         {"role": "user", "content": "task"},
         {"role": "assistant", "content": "kept so far"},
         {
@@ -101,7 +102,7 @@ def test_a_push_continues_from_the_kept_text() -> None:
         },
     ]
     # Nothing written yet: no empty assistant turn.
-    (only,) = continuation_messages("task", "", "")
+    (only,) = continuation_messages("task", [("", Reply("guidance", ""))])
     assert only["role"] == "user" and only["content"].startswith("task\n\n---\n\nGuidance from the developer: Continue.")
 
 
@@ -136,7 +137,7 @@ def test_the_kept_text_never_reaches_the_checkpoint(fake_redis, claude, project_
     claude.held = {"a"}
     claude.partial = ["Secret draft.\n@@trouble: unsure\n"]
     run_id = start_run(
-        save_plan(fake_redis, blueprint([agent("a", project_root, parent_id=None)])),
+        save_plan(fake_redis, blueprint([agent("a", parent_id=None)])),
         [],
         redis_client=fake_redis,
         project_root=project_root,
@@ -196,7 +197,13 @@ def test_trouble_again_after_a_push_sums_the_tokens(fake_redis, claude, troubled
     claude.script = {"a": ["Done."]}
     push_agent(fake_redis, troubled, "a", "bump it")
     _until(_finished(fake_redis, troubled))
-    assert claude.bodies[2]["messages"][1]["content"] == "Looking at the auth code.\n\nTried bcrypt."
+    # The whole exchange, each push after the text it answered.
+    third = claude.bodies[2]["messages"]
+    assert [m["role"] for m in third] == ["user", "assistant", "user", "assistant", "user"]
+    assert third[1]["content"] == "Looking at the auth code."
+    assert third[2]["content"].startswith("Guidance from the developer: use bcrypt")
+    assert third[3]["content"] == "Tried bcrypt."
+    assert third[4]["content"].startswith("Guidance from the developer: bump it")
     done = _agents(fake_redis, troubled)["a"]
     assert (done.result, done.input_tokens) == ("Looking at the auth code.\n\nTried bcrypt.\n\nDone.", 1500)
 
@@ -239,7 +246,7 @@ def test_cancel_then_push_the_push_loses(fake_redis, claude, troubled) -> None: 
 
 def test_pushing_an_agent_not_in_trouble_changes_nothing(fake_redis, claude, start, project_root) -> None:  # noqa: F811
     claude.held = {"a"}
-    run_id = start(agent("a", project_root, parent_id=None), agent("c", project_root))
+    run_id = start(agent("a", parent_id=None), agent("c"))
     _until(_status(fake_redis, run_id, "c", "completed"))
     _until(lambda: "a" in claude.called)
 
@@ -254,7 +261,7 @@ def test_pushing_an_agent_not_in_trouble_changes_nothing(fake_redis, claude, sta
 
 def test_a_trouble_marker_in_a_code_block_is_just_text(fake_redis, claude, start, project_root) -> None:  # noqa: F811
     claude.script = {"a": ["Example:\n```\n@@trouble: not real\n```\nDone."]}
-    run_id = start(agent("a", project_root, parent_id=None))
+    run_id = start(agent("a", parent_id=None))
     _until(_finished(fake_redis, run_id))
 
     a = _agents(fake_redis, run_id)["a"]
@@ -265,7 +272,7 @@ def test_a_model_that_refuses_thinking_is_asked_again_without_it(fake_redis, cla
     claude.no_thinking = True
     claude.held = {"a"}
     claude.partial = ["Half.\n@@trouble: unsure\n"]
-    run_id = start(agent("a", project_root, parent_id=None))
+    run_id = start(agent("a", parent_id=None))
     _until(_in_trouble(fake_redis, run_id))
 
     a = _agents(fake_redis, run_id)["a"]
@@ -282,7 +289,7 @@ def test_a_model_that_refuses_thinking_is_asked_again_without_it(fake_redis, cla
 
 def test_a_model_that_refuses_thinking_still_completes(fake_redis, claude, start, project_root) -> None:  # noqa: F811
     claude.no_thinking = True
-    run_id = start(agent("a", project_root, parent_id=None))
+    run_id = start(agent("a", parent_id=None))
     _until(_finished(fake_redis, run_id))
 
     a = _agents(fake_redis, run_id)["a"]
@@ -291,7 +298,7 @@ def test_a_model_that_refuses_thinking_still_completes(fake_redis, claude, start
 
 def test_a_restart_while_in_trouble_is_handled_as_interrupted(fake_redis, project_root) -> None:
     mirror = Mirror(fake_redis)
-    mirror.provision_run("r", "p", blueprint([agent("a", project_root, parent_id=None)]), "m")
+    mirror.provision_run("r", "p", blueprint([agent("a", parent_id=None)]), "m")
     mirror.write_node("r", "a", status="trouble", trouble_reason="unsure", kept_text="draft")
 
     assert recover_interrupted_runs(fake_redis) == ["r"]
@@ -407,7 +414,7 @@ def _text_events(text: str):
 def _call(project_root, text: str, **kwargs):
     seen: list = []
     nodes: list[str] = []
-    a = agent("a", project_root, parent_id=None, nodes=[node("n1")])
+    a = agent("a", parent_id=None, nodes=[node("n1")])
     outcome = call_agent(
         lambda: _Client(_text_events(text), text, seen),
         ResolvedModel("m", "test"),
@@ -431,7 +438,7 @@ def test_a_trouble_line_ending_the_reply_with_no_newline_still_counts(project_ro
 def test_a_push_continues_inside_a_code_block_left_open(project_root) -> None:
     """Markers inside the continued code are neither acted on nor stripped."""
     reply = "@@node: n1\n@@trouble: not real\n```\nDone."
-    outcome, nodes, seen = _call(project_root, reply, continuation=("Code:\n```\nx = 1\n", "go"))
+    outcome, nodes, seen = _call(project_root, reply, continuation=[("Code:\n```\nx = 1\n", Reply("guidance", "go"))])
     assert nodes == []
     assert outcome.text == reply
     assert join_text("Code:\n```\nx = 1\n", outcome.text) == "Code:\n```\nx = 1\n\n" + reply
@@ -445,16 +452,16 @@ def test_the_reply_to_a_push_starts_on_a_fresh_line() -> None:
 
 
 def test_after_a_mid_line_cut_a_first_line_marker_still_counts(project_root) -> None:
-    outcome, nodes, _ = _call(project_root, "@@node: n1\nMore.", continuation=("half an ans", ""))
+    outcome, nodes, _ = _call(project_root, "@@node: n1\nMore.", continuation=[("half an ans", Reply("guidance", ""))])
     assert (nodes, outcome.text) == (["n1"], "More.")
     with pytest.raises(AgentTrouble) as raised:
-        _call(project_root, "@@trouble: x\nnever kept", continuation=("half an ans", ""))
+        _call(project_root, "@@trouble: x\nnever kept", continuation=[("half an ans", Reply("guidance", ""))])
     assert (raised.value.reason, raised.value.text) == ("x", "")
 
 
 def test_a_push_after_a_mid_line_cut_joins_with_a_line_break(fake_redis, claude, start, project_root) -> None:  # noqa: F811
     claude.broken = {"a": "dropped"}  # sends "half an ans", then the connection drops
-    run_id = start(agent("a", project_root, parent_id=None))
+    run_id = start(agent("a", parent_id=None))
     _until(_in_trouble(fake_redis, run_id))
     assert Mirror(fake_redis).read_node(run_id, "a")["kept_text"] == "half an ans"
 
@@ -477,7 +484,7 @@ def test_no_connection_at_all_says_claude_could_not_be_reached(fake_redis, proje
 
     client.behaviors["a"] = unreachable
     run_id = start_run(
-        save_plan(fake_redis, blueprint([agent("a", project_root, parent_id=None)])),
+        save_plan(fake_redis, blueprint([agent("a", parent_id=None)])),
         [],
         redis_client=fake_redis,
         project_root=project_root,
@@ -537,7 +544,7 @@ def test_a_trouble_that_cannot_be_saved_fails_the_agent(fake_redis, claude, star
     monkeypatch.setattr(Mirror, "transition", no_trouble)
     claude.held = {"a"}
     claude.partial = ["Draft.\n@@trouble: unsure\n"]
-    run_id = start(agent("a", project_root, parent_id=None), agent("b", project_root, depends_on=["a"]))
+    run_id = start(agent("a", parent_id=None), agent("b", depends_on=["a"]))
     _until(_finished(fake_redis, run_id))
 
     agents = _agents(fake_redis, run_id)
@@ -554,7 +561,7 @@ def test_thinking_shows_live_while_executing(fake_redis, claude, start, project_
     monkeypatch.setattr(dispatch, "USAGE_WRITE_INTERVAL", 0)
     claude.thinking = THOUGHT
     claude.held = {"a"}
-    run_id = start(agent("a", project_root, parent_id=None))
+    run_id = start(agent("a", parent_id=None))
     _until(lambda: _agents(fake_redis, run_id)["a"].thinking == THOUGHT)
     assert _agents(fake_redis, run_id)["a"].status == "executing"
 
@@ -581,7 +588,7 @@ def test_stop_run_ends_an_agent_in_trouble(fake_redis, claude, troubled) -> None
 def test_two_agents_in_trouble_are_pushed_independently(fake_redis, claude, start, project_root) -> None:  # noqa: F811
     claude.held = {"a", "c"}
     claude.partial = ["Draft.\n@@trouble: unsure\n"]
-    run_id = start(agent("a", project_root, parent_id=None), agent("c", project_root, parent_id=None))
+    run_id = start(agent("a", parent_id=None), agent("c", parent_id=None))
     _until(lambda: _in_trouble(fake_redis, run_id, "a")() and _in_trouble(fake_redis, run_id, "c")())
     claude.held = set()
 
@@ -597,7 +604,7 @@ def test_two_agents_in_trouble_are_pushed_independently(fake_redis, claude, star
 
 def test_a_reply_cut_off_at_the_limit_keeps_its_dependent_waiting(fake_redis, claude, start, project_root) -> None:  # noqa: F811
     claude.broken = {"a": "cut off"}
-    run_id = start(agent("a", project_root, parent_id=None), agent("b", project_root, depends_on=["a"]))
+    run_id = start(agent("a", parent_id=None), agent("b", depends_on=["a"]))
     _until(_in_trouble(fake_redis, run_id))
 
     agents = _agents(fake_redis, run_id)
@@ -608,7 +615,7 @@ def test_a_reply_cut_off_at_the_limit_keeps_its_dependent_waiting(fake_redis, cl
 
 def test_an_agent_in_trouble_with_no_one_waiting_must_be_cancelled(fake_redis, project_root) -> None:
     mirror = Mirror(fake_redis)
-    mirror.provision_run("r", "p", blueprint([agent("a", project_root, parent_id=None)]), "m")
+    mirror.provision_run("r", "p", blueprint([agent("a", parent_id=None)]), "m")
     mirror.write_node("r", "a", status="trouble", trouble_reason="unsure")
 
     with pytest.raises(AgentNotInTroubleError, match="can no longer be resumed"):

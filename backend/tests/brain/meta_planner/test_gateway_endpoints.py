@@ -354,12 +354,12 @@ def test_decompose_response_includes_flight_path_and_aggregate_estimates(
     assert orchestrator["flight_path"] == ["required-a"]
     assert worker["flight_path"] == ["required-b"]
     assert body["aggregate_estimated_tokens"] == orchestrator["estimated_tokens"] + worker["estimated_tokens"]
-    assert (
-        body["aggregate_estimated_duration_seconds"]
-        == orchestrator["estimated_duration_seconds"] + worker["estimated_duration_seconds"]
+    # Neither depends on the other, so they run side by side.
+    assert body["aggregate_estimated_duration_seconds"] == pytest.approx(
+        max(orchestrator["estimated_duration_seconds"], worker["estimated_duration_seconds"])
     )
-    assert (
-        body["aggregate_estimated_cost_usd"] == orchestrator["estimated_cost_usd"] + worker["estimated_cost_usd"]
+    assert body["aggregate_estimated_cost_usd"] == pytest.approx(
+        orchestrator["estimated_cost_usd"] + worker["estimated_cost_usd"]
     )
 
 

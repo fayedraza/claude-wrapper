@@ -18,10 +18,10 @@ from .conftest import agent, blueprint
 def _provision(fake_redis, project_root, run_id: str):
     bp = blueprint(
         [
-            agent("done", project_root, parent_id=None),
-            agent("running", project_root),
-            agent("broke", project_root),
-            agent("unstarted", project_root, depends_on=["running"]),
+            agent("done", parent_id=None),
+            agent("running"),
+            agent("broke"),
+            agent("unstarted", depends_on=["running"]),
         ]
     )
     mirror = Mirror(fake_redis)

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 from langgraph.checkpoint.memory import InMemorySaver
 
-from brain.claude_model import ResolvedModel
+from brain.claude_model import DEFAULT_MODEL, ResolvedModel
 from brain.meta_planner.preflight import PreflightDecision, apply_decisions, build_checklist
 from engine import dispatch
 from engine.agent_call import AgentCallError, AgentStopped, call_agent
@@ -29,13 +29,13 @@ def _decisions(bp, project_root: Path, reject: set[str] = frozenset()) -> list[P
     ]
 
 
-def _start(fake_redis, client, project_root: Path, bp, reject: set[str] = frozenset()) -> str:
+def _start(fake_redis, client, project_root: Path, bp, reject: set[str] = frozenset(), model: str = "m") -> str:
     return start_run(
         save_plan(fake_redis, bp),
         _decisions(bp, project_root, reject),
         redis_client=fake_redis,
         project_root=project_root,
-        model=ResolvedModel("m", "test"),
+        model=ResolvedModel(model, "test"),
         make_client=agent_client_factory(client),
         checkpointer=InMemorySaver(),
         launch=lambda task: task(),
@@ -46,7 +46,8 @@ def _plan(project_root: Path):
     (project_root / "big.py").write_text("x = 1\n" * 2000, encoding="utf-8")
     files = [node("f", source="codebase_file", source_ref="big.py")]
     return blueprint(
-        [agent("a", project_root, parent_id=None, nodes=files), agent("b", project_root, depends_on=["a"])]
+        [agent("a", parent_id=None, nodes=files), agent("b", depends_on=["a"])],
+        project_root,
     )
 
 
@@ -65,7 +66,7 @@ def _live_writes(monkeypatch) -> list[dict]:
 
 def test_each_agent_keeps_its_approved_estimate(fake_redis, fake_agent_client, project_root) -> None:
     bp = _plan(project_root)
-    approved = apply_decisions(bp, _decisions(bp, project_root, reject={"f"}), project_root)
+    approved = apply_decisions(bp, _decisions(bp, project_root, reject={"f"}), project_root, model="m")
     # Rejecting the file changes the estimate, so this proves which one is kept.
     assert approved.agents[0].estimated_tokens != bp.agents[0].estimated_tokens
 
@@ -78,9 +79,26 @@ def test_each_agent_keeps_its_approved_estimate(fake_redis, fake_agent_client, p
     assert sum(a.estimated_tokens for a in run.agents) == approved.aggregate_estimated_tokens
 
 
+def test_approving_the_plan_as_shown_runs_with_the_figures_shown(fake_redis, fake_agent_client, project_root) -> None:
+    """What Pre-Flight shows is what the live telemetry compares against:
+    tokens, time and, for the same model, cost."""
+    bp = _plan(project_root)  # estimated for DEFAULT_MODEL
+    approved = apply_decisions(bp, _decisions(bp, project_root), project_root, model=DEFAULT_MODEL)
+
+    run = get_run(fake_redis, _start(fake_redis, fake_agent_client, project_root, bp, model=DEFAULT_MODEL))
+
+    for view, spec, shown in zip(run.agents, approved.agents, bp.agents, strict=True):
+        assert view.estimated_tokens == spec.estimated_tokens == shown.estimated_tokens
+        assert view.estimated_duration_seconds == spec.estimated_duration_seconds == shown.estimated_duration_seconds
+        assert spec.estimated_cost_usd == shown.estimated_cost_usd
+    assert approved.aggregate_estimated_cost_usd == bp.aggregate_estimated_cost_usd
+    # b depends on a, so the run's time is the chain, not a sum of parallels.
+    assert bp.aggregate_estimated_duration_seconds == sum(a.estimated_duration_seconds for a in run.agents)
+
+
 def test_runs_from_before_estimates_have_none(fake_redis, project_root) -> None:
     mirror = Mirror(fake_redis)
-    mirror.provision_run("r", "p", blueprint([agent("a", project_root, parent_id=None)]), "m")
+    mirror.provision_run("r", "p", blueprint([agent("a", parent_id=None)]), "m")
     agents = json.loads(fake_redis.hashes["run:r"]["agents"])
     for a in agents:
         del a["estimated_tokens"], a["estimated_duration_seconds"]
@@ -98,7 +116,7 @@ def test_a_burst_of_tokens_is_written_at_most_twice_a_second(
     monkeypatch.setattr(dispatch, "monotonic", lambda: next(clock))
     fake_agent_client.behaviors["a"] = lambda _kw: ["abcd" * 10] * 12
 
-    run_id = _start(fake_redis, fake_agent_client, project_root, blueprint([agent("a", project_root, parent_id=None)]))
+    run_id = _start(fake_redis, fake_agent_client, project_root, blueprint([agent("a", parent_id=None)]))
 
     # 14 updates (start, 12 pieces, block end) 0.2 s apart: one write per 0.6 s.
     assert len(writes) == 5
@@ -116,14 +134,14 @@ def test_a_fast_stream_writes_once(fake_redis, fake_agent_client, project_root, 
     monkeypatch.setattr(dispatch, "monotonic", lambda: 100.0)
     fake_agent_client.behaviors["a"] = lambda _kw: ["piece "] * 200
 
-    _start(fake_redis, fake_agent_client, project_root, blueprint([agent("a", project_root, parent_id=None)]))
+    _start(fake_redis, fake_agent_client, project_root, blueprint([agent("a", parent_id=None)]))
 
     assert len(writes) == 1
 
 
 def test_live_counts_show_while_streaming(fake_redis, project_root) -> None:
     mirror = Mirror(fake_redis)
-    mirror.provision_run("r", "p", blueprint([agent("a", project_root, parent_id=None)]), "m")
+    mirror.provision_run("r", "p", blueprint([agent("a", parent_id=None)]), "m")
     mirror.write_node("r", "a", status="executing", live_input_tokens=500, live_output_tokens=12)
 
     a = mirror.read_run("r").agents[0]
@@ -161,7 +179,7 @@ def test_nothing_live_is_written_after_a_stop(fake_redis, fake_agent_client, pro
 
     monkeypatch.setattr(Mirror, "provision_run", remember)
     monkeypatch.setattr(dispatch, "call_agent", call)
-    run_id = _start(fake_redis, fake_agent_client, project_root, blueprint([agent("a", project_root, parent_id=None)]))
+    run_id = _start(fake_redis, fake_agent_client, project_root, blueprint([agent("a", parent_id=None)]))
 
     assert [(w["live_input_tokens"], w["live_output_tokens"]) for w in writes] == [(500, 3)]
     a = get_run(fake_redis, run_id).agents[0]
@@ -175,7 +193,7 @@ def test_estimates_are_saved_in_run_json_and_read_back(fake_redis, fake_agent_cl
 
     folder = project_root / save_run(fake_redis, run_id, project_root)
     saved = json.loads((folder / "run.json").read_text())
-    assert saved["version"] == 4
+    assert saved["version"] == 5
     assert [a["estimated_tokens"] for a in saved["agents"]] == [a.estimated_tokens for a in original]
 
     elsewhere = FakeRedis()
@@ -222,7 +240,7 @@ def test_a_failed_agent_never_shows_less_than_it_did_live(fake_redis, fake_agent
         raise AgentCallError("Claude's reply ended before it was complete.", 500, 80, estimated=True)
 
     _running(monkeypatch, fake_redis, call)
-    run_id = _start(fake_redis, fake_agent_client, project_root, blueprint([agent("a", project_root, parent_id=None)]))
+    run_id = _start(fake_redis, fake_agent_client, project_root, blueprint([agent("a", parent_id=None)]))
 
     a = get_run(fake_redis, run_id).agents[0]
     assert (a.status, a.input_tokens, a.output_tokens, a.tokens_estimated) == ("failed", 500, 120, True)
@@ -234,7 +252,7 @@ def test_an_unexpected_failure_keeps_the_live_count(fake_redis, fake_agent_clien
         raise RuntimeError("boom")
 
     _running(monkeypatch, fake_redis, call)
-    run_id = _start(fake_redis, fake_agent_client, project_root, blueprint([agent("a", project_root, parent_id=None)]))
+    run_id = _start(fake_redis, fake_agent_client, project_root, blueprint([agent("a", parent_id=None)]))
 
     a = get_run(fake_redis, run_id).agents[0]
     assert (a.status, a.input_tokens, a.output_tokens, a.tokens_estimated) == ("failed", 500, 30, True)
@@ -249,7 +267,7 @@ def test_a_failed_live_write_does_not_fail_the_agent(fake_redis, fake_agent_clie
         return transition(self, run_id, agent_id, **fields)
 
     monkeypatch.setattr(Mirror, "transition", broken)
-    run_id = _start(fake_redis, fake_agent_client, project_root, blueprint([agent("a", project_root, parent_id=None)]))
+    run_id = _start(fake_redis, fake_agent_client, project_root, blueprint([agent("a", parent_id=None)]))
 
     a = get_run(fake_redis, run_id).agents[0]
     assert (a.status, a.result, a.input_tokens) == ("completed", "a done", 11)
@@ -299,7 +317,7 @@ def test_thinking_and_reported_output_move_the_live_count(project_root) -> None:
         Client,
         ResolvedModel("m", "test"),
         "intent",
-        agent("a", project_root, parent_id=None),
+        agent("a", parent_id=None),
         {},
         project_root,
         on_usage=lambda i, o: seen.append((i, o)),

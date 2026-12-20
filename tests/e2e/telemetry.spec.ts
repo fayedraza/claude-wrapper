@@ -24,7 +24,7 @@ test.describe('Live telemetry', () => {
     await expect(row(page, 'main')).toContainText('Time: 30s · estimated 2s');
     await expect(totals(page)).toContainText('Whole run');
     await expect(totals(page)).toContainText('Tokens: at least 1k (in 1k · out at least 40) · estimated 1.5k');
-    await expect(totals(page)).toContainText('Time: 30s · estimated 6s');
+    await expect(totals(page)).toContainText('Time: 30s · estimated 4s');
 
     await log.step('Waiting agents show their estimate and no timer');
     await expect(row(page, 'api-worker')).toContainText('Tokens: — · estimated 500');
@@ -73,7 +73,7 @@ test.describe('Live telemetry', () => {
       { end: true },
     );
     await expect(totals(page)).toContainText('Tokens: 4.5k (in 3.6k · out 900) · estimated 1.5k');
-    await expect(totals(page)).toContainText('Time: 9s · estimated 6s');
+    await expect(totals(page)).toContainText('Time: 9s · estimated 4s');
     await page.clock.runFor(5000);
     await expect(totals(page)).toContainText('Time: 9s');
   });
@@ -190,6 +190,92 @@ test.describe('Live telemetry', () => {
     await expect(card('main')).toContainText('Reused — no new tokens');
     await expect(card('api-worker')).toContainText('Tokens — · estimated 500');
     await expect(card('api-worker')).toContainText('at least 1.2k cancelled');
+  });
+
+  test('[P0] a paused agent\'s clock stops and reads paused, and the wait shows apart', async ({ page }) => {
+    const live = await startRun(
+      page,
+      view({ main: 'trouble' }, 'executing', {
+        main: { trouble_reason: 'two auth libraries', pauses: [['2026-12-15T10:00:10Z', null]] },
+      }),
+      { clockTime: START },
+    );
+    // Escape the decision drawer that opens by itself.
+    await expect(page.getByTestId('trouble-drawer')).toBeVisible();
+    await page.keyboard.press('Escape');
+
+    await expect(row(page, 'main')).toContainText('Time: 10s, paused · estimated 2s · waited 20s for you');
+    await expect(totals(page)).toContainText('Time: 10s, paused · estimated 4s · waited 20s for you');
+
+    await log.step('Only the wait moves while it is paused');
+    await page.clock.runFor(3000);
+    await expect(row(page, 'main')).toContainText('Time: 10s, paused · estimated 2s · waited 23s for you');
+    await expect(totals(page)).toContainText('Time: 10s, paused · estimated 4s · waited 23s for you');
+
+    await log.step('Pushed: the clock carries on from where it stopped');
+    await live.send(
+      view({ main: 'executing' }, 'executing', {
+        main: { pauses: [['2026-12-15T10:00:10Z', '2026-12-15T10:00:33Z']] },
+      }),
+    );
+    await page.clock.runFor(2000);
+    await expect(row(page, 'main')).toContainText('Time: 12s · estimated 2s · waited 23s for you');
+    await expect(row(page, 'main')).not.toContainText('paused');
+  });
+
+  test('[P0] an agent that worked 90s and waited 3h reads 90s against its estimate', async ({ page }) => {
+    const waited = { pauses: [['2026-12-15T10:01:00Z', '2026-12-15T13:01:00Z']], finished_at: '2026-12-15T13:01:30Z' };
+    await startRun(
+      page,
+      {
+        ...view({ main: 'completed', 'api-worker': 'completed', 'docs-worker': 'completed' }, 'completed', { main: waited }),
+        finished_at: '2026-12-15T13:01:30Z',
+      },
+      { clockTime: START, end: true },
+    );
+
+    await expect(row(page, 'main')).toContainText('Time: done in 1m 30s · estimated 2s · waited 3h 0m 0s for you');
+    await expect(row(page, 'docs-worker')).toContainText('Time: done in 4s · estimated 2s');
+    await expect(row(page, 'docs-worker')).not.toContainText('waited');
+    // The run was blocked only on you for those 3 hours.
+    await expect(totals(page)).toContainText('Time: 1m 30s · estimated 4s · waited 3h 0m 0s for you');
+  });
+
+  test('[P0] the run is not paused while another agent works, but the paused agent is', async ({ page }) => {
+    await startRun(
+      page,
+      view({ main: 'trouble', 'docs-worker': 'executing' }, 'executing', {
+        main: { trouble_reason: 'two auth libraries', pauses: [['2026-12-15T10:00:10Z', null]] },
+      }),
+      { clockTime: START },
+    );
+    await expect(page.getByTestId('trouble-drawer')).toBeVisible();
+    await page.keyboard.press('Escape');
+
+    await expect(row(page, 'main')).toContainText('Time: 10s, paused · estimated 2s · waited 20s for you');
+    await expect(totals(page)).toContainText('Time: 30s · estimated 4s');
+    await expect(totals(page)).not.toContainText('paused');
+    await expect(totals(page)).not.toContainText('waited');
+  });
+
+  test('[P1] on a finished run, an agent with no end of its own stops at the run\'s end and is not paused', async ({ page }) => {
+    await startRun(
+      page,
+      {
+        ...view({ main: 'cancelled', 'api-worker': 'completed', 'docs-worker': 'completed' }, 'cancelled', {
+          main: { finished_at: null, pauses: [['2026-12-15T10:00:01Z', null]] },
+        }),
+        finished_at: '2026-12-15T10:00:09Z',
+      },
+      { clockTime: START, end: true },
+    );
+
+    await expect(row(page, 'main')).toContainText('Time: 1s · estimated 2s · waited 8s for you');
+    await expect(row(page, 'main')).not.toContainText('paused');
+    await expect(totals(page)).toContainText('Time: 4s · estimated 4s · waited 5s for you');
+    await expect(totals(page)).not.toContainText('paused');
+    await page.clock.runFor(5000);
+    await expect(row(page, 'main')).toContainText('waited 8s for you');
   });
 
   test('[P2] a missing figure is read out as words', async ({ page }) => {

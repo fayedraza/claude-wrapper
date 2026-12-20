@@ -26,6 +26,7 @@ unique within one agent. Every item is a read (agents are read-only).
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal
 
@@ -33,7 +34,7 @@ from pydantic import BaseModel
 
 from brain.settings_router.grants import list_grants
 
-from .flight_path import select_flight_path
+from .estimate import estimate_plan
 from .models import AgentSpec, DagBlueprint, Node
 from .secret_files import is_secret_path
 
@@ -211,10 +212,9 @@ def _item_keys(blueprint: DagBlueprint) -> set[tuple[str, str]]:
     }
 
 
-def _apply_to_agent(agent: AgentSpec, rejected: set[str], opted_in: set[str], project_root: Path) -> AgentSpec:
+def _apply_to_agent(agent: AgentSpec, rejected: set[str], opted_in: set[str]) -> AgentSpec:
     """Drop `rejected` nodes (and any neighbor references to them) from one
-    agent and mark `opted_in` optional nodes required, then recompute its
-    flight path and estimates. No re-planning."""
+    agent and mark `opted_in` optional nodes required. No re-planning."""
     kept = [
         node.model_copy(
             update={
@@ -225,16 +225,28 @@ def _apply_to_agent(agent: AgentSpec, rejected: set[str], opted_in: set[str], pr
         for node in agent.nodes
         if node.node_id not in rejected
     ]
-    return select_flight_path(agent.model_copy(update={"nodes": kept}), project_root)
+    return agent.model_copy(update={"nodes": kept})
 
 
 def apply_decisions(
-    blueprint: DagBlueprint, decisions: list[PreflightDecision], project_root: Path
+    blueprint: DagBlueprint,
+    decisions: list[PreflightDecision],
+    project_root: Path,
+    *,
+    model: str,
+    kept_results: Mapping[str, str | None] | None = None,
+    planned: DagBlueprint | None = None,
 ) -> DagBlueprint:
     """Return the approved plan: every rejected item's node is removed from
-    its agent, every approved optional item's node becomes required, the
-    affected agents' flight paths and estimates are recomputed, and the
-    aggregates are re-summed. Other agents are left unchanged.
+    its agent and every approved optional item's node becomes required. Then
+    every agent's flight path and estimates, and the aggregates, are
+    recomputed for `model`. An agent that loses context is expected to write
+    less, so its dependents are sent less too. What each agent keeps is
+    measured against `planned`, the whole plan before any decisions (kept
+    agents included); it defaults to `blueprint`, which must then be that
+    plan, never one that decisions were already applied to.
+    `kept_results` are results of agents kept from an earlier run that some
+    of these agents depend on (None for a missing one).
 
     Raises `PreflightBlueprintError` on duplicate agent or node ids, and
     `PreflightValidationError` when a decision references an unknown agent
@@ -281,17 +293,15 @@ def apply_decisions(
             agent,
             rejected_by_agent.get(agent.node_id, set()),
             opted_in_by_agent.get(agent.node_id, set()),
-            project_root,
         )
         if agent.node_id in rejected_by_agent or agent.node_id in opted_in_by_agent
         else agent
         for agent in blueprint.agents
     ]
-    return blueprint.model_copy(
-        update={
-            "agents": agents,
-            "aggregate_estimated_tokens": sum(a.estimated_tokens for a in agents),
-            "aggregate_estimated_duration_seconds": sum(a.estimated_duration_seconds for a in agents),
-            "aggregate_estimated_cost_usd": sum(a.estimated_cost_usd for a in agents),
-        }
+    return estimate_plan(
+        blueprint.model_copy(update={"agents": agents}),
+        project_root,
+        model,
+        kept_results,
+        planned=planned or blueprint,
     )

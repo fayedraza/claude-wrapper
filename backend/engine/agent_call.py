@@ -22,6 +22,11 @@ recoverable failure (a dropped connection, a timeout, a reply cut off at the
 token limit, or an empty reply). The developer then pushes it on with
 guidance, which is a second call that continues from that text, or cancels
 it. Thinking is asked for in summarized form and passed on as it streams.
+
+Questions (Story 3.8): when only the developer can settle something, the
+agent writes a line `@@question: <question>` instead. It ends the stream
+the same way and raises `AgentQuestion`; the developer's answer continues
+the reply as a push does. Whichever of the two markers comes first wins.
 """
 
 from __future__ import annotations
@@ -30,10 +35,10 @@ import asyncio
 import hashlib
 import logging
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import anthropic
 import httpx2
@@ -42,6 +47,7 @@ from brain.claude_model import ResolvedModel, model_rejection_message
 from brain.meta_planner.flight_path import resolve_under_project
 from brain.meta_planner.models import AgentSpec, Node
 from brain.meta_planner.preflight import checklist_item
+from brain.meta_planner.prompt_limits import MAX_EMBEDDED_CHARS, MAX_FILE_CHARS
 
 from .stop import StopSignal
 
@@ -56,12 +62,6 @@ MAX_TOKENS = 128000
 # Longest an agent's whole Claude call may take, in seconds.
 REQUEST_TIMEOUT_SECONDS = 1800.0
 
-# Per-file cap on approved file content sent to Claude.
-MAX_FILE_CHARS = 20_000
-
-# Total cap across dependency results and file content in one prompt.
-MAX_EMBEDDED_CHARS = 120_000
-
 # Rough size of a token, for estimating an unfinished reply.
 CHARS_PER_TOKEN = 4
 
@@ -73,6 +73,9 @@ UNREACHABLE_MESSAGE = "Couldn't reach Claude."
 
 # The reason given when a trouble line names none.
 DEFAULT_TROUBLE_REASON = "Claude needs a decision before it can continue."
+
+# The question given when a question line asks none (Story 3.8).
+DEFAULT_QUESTION = "The agent needs your input."
 
 # What agents ask for: thinking Claude decides on, in summarized form, so it
 # can be shown while the agent works (Stories 3.7 and 3.8).
@@ -103,12 +106,24 @@ exactly `@@node: <node_id>`, using an id from that list, then continue. \
 These lines are removed from your result, so don't refer to them, and \
 never put one inside a code block.
 
-If you would otherwise have to guess about something that matters to your \
-result (for example, which of two conflicting approaches the developer \
-wants), stop instead: write a line of its own, exactly \
-`@@trouble: <short reason>`, and nothing after it. The developer will reply \
-with guidance and you will continue from where you stopped. Never put this \
-line inside a code block either."""
+If you need a preference or a choice that only the developer can make (for \
+example, which of two workable approaches they want), ask instead of \
+guessing: write a line of its own, exactly `@@question: <your question>`, \
+and nothing after it. The developer will answer and you will continue from \
+where you stopped. Ask only when you would otherwise have to guess at \
+something only the developer knows. If the developer's intent says they \
+haven't decided something you need, or asks you to check with them first, \
+that is such a choice: ask about it before you rely on it, even if your \
+responsibility says to decide or choose it, rather than settling it with a \
+recommendation of your own.
+
+If you are stuck for another reason (for example, the material contradicts \
+itself, or you lack the access or context you need to go on), stop instead: \
+write a line of its own, exactly `@@trouble: <short reason>`, and nothing \
+after it. The developer will reply with guidance and you will continue from \
+where you stopped.
+
+Never put a `@@question:` or `@@trouble:` line inside a code block."""
 
 logger = logging.getLogger(__name__)
 
@@ -123,7 +138,10 @@ MARKER = re.compile(r"^@@node:\s*(\S+)\s*$")
 # A trouble marker (Story 3.7): a whole line, with a reason.
 TROUBLE_MARKER = re.compile(r"^@@trouble:(.*)$")
 
-# Longest trouble reason kept, in characters.
+# A question marker (Story 3.8): a whole line, with a question.
+QUESTION_MARKER = re.compile(r"^@@question:(.*)$")
+
+# Longest trouble reason (and question) kept, in characters.
 MAX_REASON_CHARS = 500
 
 # The start of a fenced code block (CommonMark: up to three spaces of indent).
@@ -164,6 +182,19 @@ def trouble_of(line: str) -> str | None:
     return match.group(1).strip()[:MAX_REASON_CHARS] or DEFAULT_TROUBLE_REASON
 
 
+def question_of(line: str) -> str | None:
+    """The question a line asks, or None if it isn't a question line."""
+    match = QUESTION_MARKER.match(line)
+    if match is None:
+        return None
+    return match.group(1).strip()[:MAX_REASON_CHARS] or DEFAULT_QUESTION
+
+
+def _pauses(line: str) -> bool:
+    """Whether a line is a pause marker: trouble or a question."""
+    return trouble_of(line) is not None or question_of(line) is not None
+
+
 def _seeded_fences(prefix: str) -> _Fences:
     """Fence state after the text written before a push (Story 3.7). The
     reply to a push starts on a fresh line, so every line of it counts,
@@ -174,10 +205,11 @@ def _seeded_fences(prefix: str) -> _Fences:
     return fences
 
 
-def strip_markers(text: str, *, upto_trouble: bool = False, prefix: str = "") -> str:
+def strip_markers(text: str, *, upto_pause: bool = False, prefix: str = "") -> str:
     """`text` without its marker lines (any id, known or not, and trouble
-    lines). Lines inside fenced code blocks are kept as they are. With
-    `upto_trouble`, only the text before the first trouble line. `prefix`
+    and question lines). Lines inside fenced code blocks are kept as they
+    are. With `upto_pause`, only the text before the first pause marker
+    (trouble or a question). `prefix`
     is text written before a push: a code block it left open is still
     open here."""
     fences = _seeded_fences(prefix)
@@ -185,8 +217,8 @@ def strip_markers(text: str, *, upto_trouble: bool = False, prefix: str = "") ->
     for line in text.split("\n"):
         if fences.inside_after(line):
             kept.append(line)
-        elif trouble_of(line) is not None:
-            if upto_trouble:
+        elif _pauses(line):
+            if upto_pause:
                 break
         elif marker_of(line) is None:
             kept.append(line)
@@ -206,19 +238,28 @@ class NodeMarkers:
         agent_id: str = "",
         on_trouble: Callable[[str], None] | None = None,
         prefix: str = "",
+        on_question: Callable[[str], None] | None = None,
     ) -> None:
         self._known = frozenset(known)
         self._agent_id = agent_id
         self._on_node = on_node
         self._on_trouble = on_trouble
+        self._on_question = on_question
         # Continuing text written before a push: a code block it left open
         # is still open.
         self.prefix_text = prefix
         self._fences = _seeded_fences(prefix)
         self._buffer = ""
         self.current: str | None = None
-        # The reason of the first trouble line, once one is seen.
+        # The first pause marker seen: its reason if a trouble line, its
+        # question if a question line. Only one of the two is ever set.
         self.trouble: str | None = None
+        self.question: str | None = None
+
+    @property
+    def paused(self) -> bool:
+        """A trouble or question line was seen: the reply ends there."""
+        return self.trouble is not None or self.question is not None
 
     def feed(self, piece: str) -> None:
         self._buffer += piece
@@ -237,10 +278,17 @@ class NodeMarkers:
             return
         reason = trouble_of(line)
         if reason is not None:
-            if self.trouble is None:
+            if not self.paused:
                 self.trouble = reason
                 if self._on_trouble is not None:
                     self._on_trouble(reason)
+            return
+        question = question_of(line)
+        if question is not None:
+            if not self.paused:
+                self.question = question
+                if self._on_question is not None:
+                    self._on_question(question)
             return
         node_id = marker_of(line)
         if node_id is None:
@@ -264,10 +312,32 @@ class AgentOutcome:
     thinking_available: bool = True
 
 
-class AgentTrouble(Exception):
+class AgentPause(Exception):
+    """The agent stopped to wait for the developer: in trouble (Story 3.7)
+    or with a question (Story 3.8). Carries the text written so far in this
+    call (markers stripped) and the tokens used."""
+
+    def __init__(
+        self,
+        message: str,
+        text: str = "",
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        *,
+        estimated: bool = False,
+        thinking_available: bool = True,
+    ) -> None:
+        super().__init__(message)
+        self.text = text
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
+        self.estimated = estimated
+        self.thinking_available = thinking_available
+
+
+class AgentTrouble(AgentPause):
     """The agent needs a decision (Story 3.7): Claude reported trouble, or
-    the call failed in a way pushing on can recover from. Carries the text
-    written so far (markers stripped) and the tokens used."""
+    the call failed in a way pushing on can recover from."""
 
     def __init__(
         self,
@@ -280,15 +350,31 @@ class AgentTrouble(Exception):
         thinking_available: bool = True,
         reported: bool = False,
     ) -> None:
-        super().__init__(reason)
+        super().__init__(
+            reason, text, input_tokens, output_tokens, estimated=estimated, thinking_available=thinking_available
+        )
         self.reason = reason
         # True when Claude reported it; False for a recoverable failure.
         self.reported = reported
-        self.text = text
-        self.input_tokens = input_tokens
-        self.output_tokens = output_tokens
-        self.estimated = estimated
-        self.thinking_available = thinking_available
+
+
+class AgentQuestion(AgentPause):
+    """The agent asked the developer a question (Story 3.8)."""
+
+    def __init__(
+        self,
+        question: str,
+        text: str = "",
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        *,
+        estimated: bool = False,
+        thinking_available: bool = True,
+    ) -> None:
+        super().__init__(
+            question, text, input_tokens, output_tokens, estimated=estimated, thinking_available=thinking_available
+        )
+        self.question = question
 
 
 class AgentCallError(RuntimeError):
@@ -464,21 +550,62 @@ def build_user_message(
     return "\n\n---\n\n".join(parts)
 
 
-def continuation_messages(task: str, kept: str, guidance: str) -> list[dict[str, str]]:
-    """The messages of a call that pushes an agent on (Story 3.7): its task,
-    what it had written as its own turn, then the developer's guidance. An
-    agent that had written nothing gets the guidance with its task."""
-    ask = (
-        f"Guidance from the developer: {guidance.strip() or 'Continue.'}\n\n"
-        "Continue from where you stopped; don't repeat what you've written."
-    )
-    if not kept.strip():
-        return [{"role": "user", "content": f"{task}\n\n---\n\n{ask}"}]
-    return [
-        {"role": "user", "content": task},
-        {"role": "assistant", "content": kept.rstrip()},
-        {"role": "user", "content": ask},
-    ]
+CONTINUE = "Continue from where you stopped; don't repeat what you've written."
+
+
+@dataclass(frozen=True)
+class Reply:
+    """What the developer sent a paused agent: guidance on a push (Story
+    3.7), or the answer to its `question` (Story 3.8)."""
+
+    kind: Literal["guidance", "answer"]
+    text: str
+    question: str = ""
+
+
+# One pause of an agent: the text it wrote in the call that paused (markers
+# stripped), then the developer's reply to it.
+Turn = tuple[str, Reply]
+
+
+def reply_message(reply: Reply) -> str:
+    """How a reply is put to Claude. A question and its answer go in
+    labelled, fenced blocks, so quotes or line breaks in either can't blur
+    where one ends."""
+    if reply.kind == "guidance":
+        return f"Guidance from the developer: {reply.text.strip() or 'Continue.'}\n\n{CONTINUE}"
+    if reply.kind == "answer":
+        return (
+            "The developer answered your question.\n\n"
+            f"Your question:\n{fence(reply.question.strip())}\n\n"
+            f"Their answer:\n{fence(reply.text.strip())}\n\n{CONTINUE}"
+        )
+    raise ValueError(f"unknown reply kind {reply.kind!r}")
+
+
+def continuation_messages(task: str, turns: Sequence[Turn]) -> list[dict[str, str]]:
+    """The messages of a call that continues a paused agent: its task, then
+    for each pause so far the text it wrote in that call, as its own turn,
+    and the developer's reply. A call that wrote nothing has no turn of its
+    own: its reply joins the message before."""
+    messages = [{"role": "user", "content": task}]
+    for written, reply in turns:
+        ask = reply_message(reply)
+        if written.strip():
+            messages.append({"role": "assistant", "content": written.rstrip()})
+            messages.append({"role": "user", "content": ask})
+        else:
+            messages[-1]["content"] += f"\n\n---\n\n{ask}"
+    return messages
+
+
+def kept_text(turns: Sequence[Turn]) -> str:
+    """All the text written before the latest reply, joined as the result
+    will be."""
+    kept = ""
+    for written, _reply in turns:
+        kept = join_text(kept, written)
+    return kept
 
 
 def _about_thinking(exc: anthropic.BadRequestError) -> bool:
@@ -501,23 +628,25 @@ def call_agent(
     on_node: Callable[[str], None] | None = None,
     on_usage: Callable[[int, int], None] | None = None,
     on_thinking: Callable[[str], None] | None = None,
-    continuation: tuple[str, str] | None = None,
+    continuation: Sequence[Turn] | None = None,
     thinking: bool = True,
 ) -> AgentOutcome:
     """Make one Claude call for the agent. Raises `AgentStopped` when `stop`
     is triggered, `AgentTrouble` when Claude reports trouble or the call
     fails in a way pushing on can recover from (a dropped connection, a
     timeout, a reply cut off at the token limit or ended early or empty), and
+    `AgentQuestion` when Claude asks the developer a question, and
     `AgentCallError` with a readable message on any other failure, so
     dependents never build on half an answer. `on_node` is called, as the
     reply streams in, with each context node the agent reports entering,
     `on_usage` with the tokens used so far (input, then output as a lower
     bound) after each piece of the reply (Story 3.5), and `on_thinking` with
-    each piece of Claude's summarized thinking. `continuation` is the text
-    written before and the developer's guidance, for a push. Without
+    each piece of Claude's summarized thinking. `continuation` is every
+    pause so far, each the text written in that call and the developer's
+    reply (guidance or an answer), oldest first. Without
     `thinking`, or if the model refuses it, no thinking is asked for.
 
-    Text is returned (and carried by `AgentTrouble`) with a trailing
+    Text is returned (and carried by `AgentPause`) with a trailing
     newline if the reply stopped at the end of a line; `join_text` joins
     the parts."""
     user_message = build_user_message(intent, agent, dependency_results, project_root)
@@ -526,8 +655,8 @@ def call_agent(
         "max_tokens": MAX_TOKENS,
         "system": SYSTEM_PROMPT,
         "messages": (
-            continuation_messages(user_message, *continuation)
-            if continuation is not None
+            continuation_messages(user_message, continuation)
+            if continuation
             else [{"role": "user", "content": user_message}]
         ),
         "timeout": REQUEST_TIMEOUT_SECONDS,
@@ -535,7 +664,7 @@ def call_agent(
     if thinking:
         request["thinking"] = dict(THINKING)
     thinking_available = thinking
-    prefix = continuation[0] if continuation is not None else ""
+    prefix = kept_text(continuation) if continuation else ""
     stop = stop or StopSignal()
     spent = _Spent()
     known = [node.node_id for node in context_nodes(agent)]
@@ -592,7 +721,17 @@ def call_agent(
         # after that a retry would pay for the whole reply again.
         raise trouble(DROPPED_MESSAGE if spent.text or spent.input_tokens else UNREACHABLE_MESSAGE) from exc
 
-    text = _finish(_text_of(response, upto_trouble=marks.trouble is not None, prefix=prefix))
+    text = _finish(_text_of(response, upto_pause=marks.paused, prefix=prefix))
+    if marks.question is not None:
+        # Ended at the marker, as for trouble: the counts are a lower bound.
+        raise AgentQuestion(
+            marks.question,
+            text,
+            spent.input_tokens,
+            spent.output_tokens,
+            estimated=True,
+            thinking_available=thinking_available,
+        )
     if marks.trouble is not None:
         # The stream was ended at the marker, so Claude never reported its
         # output: the counts are a lower bound.
@@ -647,8 +786,8 @@ async def _stream_reply(
     `on_usage`: input as Claude reports it up front, output counted from the
     text and thinking received, or what Claude reports if more (a lower
     bound, kept as a running count so a long reply isn't re-read on every
-    piece). A trouble marker ends the stream there; the reply so far is
-    returned."""
+    piece). A trouble or question marker ends the stream there; the reply
+    so far is returned."""
     stream = None
     input_tokens = output_tokens = chars = 0
     stop.attach()
@@ -678,7 +817,7 @@ async def _stream_reply(
                         else:
                             continue
                         on_usage(input_tokens, max(output_tokens, chars // CHARS_PER_TOKEN))
-                        if markers.trouble is not None:
+                        if markers.paused:
                             # Leaving closes the connection: Claude stops here.
                             return stream.current_message_snapshot
                     # A last line with no newline (and no block end) is complete now.
@@ -727,12 +866,12 @@ def _partial_text(stream: Any, prefix: str = "") -> str:
         return ""
 
 
-def _text_of(message: Any, *, upto_trouble: bool = False, prefix: str = "") -> str:
-    """The reply's text, without marker lines. Cut at a trouble line, it
-    ends with a newline: the line before it was finished."""
+def _text_of(message: Any, *, upto_pause: bool = False, prefix: str = "") -> str:
+    """The reply's text, without marker lines. Cut at a trouble or question
+    line, it ends with a newline: the line before it was finished."""
     text = "\n".join(block.text for block in message.content if getattr(block, "type", None) == "text")
-    stripped = strip_markers(text, upto_trouble=upto_trouble, prefix=prefix)
-    if upto_trouble and stripped.strip():
+    stripped = strip_markers(text, upto_pause=upto_pause, prefix=prefix)
+    if upto_pause and stripped.strip():
         stripped = stripped.rstrip() + "\n"
     return stripped
 

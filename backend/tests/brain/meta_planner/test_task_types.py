@@ -56,6 +56,13 @@ def test_a_plan_in_the_wrong_form_is_a_planner_error(project_root, make_fake_cli
         decompose_task("x", project_root, make_fake_client(error=caught.value), model="m")
 
 
+def test_the_planner_leaves_an_open_choice_to_the_developer() -> None:
+    prompt = " ".join(SYSTEM_PROMPT.split())
+
+    assert "never make an agent responsible for deciding it" in prompt
+    assert "Word the responsibility so the agent asks the developer" in prompt
+
+
 def test_the_planner_is_told_how_results_are_passed_on() -> None:
     prompt = " ".join(SYSTEM_PROMPT.split())
 

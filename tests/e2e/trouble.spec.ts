@@ -32,14 +32,23 @@ test.describe('Trouble: push or cancel', () => {
     const live = await startRun(page, view({ main: 'executing' }, 'executing'), { clockTime: '2026-12-15T10:01:05Z' });
     await expect(drawer(page)).toHaveCount(0);
 
-    await live.send(troubled());
+    // Paused at 10:01:00, five seconds ago.
+    await live.send(troubled('main', { pauses: [['2026-12-15T10:01:00Z', null]] }));
     const dialog = page.getByRole('dialog', { name: 'main' });
     await expect(dialog).toBeVisible();
     await expect(dialog.getByText('trouble, needs a decision')).toBeVisible();
     await expect(dialog.getByTestId('trouble-reason')).toHaveText('two auth libraries');
     await expect(dialog.getByTestId('trouble-stats')).toContainText('Tokens used');
     await expect(dialog.getByTestId('trouble-stats')).toContainText('at least 1,234');
-    await expect(dialog.getByTestId('trouble-stats')).toContainText('1m 5s');
+    // Working time stops at the pause; the wait is shown apart.
+    const card = (label: string) => dialog.getByTestId('trouble-stats').locator('div').filter({ has: page.getByRole('term').filter({ hasText: label }) });
+    await expect(card('Time working').getByRole('term')).toHaveText('Time working');
+    await expect(card('Time working').getByRole('definition')).toHaveText('1m 0s');
+    await expect(card('Waiting for you').getByRole('term')).toHaveText('Waiting for you');
+    await expect(card('Waiting for you').getByRole('definition')).toHaveText('5s');
+    await page.clock.runFor(2000);
+    await expect(card('Time working').getByRole('definition')).toHaveText('1m 0s');
+    await expect(card('Waiting for you').getByRole('definition')).toHaveText('7s');
     await expect(dialog.getByTestId('trouble-reasoning')).toContainText(THOUGHT);
     await expect(dialog.getByRole('button', { name: 'Push forward with this guidance' })).toBeVisible();
     await expect(dialog.getByRole('button', { name: 'Cancel this agent' })).toBeVisible();

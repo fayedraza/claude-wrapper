@@ -111,8 +111,8 @@ def test_run_end_to_end_reports_statuses(api, fake_redis, fake_agent_client, pro
     _use_client(fake_agent_client)
     bp = blueprint(
         [
-            agent("main", project_root, parent_id=None),
-            agent("worker", project_root, depends_on=["main"]),
+            agent("main", parent_id=None),
+            agent("worker", depends_on=["main"]),
         ]
     )
     plan_id = save_plan(fake_redis, bp)
@@ -185,7 +185,7 @@ def test_real_checkpointer_setup_failure_is_503_and_not_cached(claude_dir, fake_
     app.dependency_overrides[get_claude_dir] = lambda: claude_dir
     try:
         api = TestClient(app)
-        plan_id = save_plan(fake_redis, blueprint([agent("main", project_root, parent_id=None)]))
+        plan_id = save_plan(fake_redis, blueprint([agent("main", parent_id=None)]))
         responses = [api.post("/api/runs", json={"plan_id": plan_id, "decisions": []}) for _ in range(2)]
     finally:
         app.dependency_overrides.pop(get_claude_dir, None)
@@ -199,7 +199,7 @@ def test_real_checkpointer_setup_failure_is_503_and_not_cached(claude_dir, fake_
 
 def test_duplicate_post_returns_same_run_id(api, fake_redis, fake_agent_client, project_root) -> None:
     _use_client(fake_agent_client)
-    plan_id = save_plan(fake_redis, blueprint([agent("main", project_root, parent_id=None)]))
+    plan_id = save_plan(fake_redis, blueprint([agent("main", parent_id=None)]))
 
     first = api.post("/api/runs", json={"plan_id": plan_id, "decisions": []}).json()["run_id"]
     second = api.post("/api/runs", json={"plan_id": plan_id, "decisions": []}).json()["run_id"]

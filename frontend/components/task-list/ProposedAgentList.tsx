@@ -9,12 +9,14 @@ import AgentContextGraph from "./AgentContextGraph";
 
 interface ProposedAgentListProps {
   agents: AgentSpec[];
-  /** Story 2.3, `DagBlueprint.aggregate_estimated_tokens` -- sum of every
-   * agent's own `estimated_tokens`, rendered once above the list. */
+  /** `DagBlueprint.aggregate_estimated_tokens` -- sum of every agent's own
+   * `estimated_tokens`, rendered once above the list. */
   aggregateEstimatedTokens: number;
-  /** Story 2.3, `DagBlueprint.aggregate_estimated_duration_seconds`. */
+  /** `DagBlueprint.aggregate_estimated_duration_seconds` -- the longest
+   * dependency chain, since independent agents run in parallel. */
   aggregateEstimatedDurationSeconds: number;
-  /** Story 2.3, `DagBlueprint.aggregate_estimated_cost_usd`. */
+  /** `DagBlueprint.aggregate_estimated_cost_usd` -- sum of every agent's own
+   * `estimated_cost_usd`. */
   aggregateEstimatedCostUsd: number;
 }
 
@@ -40,14 +42,16 @@ function formatCost(usd: number): string {
  * agent's context graph (`AgentContextGraph`) -- no new route/drawer, no
  * drawn graph lines (no UX mock exists for this screen yet).
  *
- * Story 2.3: each agent's server-computed token/duration/cost estimate
- * renders as a line on its (collapsed) card -- visible without expanding,
- * per AC #2 -- and one aggregate total renders above the whole list (AC
- * #3). All three are read directly off `AgentSpec`/`DagBlueprint`'s
- * server-computed fields, never recomputed client-side. The dollar-cost
- * figure is a placeholder-rate estimate (no per-agent model is pinned yet)
- * shown alongside the token count so it doesn't read as an unanchored,
- * alarming number on its own.
+ * Each agent's server-computed token/duration/cost estimate renders as a
+ * line on its (collapsed) card -- visible without expanding -- and one
+ * aggregate total renders above the whole list. Here all of them are read
+ * directly off `AgentSpec`/`DagBlueprint`'s server-computed fields (the
+ * backend's `estimate.py`), not recomputed; once a run starts, its run-level
+ * expected time is recomputed client-side from the per-agent figures, by
+ * the same longest-path rule (`components/run/telemetry.ts`). Each covers the
+ * agent's input and output; the dollar cost is at the configured model's
+ * prices, shown alongside the token count so it doesn't read as an
+ * unanchored, alarming number on its own.
  */
 export default function ProposedAgentList({
   agents,

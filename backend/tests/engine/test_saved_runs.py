@@ -35,8 +35,8 @@ def _provision(
     (project_root / "a.py").write_text("one", encoding="utf-8")
     plan = blueprint(
         [
-            agent("worker-a", project_root, parent_id=None, nodes=[node("f", source="codebase_file", source_ref="a.py")]),
-            agent("worker-b", project_root, depends_on=["worker-a"]),
+            agent("worker-a", parent_id=None, nodes=[node("f", source="codebase_file", source_ref="a.py")]),
+            agent("worker-b", depends_on=["worker-a"]),
         ]
     ).model_copy(update={"intent": intent})
     plan.agents[0].task_type = "build"
@@ -325,7 +325,7 @@ def test_the_folder_name_never_holds_a_secret(fake_redis, project_root, out) -> 
 
 def test_an_agent_named_like_a_key_can_be_saved(fake_redis, project_root) -> None:
     name = "sk-" + "a" * 24
-    plan = blueprint([agent(name, project_root, parent_id=None)])
+    plan = blueprint([agent(name, parent_id=None)])
     Mirror(fake_redis).provision_run(A, "p", plan, "m", plan=plan)
     Mirror(fake_redis).write_run(A, status="failed")
 
@@ -478,7 +478,7 @@ DAMAGED = "run.json is damaged or was changed by hand."
 @pytest.mark.parametrize(
     ("change", "problem"),
     [
-        (lambda d: d.update(version=5), "It was saved by a newer version of Claude Wrapper."),
+        (lambda d: d.update(version=6), "It was saved by a newer version of Claude Wrapper."),
         (lambda d: d.update(version="1"), DAMAGED),
         (lambda d: d.update(status="executing"), DAMAGED),
         (lambda d: d.update(run_id="../../x"), DAMAGED),
@@ -631,7 +631,7 @@ def test_starting_a_run_stores_its_commit(api, fake_redis, project_root, monkeyp
     from engine.plan_store import save_plan
 
     monkeypatch.setattr(runs, "git_state", lambda root: ("c" * 40, False) if root == project_root else None)
-    plan_id = save_plan(fake_redis, blueprint([agent("a", project_root, parent_id=None)]))
+    plan_id = save_plan(fake_redis, blueprint([agent("a", parent_id=None)]))
     run_id = api.post("/api/runs", json={"plan_id": plan_id, "decisions": []}).json()["run_id"]
 
     run = get_run(fake_redis, run_id)

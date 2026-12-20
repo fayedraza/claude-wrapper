@@ -11,7 +11,12 @@ reads only these (never checkpoint blobs):
   timestamps, and the context nodes it reported entering (`current_node`,
   `entered_nodes`, Story 3.4), and for trouble (Story 3.7) its reason,
   the text it had written so far (`kept_text`, never shown as a result), and
-  its newest thinking. Absent until the agent is first touched ("planned").
+  its newest thinking; for a question (Story 3.8), the question, with the
+  same kept text and thinking. Absent until the agent is first touched
+  ("planned").
+  `pauses` (JSON) holds each wait on the developer as `[start, end]`: a
+  write that enters a pause status opens one, and a write that leaves it or
+  finishes the agent closes it, in the same transaction.
 
 Runs are kept for good, so these keys never expire. Each write is also
 announced on the run's channel, which live streams follow (Story 3.2).
@@ -32,7 +37,7 @@ from pydantic import ValidationError
 from brain.meta_planner.models import AgentSpec, DagBlueprint
 
 from .errors import RunCorruptError, RunNotFoundError
-from .models import TERMINAL_STATUSES, RunAgentView, RunSummary, RunView
+from .models import PAUSE_STATUSES, TERMINAL_STATUSES, RunAgentView, RunSummary, RunView
 from .store import redis_call
 
 logger = logging.getLogger(__name__)
@@ -110,6 +115,48 @@ def _encode(fields: dict[str, Any]) -> dict[str, str]:
     return {k: str(v) for k, v in fields.items() if v is not None}
 
 
+def _pauses(raw: str | None) -> list[list[str | None]]:
+    """The stored pauses; raises ValueError if they aren't a list of
+    `[start, end]` pairs (end None while open)."""
+    if not raw:
+        return []
+    pauses = json.loads(raw)
+    if not isinstance(pauses, list) or not all(
+        isinstance(p, list)
+        and len(p) == 2
+        and isinstance(p[0], str)
+        and (p[1] is None or isinstance(p[1], str))
+        for p in pauses
+    ):
+        raise ValueError("pauses must be a list of [start, end] pairs")
+    return pauses
+
+
+def paused_fields(raw_pauses: str | None, fields: dict[str, Any], now: str) -> dict[str, str]:
+    """The `pauses` write that goes with `fields`: entering a pause status
+    opens a pause; any other status closes an open one. Both at the write's
+    own instant: its `finished_at` or `started_at` if it has one, else
+    `now`. Stored pauses that can't be read count as none, so a status
+    write never fails because of them."""
+    new = fields.get("status")
+    if new is None:
+        return {}
+    try:
+        pauses = _pauses(raw_pauses)
+    except ValueError:
+        logger.warning("unreadable pauses replaced: %r", raw_pauses)
+        pauses = []
+    at = fields.get("finished_at") or fields.get("started_at") or now
+    is_open = bool(pauses) and pauses[-1][1] is None
+    if new in PAUSE_STATUSES and not is_open:
+        pauses.append([at, None])
+    elif new not in PAUSE_STATUSES and is_open:
+        pauses[-1][1] = at
+    else:
+        return {}
+    return {"pauses": json.dumps(pauses)}
+
+
 def _optional_int(raw: str | None) -> int | None:
     return None if raw is None else int(raw)
 
@@ -119,8 +166,9 @@ def _tokens(node: dict[str, str]) -> tuple[int | None, int | None, bool]:
     what it had used so far while streaming (output a lower bound). Work
     that was stopped counts only as cancelled tokens, never here."""
     live_in, live_out = _optional_int(node.get("live_input_tokens")), _optional_int(node.get("live_output_tokens"))
-    if node.get("status") == "trouble":
-        # Every call so far, summed when it went into trouble (Story 3.7).
+    if node.get("status") in ("trouble", "waiting_input"):
+        # Every call so far, summed when it went into trouble (Story 3.7)
+        # or asked a question (Story 3.8).
         return live_in, live_out, node.get("tokens_estimated") == "True"
     if node.get("status") == "cancelled":
         return _optional_int(node.get("input_tokens")), _optional_int(node.get("output_tokens")), False
@@ -281,6 +329,7 @@ class Mirror:
                             if data["file_fingerprints"] is not None:
                                 data["file_fingerprints"] = json.dumps(data["file_fingerprints"])
                             data["entered_nodes"] = _entered_json(agent)
+                            data["pauses"] = json.dumps(data["pauses"]) if data["pauses"] else None
                             data["tokens_estimated"] = data["tokens_estimated"] or None
                             pipe.hset(node_key(run.run_id, agent.agent_id), mapping=_encode(data))
                         pipe.execute()
@@ -363,6 +412,8 @@ class Mirror:
             raise ValueError("only_if_status needs only_if_open")
         keys = {agent_id: node_key(run_id, agent_id) for agent_id in changes}
         write_id = uuid.uuid4().hex
+        # One instant for every pause this write opens or closes.
+        now = utc_now()
         with redis_call():
             with self._client.pipeline() as pipe:
                 while True:
@@ -379,9 +430,18 @@ class Mirror:
                         if only_if_status is not None and pipe.hget(keys[only_if_open], "status") != only_if_status:
                             pipe.unwatch()
                             return []
+                        pauses = {
+                            a: paused_fields(pipe.hget(keys[a], "pauses"), changes[a], now)
+                            if "status" in changes[a]
+                            else {}
+                            for a in written
+                        }
                         pipe.multi()
                         for agent_id in written:
-                            pipe.hset(keys[agent_id], mapping=_encode({**changes[agent_id], "write_id": write_id}))
+                            pipe.hset(
+                                keys[agent_id],
+                                mapping=_encode({**changes[agent_id], **pauses[agent_id], "write_id": write_id}),
+                            )
                             pipe.persist(keys[agent_id])
                         pipe.execute()
                         break
@@ -414,13 +474,11 @@ class Mirror:
                             pipe.unwatch()
                             return current
                         new_status = "cancelled" if current is None else "failed"
+                        now = utc_now()
+                        fields = {"status": new_status, "error": message, "finished_at": now, "kept_text": "", "question": ""}
+                        fields.update(paused_fields(pipe.hget(key, "pauses"), fields, now))
                         pipe.multi()
-                        pipe.hset(
-                            key,
-                            mapping=_encode(
-                                {"status": new_status, "error": message, "finished_at": utc_now(), "kept_text": ""}
-                            ),
-                        )
+                        pipe.hset(key, mapping=_encode(fields))
                         pipe.persist(key)
                         pipe.execute()
                         break
@@ -458,6 +516,7 @@ class Mirror:
                     error=node.get("error"),
                     trouble_reason=(node.get("trouble_reason") or None) if node.get("status") == "trouble" else None,
                     trouble_kind=(node.get("trouble_kind") or None) if node.get("status") == "trouble" else None,
+                    question=(node.get("question") or None) if node.get("status") == "waiting_input" else None,
                     thinking=node.get("thinking") or None,
                     thinking_available=node.get("thinking_available") != "False",
                     input_tokens=input_tokens,
@@ -469,6 +528,7 @@ class Mirror:
                     tokens_estimated=tokens_estimated,
                     started_at=node.get("started_at"),
                     finished_at=node.get("finished_at"),
+                    pauses=_pauses(node.get("pauses")),
                     estimated_tokens=agent.get("estimated_tokens"),
                     estimated_duration_seconds=agent.get("estimated_duration_seconds"),
                 )

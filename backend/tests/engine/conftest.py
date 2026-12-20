@@ -13,6 +13,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from brain.claude_model import DEFAULT_MODEL
+from brain.meta_planner.estimate import estimate_plan
 from brain.meta_planner.flight_path import select_flight_path
 from brain.meta_planner.models import AgentSpec, DagBlueprint, Node
 
@@ -156,7 +158,8 @@ def node(node_id: str, **overrides) -> Node:
     return Node(**fields)
 
 
-def agent(node_id: str, project_root: Path, *, depends_on=(), nodes=(), parent_id: str | None = "main") -> AgentSpec:
+def agent(node_id: str, *, depends_on=(), nodes=(), parent_id: str | None = "main") -> AgentSpec:
+    """An agent with its flight path; `blueprint` estimates it."""
     return select_flight_path(
         AgentSpec(
             node_id=node_id,
@@ -164,16 +167,12 @@ def agent(node_id: str, project_root: Path, *, depends_on=(), nodes=(), parent_i
             responsibility=f"{node_id} work",
             depends_on=list(depends_on),
             nodes=list(nodes),
-        ),
-        project_root,
+        )
     )
 
 
-def blueprint(agents: list[AgentSpec]) -> DagBlueprint:
-    return DagBlueprint(
-        intent="add OAuth2 login",
-        agents=agents,
-        aggregate_estimated_tokens=sum(a.estimated_tokens for a in agents),
-        aggregate_estimated_duration_seconds=sum(a.estimated_duration_seconds for a in agents),
-        aggregate_estimated_cost_usd=sum(a.estimated_cost_usd for a in agents),
+def blueprint(agents: list[AgentSpec], project_root: Path | None = None) -> DagBlueprint:
+    """A plan estimated like `decompose_task` estimates one."""
+    return estimate_plan(
+        DagBlueprint(intent="add OAuth2 login", agents=agents), project_root or Path("/nonexistent"), DEFAULT_MODEL
     )

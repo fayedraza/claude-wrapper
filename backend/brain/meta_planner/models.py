@@ -165,26 +165,26 @@ class AgentSpec(BaseModel):
     estimated_tokens: int = Field(
         default=0,
         description=(
-            "Server-computed (Story 2.3): total token-cost estimate across "
-            "this agent's flight path. Always overwritten by "
-            "`select_flight_path` -- never trust the LLM for this field."
+            "Server-computed: estimated input plus output tokens for this "
+            "agent's call. Always overwritten by `estimate.estimate_plan` "
+            "-- never trust the LLM for this field."
         ),
     )
     estimated_duration_seconds: float = Field(
         default=0.0,
         description=(
-            "Server-computed (Story 2.3): total duration estimate for this "
-            "agent's flight path. Always overwritten by "
-            "`select_flight_path` -- never trust the LLM for this field."
+            "Server-computed: estimated duration of this agent's call. "
+            "Always overwritten by `estimate.estimate_plan` -- never trust "
+            "the LLM for this field."
         ),
     )
     estimated_cost_usd: float = Field(
         default=0.0,
         description=(
-            "Server-computed (Story 2.3): dollar-cost estimate for "
-            "estimated_tokens, at a placeholder fixed rate (Design Notes -- "
-            "no per-agent model is pinned yet). Always overwritten by "
-            "`select_flight_path` -- never trust the LLM for this field."
+            "Server-computed: estimated dollar cost of this agent's call at "
+            "the configured model's input and output prices. Always "
+            "overwritten by `estimate.estimate_plan` -- never trust the LLM "
+            "for this field."
         ),
     )
 
@@ -197,25 +197,23 @@ class DagBlueprint(BaseModel):
     aggregate_estimated_tokens: int = Field(
         default=0,
         description=(
-            "Server-computed (Story 2.3): sum of every agent's own "
-            "estimated_tokens. Always overwritten by `decompose_task` -- "
-            "never trust the LLM for this field."
+            "Server-computed: sum of every agent's own estimated_tokens. "
+            "Always overwritten by `estimate.estimate_plan` -- never trust the LLM for this field."
         ),
     )
     aggregate_estimated_duration_seconds: float = Field(
         default=0.0,
         description=(
-            "Server-computed (Story 2.3): sum of every agent's own "
-            "estimated_duration_seconds. Always overwritten by "
-            "`decompose_task` -- never trust the LLM for this field."
+            "Server-computed: the longest chain of estimated_duration_seconds "
+            "through depends_on, since independent agents run in parallel. "
+            "Always overwritten by `estimate.estimate_plan` -- never trust the LLM for this field."
         ),
     )
     aggregate_estimated_cost_usd: float = Field(
         default=0.0,
         description=(
-            "Server-computed (Story 2.3): sum of every agent's own "
-            "estimated_cost_usd. Always overwritten by `decompose_task` -- "
-            "never trust the LLM for this field."
+            "Server-computed: sum of every agent's own estimated_cost_usd. "
+            "Always overwritten by `estimate.estimate_plan` -- never trust the LLM for this field."
         ),
     )
 

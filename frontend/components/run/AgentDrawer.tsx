@@ -1,0 +1,489 @@
+"use client";
+
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+
+import { answerAgent, cancelAgent, pushAgent, stopWaitingAgent, type RunAgentView } from "@/lib/runs-api";
+import StatusChip from "./StatusChip";
+import { SECONDARY_BUTTON } from "./buttons";
+import { agentStats, isTiming, NONE_YET, useNow } from "./telemetry";
+
+const HEADING_ID = "agent-drawer-heading";
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input, textarea, [tabindex]:not([tabindex="-1"])';
+
+export const NO_REASONING_MESSAGE = "Reasoning isn't available for this model.";
+
+export const NO_REASONING_YET = "No reasoning yet.";
+
+export const EMPTY_ANSWER_MESSAGE = "Write an answer first.";
+
+const SECTION_LABEL = "mb-space-2 text-[11px] font-bold uppercase tracking-wide text-text2 dark:text-text2-dark";
+
+const STAT_CARD =
+  "flex-1 rounded-[14px] border border-[#EFE7DA] bg-bg px-[14px] py-[10px] dark:border-white/10 dark:bg-bg-dark";
+
+const FOCUS_RING = "focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2";
+
+const FIELD = `w-full resize-none rounded-[14px] border-[1.5px] border-[#DDD6C4] bg-surface px-[14px] py-space-3 text-[13.5px] text-text1 placeholder:text-[#9C96A8] focus-visible:border-accent dark:border-white/15 dark:bg-surface-dark dark:text-text1-dark ${FOCUS_RING}`;
+
+const MAIN_BUTTON = `w-full rounded-[12px] bg-accent px-[18px] py-[11px] text-[13.5px] font-semibold text-white shadow-[0_2px_8px_rgba(45,156,219,.28)] aria-disabled:opacity-60 ${FOCUS_RING}`;
+
+/** What the drawer shows, which follows the agent's status as it changes. */
+export type Framing = "trouble" | "question" | "reasoning";
+
+export function framingOf(agent: RunAgentView): Framing {
+  if (agent.status === "trouble") return "trouble";
+  if (agent.status === "waiting_input") return "question";
+  return "reasoning";
+}
+
+/** What was decided in the drawer and saved. */
+export type Decision = "push" | "cancel" | "answer" | "stop";
+
+// The reasoning block's accent, per framing.
+const REASONING_ACCENT: Record<Framing, { rail: string; label: string; dot: string }> = {
+  trouble: {
+    rail: "border-l-status-trouble dark:border-l-status-trouble-dark",
+    label: "text-[#B8571D] dark:text-status-trouble-dark",
+    dot: "bg-status-trouble dark:bg-status-trouble-dark",
+  },
+  question: {
+    rail: "border-l-status-waiting-input dark:border-l-status-waiting-input-dark",
+    label: "text-[#8A5A0F] dark:text-status-waiting-input-dark",
+    dot: "bg-status-waiting-input dark:bg-status-waiting-input-dark",
+  },
+  reasoning: {
+    rail: "border-l-status-executing dark:border-l-status-executing-dark",
+    label: "text-[#1D6FA0] dark:text-status-executing-dark",
+    dot: "bg-status-executing dark:bg-status-executing-dark",
+  },
+};
+
+interface AgentDrawerProps {
+  runId: string;
+  agent: RunAgentView;
+  /** The run's end once it has finished, else null (`runEndOf`), so a
+   * finished run's agent stops ticking. */
+  runEnd?: number | null;
+  /** Close, by the Close button, the backdrop or Escape. The agent is unchanged. */
+  onClose: () => void;
+  /** Called as the drawer goes, however it goes, if it had focus: put focus
+   * back where it belongs. */
+  restoreFocus: () => void;
+  /** The guidance or answer typed so far, for the current framing, kept by
+   * the list so it survives a close. */
+  draft: string;
+  onDraftChange: (text: string) => void;
+  /** A decision was saved: the drawer can go without waiting for the live
+   * update. */
+  onDecided: (decision: Decision) => void;
+  /** Read out politely, e.g. another agent that needs a decision. */
+  announcement?: string;
+}
+
+/**
+ * One right-docked drawer for an agent (Stories 3.7 and 3.8), over a dimmed
+ * page that is inert while it is open. Its framing follows the agent's
+ * status, live:
+ * - trouble (`key-node-inspector.html`): why it stopped, its figures, its
+ *   reasoning, and Push or Cancel;
+ * - question (`key-question-response.html`): its reasoning, its figures, the
+ *   question, an answer field with Send, and a neutral Stop;
+ * - reasoning, any other status: its reasoning and figures only.
+ * Focus starts on the field (or Close), stays inside, and Escape closes it.
+ */
+export default function AgentDrawer({
+  runId,
+  agent,
+  runEnd = null,
+  onClose,
+  restoreFocus,
+  draft,
+  onDraftChange,
+  onDecided,
+  announcement = "",
+}: AgentDrawerProps) {
+  const rootRef = useRef<HTMLDivElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const fieldRef = useRef<HTMLTextAreaElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const restoreRef = useRef(restoreFocus);
+  const [pending, setPending] = useState<Decision | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const framing = framingOf(agent);
+  // A new pause (it went on and stopped or asked again), or a new framing:
+  // nothing is pending.
+  const pauseKey = `${framing}:${agent.trouble_kind ?? ""}:${agent.trouble_reason ?? ""}:${agent.question ?? ""}`;
+  const [shownPause, setShownPause] = useState(pauseKey);
+  if (shownPause !== pauseKey) {
+    setShownPause(pauseKey);
+    setPending(null);
+    setError(null);
+  }
+  // The pause now shown, so a request sent for an earlier one can tell that
+  // its result no longer applies.
+  const currentPause = useRef(pauseKey);
+  useLayoutEffect(() => {
+    currentPause.current = pauseKey;
+  }, [pauseKey]);
+  const id = useId();
+  const stats = agentStats(agent, useNow(isTiming(agent, runEnd)), runEnd);
+  useLayoutEffect(() => {
+    restoreRef.current = restoreFocus;
+  }, [restoreFocus]);
+
+  // A modal: the page behind can't be scrolled, reached or heard (its live
+  // regions included) until the drawer goes.
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    const html = document.documentElement;
+    const overflow = html.style.overflow;
+    html.style.overflow = "hidden";
+    const hidden = Array.from(document.body.children).filter(
+      (element): element is HTMLElement => element instanceof HTMLElement && element !== root && !element.inert
+    );
+    for (const element of hidden) element.inert = true;
+    (fieldRef.current ?? closeRef.current)?.focus();
+    return () => {
+      // Runs while the drawer is still on the page, so focus can be checked.
+      const active = document.activeElement;
+      const hadFocus = !active || active === document.body || (root?.contains(active) ?? false);
+      for (const element of hidden) element.inert = false;
+      html.style.overflow = overflow;
+      // After the rest of this update, so a button that went with it is gone.
+      if (hadFocus) queueMicrotask(() => restoreRef.current());
+    };
+  }, []);
+
+  // The framing changed while open: if the focused control went with it,
+  // focus the new framing's field (or Close).
+  const shownFraming = useRef(framing);
+  useLayoutEffect(() => {
+    if (shownFraming.current === framing) return;
+    shownFraming.current = framing;
+    if (!dialogRef.current?.contains(document.activeElement)) (fieldRef.current ?? closeRef.current)?.focus();
+  }, [framing]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        return onClose();
+      }
+      const dialog = dialogRef.current;
+      if (event.key !== "Tab" || !dialog) return;
+      const focusable = Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const active = document.activeElement;
+      if (!dialog.contains(active) || (event.shiftKey ? active === first : active === last)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first)?.focus();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
+  // Once saved, the drawer goes without waiting for the live update.
+  const decide = (decision: Decision) => {
+    if (pending) return;
+    if (decision === "answer" && !draft.trim()) {
+      setError(EMPTY_ANSWER_MESSAGE);
+      fieldRef.current?.focus();
+      return;
+    }
+    setPending(decision);
+    setError(null);
+    const sentFor = pauseKey;
+    const request = {
+      push: () => pushAgent(runId, agent.agent_id, draft),
+      cancel: () => cancelAgent(runId, agent.agent_id),
+      answer: () => answerAgent(runId, agent.agent_id, draft),
+      // Only while it is still waiting: never a resumed agent.
+      stop: () => stopWaitingAgent(runId, agent.agent_id),
+    }[decision]();
+    const failure = {
+      push: ["Not pushed.", "Pushing failed."],
+      cancel: ["Not cancelled.", "Cancelling failed."],
+      answer: ["Not sent.", "Sending failed."],
+      stop: ["Not stopped.", "Stopping failed."],
+    }[decision];
+    // A result for an earlier pause (it was answered, pushed or asked again
+    // meanwhile) says nothing about the one shown now: ignore it.
+    request.then(() => {
+      if (currentPause.current === sentFor) onDecided(decision);
+    }, (err: unknown) => {
+      if (currentPause.current !== sentFor) return;
+      setPending(null);
+      setError(`${failure[0]} ${err instanceof Error ? err.message : failure[1]}`);
+    });
+  };
+
+  const thinking = agent.thinking_available === false ? null : agent.thinking?.trim() || null;
+  const accent = REASONING_ACCENT[framing];
+  const describedBy = framing === "trouble" ? `${id}-reason` : framing === "question" ? `${id}-question` : undefined;
+
+  const errorLine = error && (
+    <p role="alert" className="mt-space-2 text-small text-status-failed dark:text-status-failed-dark">
+      {error}
+    </p>
+  );
+
+  const reasoning = (
+    <section aria-labelledby={`${id}-reasoning`} className="mb-space-5">
+      <h3 id={`${id}-reasoning`} className={SECTION_LABEL}>
+        Reasoning
+      </h3>
+      <div
+        data-testid="trouble-reasoning"
+        className={`rounded-[14px] border border-l-[3px] border-[#EFE7DA] bg-bg px-space-4 py-[14px] dark:border-white/10 dark:bg-bg-dark ${accent.rail}`}
+      >
+        <p className={`mb-[7px] flex items-center gap-[6px] text-[11.5px] font-bold ${accent.label}`}>
+          <span aria-hidden className={`h-[6px] w-[6px] rounded-full ${accent.dot}`} />
+          thinking
+        </p>
+        {thinking ? (
+          <p
+            tabIndex={0}
+            className={`max-h-64 overflow-y-auto whitespace-pre-wrap break-words text-[13.5px] leading-relaxed text-text1 dark:text-text1-dark ${FOCUS_RING}`}
+          >
+            {thinking}
+          </p>
+        ) : (
+          <p className="text-[13.5px] leading-relaxed text-text2 dark:text-text2-dark">
+            {agent.thinking_available === false
+              ? NO_REASONING_MESSAGE
+              : framing === "trouble"
+                ? "No reasoning was shared."
+                : NO_REASONING_YET}
+          </p>
+        )}
+      </div>
+    </section>
+  );
+
+  const telemetry = (
+    <section aria-labelledby={`${id}-stats`} className="mb-space-5">
+      <h3 id={`${id}-stats`} className={SECTION_LABEL}>
+        Telemetry
+      </h3>
+      <dl data-testid="trouble-stats" className="flex gap-[10px]">
+        <div className={STAT_CARD}>
+          <dt className="text-[10.5px] uppercase tracking-wide text-text2 dark:text-text2-dark">Tokens used</dt>
+          <dd className="mt-[2px] text-[16px] font-bold text-text1 dark:text-text1-dark">
+            {stats.tokens === NONE_YET ? <span aria-label="none yet">{NONE_YET}</span> : stats.tokens}
+          </dd>
+        </div>
+        <div className={STAT_CARD}>
+          <dt className="text-[10.5px] uppercase tracking-wide text-text2 dark:text-text2-dark">Time working</dt>
+          <dd className="mt-[2px] text-[16px] font-bold text-text1 dark:text-text1-dark">
+            {stats.time === NONE_YET ? <span aria-label="none yet">{NONE_YET}</span> : stats.time}
+          </dd>
+        </div>
+        {stats.waited !== null && (
+          <div className={STAT_CARD}>
+            <dt className="text-[10.5px] uppercase tracking-wide text-text2 dark:text-text2-dark">Waiting for you</dt>
+            <dd className="mt-[2px] text-[16px] font-bold text-text1 dark:text-text1-dark">{stats.waited}</dd>
+          </div>
+        )}
+      </dl>
+    </section>
+  );
+
+  return createPortal(
+    <div ref={rootRef} className="fixed inset-0 z-50 flex justify-end">
+      <button
+        type="button"
+        aria-label={framing === "reasoning" ? "Close reasoning" : "Close decision"}
+        tabIndex={-1}
+        onClick={onClose}
+        className="absolute inset-0 bg-text1/28 dark:bg-black/50"
+      />
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={HEADING_ID}
+        aria-describedby={describedBy}
+        data-testid="trouble-drawer"
+        data-framing={framing}
+        className="relative flex h-full w-full max-w-[440px] flex-col border-l border-[#EFE7DA] bg-surface shadow-[0_6px_24px_rgba(45,156,219,.10),-8px_0_32px_rgba(26,26,46,.14)] dark:border-white/10 dark:bg-surface-dark"
+      >
+        <div className="border-b border-[#F1ECE0] px-space-5 pb-space-4 pt-space-5 dark:border-white/10">
+          <div className="flex items-start justify-between gap-space-3">
+            <div className="min-w-0">
+              <h2 id={HEADING_ID} className="break-words text-[18px] font-bold text-text1 dark:text-text1-dark">
+                {agent.agent_id}
+              </h2>
+              <p className="mt-[3px] break-words text-small text-text2 dark:text-text2-dark">{agent.responsibility}</p>
+            </div>
+            <button ref={closeRef} type="button" onClick={onClose} className={`flex-shrink-0 ${SECONDARY_BUTTON}`}>
+              Close
+            </button>
+          </div>
+          <div className="mt-space-3">
+            <StatusChip status={agent.status ?? "planned"} />
+          </div>
+        </div>
+
+        <div className="flex-1 overflow-y-auto px-space-5 py-space-5">
+          {framing === "trouble" && (
+            <>
+              <section aria-labelledby={`${id}-why`} className="mb-space-5">
+                <h3 id={`${id}-why`} className={SECTION_LABEL}>
+                  Why it stopped
+                </h3>
+                <p id={`${id}-reason`} data-testid="trouble-reason" className="break-words text-small text-text1 dark:text-text1-dark">
+                  {agent.trouble_reason || "It needs your decision to go on."}
+                </p>
+              </section>
+              {telemetry}
+              {reasoning}
+              <section aria-labelledby={`${id}-decision`} className="border-t border-[#F1ECE0] pt-[18px] dark:border-white/10">
+                <h3 id={`${id}-decision`} className={SECTION_LABEL}>
+                  Decision needed
+                </h3>
+                <p className="mb-space-3 text-small leading-relaxed text-text2 dark:text-text2-dark">
+                  {agent.trouble_kind === "failure"
+                    ? "This agent's call to Claude stopped before it finished. Push to continue from what it had written, or cancel it."
+                    : "This agent paused rather than guess. Give it direction and it continues from what it has written, or cancel it."}
+                </p>
+                <label htmlFor={`${id}-guidance`} className="mb-space-1 block text-label font-semibold text-text1 dark:text-text1-dark">
+                  Guidance (optional)
+                </label>
+                <textarea
+                  ref={fieldRef}
+                  id={`${id}-guidance`}
+                  value={draft}
+                  onChange={(event) => onDraftChange(event.target.value)}
+                  maxLength={10000}
+                  rows={3}
+                  placeholder="Leave empty to let it continue as it was."
+                  className={`mb-[10px] ${FIELD}`}
+                />
+                <button
+                  type="button"
+                  aria-disabled={pending !== null}
+                  onClick={() => decide("push")}
+                  className={`mb-[10px] ${MAIN_BUTTON}`}
+                >
+                  {pending === "push" ? "Pushing forward…" : "Push forward with this guidance"}
+                </button>
+                <div
+                  aria-hidden
+                  className="my-[10px] flex items-center gap-[10px] text-[11px] uppercase tracking-wide text-text2 before:h-px before:flex-1 before:bg-[#F1ECE0] after:h-px after:flex-1 after:bg-[#F1ECE0] dark:text-text2-dark dark:before:bg-white/10 dark:after:bg-white/10"
+                >
+                  or
+                </div>
+                <button
+                  type="button"
+                  aria-disabled={pending !== null}
+                  onClick={() => decide("cancel")}
+                  className={`w-full rounded-[12px] border border-[#F0B79A] bg-surface px-[18px] py-[11px] text-[13.5px] font-semibold text-[#B8571D] hover:bg-status-trouble/8 aria-disabled:opacity-60 dark:border-status-trouble-dark/50 dark:bg-surface-dark dark:text-status-trouble-dark ${FOCUS_RING}`}
+                >
+                  {pending === "cancel" ? "Cancelling…" : "Cancel this agent"}
+                </button>
+                {errorLine}
+              </section>
+            </>
+          )}
+
+          {framing === "question" && (
+            <>
+              {reasoning}
+              {telemetry}
+              <section aria-labelledby={`${id}-question-label`} className="mb-space-5">
+                <h3 id={`${id}-question-label`} className={SECTION_LABEL}>
+                  Question
+                </h3>
+                <div
+                  data-testid="question-card"
+                  className="rounded-[16px] border-[1.5px] border-status-waiting-input/45 bg-[#FFFBF3] px-[18px] py-space-4 dark:border-status-waiting-input-dark/45 dark:bg-bg-dark"
+                >
+                  <p className="mb-[9px] flex items-center gap-[7px] text-[11px] font-bold uppercase tracking-wide text-[#8A5A0F] dark:text-status-waiting-input-dark">
+                    <span
+                      aria-hidden
+                      className="flex h-[16px] w-[16px] flex-shrink-0 items-center justify-center rounded-full bg-status-waiting-input text-[10.5px] font-extrabold text-white dark:bg-status-waiting-input-dark dark:text-text1"
+                    >
+                      ?
+                    </span>
+                    Blocked until you answer
+                  </p>
+                  <p
+                    id={`${id}-question`}
+                    data-testid="question-text"
+                    className="break-words text-[14.5px] font-semibold leading-snug text-text1 dark:text-text1-dark"
+                  >
+                    {agent.question}
+                  </p>
+                </div>
+              </section>
+              <section aria-label="Reply" className="border-t border-[#F1ECE0] pt-[18px] dark:border-white/10">
+                <p id={`${id}-hint`} className="mb-space-3 text-[13px] leading-relaxed text-text2 dark:text-text2-dark">
+                  Answer the way you would in a terminal session. A short instruction is enough. The agent resumes as
+                  soon as you send it.
+                </p>
+                <label
+                  htmlFor={`${id}-answer`}
+                  className="mb-[6px] flex items-center gap-[6px] text-[12px] font-semibold text-text2 dark:text-text2-dark"
+                >
+                  <span aria-hidden className="font-bold text-accent">
+                    &gt;
+                  </span>
+                  Your answer
+                </label>
+                <textarea
+                  ref={fieldRef}
+                  id={`${id}-answer`}
+                  value={draft}
+                  onChange={(event) => {
+                    onDraftChange(event.target.value);
+                    if (error === EMPTY_ANSWER_MESSAGE) setError(null);
+                  }}
+                  aria-describedby={`${id}-hint`}
+                  aria-required="true"
+                  maxLength={10000}
+                  rows={3}
+                  placeholder="e.g. Use an HttpOnly cookie, no rotation policy for now."
+                  className={`mb-space-3 min-h-[84px] ${FIELD}`}
+                />
+                <button type="button" aria-disabled={pending !== null} onClick={() => decide("answer")} className={MAIN_BUTTON}>
+                  {pending === "answer" ? "Sending…" : "Send"}
+                </button>
+                {errorLine}
+                <div className="mt-[18px] flex items-center justify-between gap-space-3 border-t border-[#F1ECE0] pt-space-4 dark:border-white/10">
+                  <span className="text-[12px] leading-normal text-text2 dark:text-text2-dark">
+                    Not ready to answer? You can stop the agent instead.
+                  </span>
+                  <button
+                    type="button"
+                    aria-label={`${pending === "stop" ? "Stopping" : "Stop"} ${agent.agent_id}`}
+                    aria-disabled={pending !== null}
+                    onClick={() => decide("stop")}
+                    className={`flex-shrink-0 rounded-[12px] border border-[#E4E1D8] bg-surface px-space-4 py-[9px] text-[13.5px] font-semibold text-text2 hover:bg-bg hover:text-text1 aria-disabled:opacity-60 dark:border-white/15 dark:bg-surface-dark dark:text-text2-dark ${FOCUS_RING}`}
+                  >
+                    {pending === "stop" ? "Stopping…" : "Stop"}
+                  </button>
+                </div>
+              </section>
+            </>
+          )}
+
+          {framing === "reasoning" && (
+            <>
+              {reasoning}
+              {telemetry}
+            </>
+          )}
+        </div>
+        <p aria-live="polite" className="sr-only">
+          {announcement}
+        </p>
+      </div>
+    </div>,
+    document.body
+  );
+}
