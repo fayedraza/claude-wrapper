@@ -24,7 +24,7 @@ def mirror(fake_redis, project_root) -> Mirror:
         node("unused", source="claude_context", required=False),
     ]
     mirror.provision_run(
-        "r1", "p1", blueprint([agent("a", project_root, parent_id=None, nodes=nodes), agent("b", project_root)]), "m"
+        "r1", "p1", blueprint([agent("a", parent_id=None, nodes=nodes), agent("b")]), "m"
     )
     return mirror
 

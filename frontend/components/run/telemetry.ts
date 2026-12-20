@@ -1,10 +1,12 @@
 /**
  * Expected vs actual tokens and time, per agent and for the run (Story 3.5).
  *
- * Expected is the approved estimate each agent ran with. It covers planned
- * context (input) only, so actual is shown as a total with its in/out split.
- * Actual never includes cancelled tokens, which keep their own line. Plain
- * figures only: nothing here warns, colours or caps an overrun.
+ * Expected is the approved estimate each agent ran with, input and output
+ * together; actual is shown as a total with its in/out split. The run's
+ * expected time is its longest dependency chain, since independent agents
+ * run in parallel. Actual never includes cancelled tokens, which keep their
+ * own line. Plain figures only: nothing here warns, colours or caps an
+ * overrun.
  */
 
 import { useEffect, useState } from "react";
@@ -115,6 +117,30 @@ export function isRunTiming(run: RunView): boolean {
   return !isRunFinished(run) && run.agents.some((a) => !a.kept_from && a.started_at);
 }
 
+/** The longest chain of estimated durations through `depends_on`, over
+ * `agents` only. An agent without an estimate counts as 0s, and chains
+ * through it continue. A dependency not in `agents` (a reused agent) counts
+ * as finished at 0s: its own dependencies are not followed. */
+export function longestPathSeconds(agents: RunAgentView[]): number {
+  const byId = new Map(agents.map((a) => [a.agent_id, a]));
+  const finish = new Map<string, number>();
+  const visiting = new Set<string>();
+  const finishOf = (id: string): number => {
+    const known = finish.get(id);
+    if (known !== undefined) return known;
+    const agent = byId.get(id);
+    // Outside the counted agents, or a cycle (never in a validated plan).
+    if (!agent || visiting.has(id)) return 0;
+    visiting.add(id);
+    const start = Math.max(0, ...agent.depends_on.map(finishOf));
+    visiting.delete(id);
+    const end = start + (agent.estimated_duration_seconds ?? 0);
+    finish.set(id, end);
+    return end;
+  };
+  return Math.max(0, ...agents.map((a) => finishOf(a.agent_id)));
+}
+
 export interface RunTelemetry extends Telemetry {
   /** How many reused agents the totals leave out. */
   reused: number;
@@ -162,7 +188,7 @@ export function runTelemetry(run: RunView, now: number): RunTelemetry {
       tokenEstimates.length ? formatTokenCount(sum(tokenEstimates.map((a) => a.estimated_tokens))) : null
     )}`,
     time: `Time: ${elapsed} · ${estimated(
-      timeEstimates.length ? formatDuration(sum(timeEstimates.map((a) => a.estimated_duration_seconds))) : null
+      timeEstimates.length ? formatDuration(longestPathSeconds(counted)) : null
     )}`,
     cancelled: cancelledLine(sum(counted.map(cancelledOf))),
     reused: run.agents.length - counted.length,

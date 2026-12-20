@@ -13,6 +13,8 @@ from brain.meta_planner.decompose import (
     MetaPlannerValidationError,
     decompose_task,
 )
+from brain.claude_model import DEFAULT_MODEL
+from brain.meta_planner.estimate import OUTPUT_TOKENS, estimate_plan
 from brain.meta_planner.models import AgentSpec, DagBlueprint, Node
 
 # ---- happy path: existing vs. new/empty codebase -------------------------
@@ -603,8 +605,9 @@ def test_decompose_task_computes_flight_path_and_aggregate_estimates(
     project_root: Path, make_fake_client, make_node
 ) -> None:
     """End-to-end: each agent's flight_path/estimated_* are server-computed
-    from its own required nodes, and the top-level aggregate is the sum of
-    every agent's own estimate (AC #3)."""
+    for the configured model, a dependent's input includes its dependency's
+    estimated output, tokens and cost are summed and time follows the
+    dependency chain."""
     fake_output = DagBlueprint(
         intent="x",
         agents=[
@@ -612,7 +615,8 @@ def test_decompose_task_computes_flight_path_and_aggregate_estimates(
                 node_id="main_orchestrator",
                 parent_id=None,
                 responsibility="root",
-                depends_on=[],
+                task_type="coordinate",
+                depends_on=["worker"],
                 nodes=[
                     make_node("required_a", required=True),
                     make_node("optional_a", required=False),
@@ -622,6 +626,7 @@ def test_decompose_task_computes_flight_path_and_aggregate_estimates(
                 node_id="worker",
                 parent_id="main_orchestrator",
                 responsibility="x",
+                task_type="build",
                 depends_on=[],
                 nodes=[make_node("required_b", required=True)],
             ),
@@ -629,23 +634,23 @@ def test_decompose_task_computes_flight_path_and_aggregate_estimates(
     )
     client = make_fake_client(output=fake_output)
 
-    result = decompose_task("x", project_root, client)
+    result = decompose_task("x", project_root, client, model="claude-sonnet-5-5")
 
     orchestrator = next(a for a in result.agents if a.node_id == "main-orchestrator")
     worker = next(a for a in result.agents if a.node_id == "worker")
 
     assert orchestrator.flight_path == ["required-a"]
     assert worker.flight_path == ["required-b"]
-    assert orchestrator.estimated_tokens > 0
-    assert worker.estimated_tokens > 0
+    assert worker.estimated_tokens > OUTPUT_TOKENS["build"]
+    assert orchestrator.estimated_tokens > OUTPUT_TOKENS["coordinate"] + OUTPUT_TOKENS["build"]
     assert result.aggregate_estimated_tokens == orchestrator.estimated_tokens + worker.estimated_tokens
-    assert (
-        result.aggregate_estimated_duration_seconds
-        == orchestrator.estimated_duration_seconds + worker.estimated_duration_seconds
+    assert result.aggregate_estimated_duration_seconds == pytest.approx(
+        orchestrator.estimated_duration_seconds + worker.estimated_duration_seconds
     )
-    assert orchestrator.estimated_cost_usd > 0
-    assert worker.estimated_cost_usd > 0
-    assert result.aggregate_estimated_cost_usd == orchestrator.estimated_cost_usd + worker.estimated_cost_usd
+    assert result.aggregate_estimated_cost_usd == pytest.approx(
+        orchestrator.estimated_cost_usd + worker.estimated_cost_usd
+    )
+    assert result == estimate_plan(result, project_root, "claude-sonnet-5-5")
 
 
 def test_decompose_task_ignores_llm_proposed_computed_fields(
@@ -654,7 +659,8 @@ def test_decompose_task_ignores_llm_proposed_computed_fields(
     """Even if the LLM sets flight_path/estimated_*/aggregate_estimated_* to
     some hallucinated value, decompose_task always recomputes them
     server-side (Boundaries: same "hint, always overwritten" treatment as
-    node_id)."""
+    node_id). An agent with no required nodes still costs its overhead and
+    output, not 0."""
     fake_output = DagBlueprint(
         intent="x",
         agents=[
@@ -677,14 +683,17 @@ def test_decompose_task_ignores_llm_proposed_computed_fields(
     client = make_fake_client(output=fake_output)
 
     result = decompose_task("x", project_root, client)
+    agent = result.agents[0]
+    cleared = DagBlueprint(
+        intent=result.intent,
+        agents=[agent.model_copy(update={"flight_path": [], "estimated_tokens": 0, "estimated_cost_usd": 0.0})],
+    )
+    expected = estimate_plan(cleared, project_root, DEFAULT_MODEL)
 
-    assert result.agents[0].flight_path == []
-    assert result.agents[0].estimated_tokens == 0
-    assert result.agents[0].estimated_duration_seconds == 0.0
-    assert result.agents[0].estimated_cost_usd == 0.0
-    assert result.aggregate_estimated_tokens == 0
-    assert result.aggregate_estimated_duration_seconds == 0.0
-    assert result.aggregate_estimated_cost_usd == 0.0
+    assert agent.flight_path == []
+    assert agent.estimated_tokens > 0
+    assert result == expected
+    assert result.aggregate_estimated_tokens == agent.estimated_tokens != 999999
 
 
 def test_decompose_task_existing_codebase_multi_agent_every_agent_has_nodes(

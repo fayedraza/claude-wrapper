@@ -11,13 +11,12 @@ then sanitizes and dedup-checks every `node_id` server-side (reusing
 resolved slugs before returning. The LLM's own slug is never trusted for
 uniqueness (Boundaries).
 
-Story 2.3 adds a pure-Python flight-path/cost pass (`flight_path.py`, no
-second LLM call, AD-7) run per agent right after its nodes are resolved: it
-selects the agent's `required=true` nodes as its `flight_path` and computes
-`estimated_tokens`/`estimated_duration_seconds`/`estimated_cost_usd`, then
-this module sums those into the top-level `aggregate_estimated_*` fields.
-All three are always server-computed, never trusted from the LLM even
-though the fields exist in the same `output_format` schema.
+Story 2.3 adds a pure-Python flight-path pass (`flight_path.py`, no second
+LLM call, AD-7) that selects each agent's `required=true` nodes as its
+`flight_path`; `estimate.py` then estimates every agent's tokens, time and
+cost, and the plan's aggregates, for the configured model. All of these are
+always server-computed, never trusted from the LLM even though the fields
+exist in the same `output_format` schema.
 """
 
 from __future__ import annotations
@@ -30,7 +29,7 @@ from pydantic import ValidationError
 from brain.claude_model import DEFAULT_MODEL
 from brain.settings_router.router import sanitize_slug
 
-from .flight_path import select_flight_path
+from .estimate import estimate_plan
 from .models import AgentSpec, DagBlueprint, Node, PlannerOutput
 from .secret_files import is_secret_path
 
@@ -127,11 +126,10 @@ work.
   node to do its work, false if the node is merely supplementary/nice-to-have
   context. This is a judgment call -- weigh it honestly per node rather than
   marking everything required.
-- Ignore `flight_path`, `estimated_tokens`, `estimated_duration_seconds` (on
-  each agent) and `aggregate_estimated_tokens`/
-  `aggregate_estimated_duration_seconds` (top-level) -- they exist in this
-  schema, but whatever you put there is discarded and recomputed
-  server-side. Leave them at their defaults.
+- Ignore `flight_path`, `estimated_tokens`, `estimated_duration_seconds`,
+  `estimated_cost_usd` (on each agent) and every `aggregate_estimated_*`
+  field (top-level) -- they exist in this schema, but whatever you put there
+  is discarded and recomputed server-side. Leave them at their defaults.
 """
 
 
@@ -402,19 +400,15 @@ def decompose_task(intent: str, project_root: Path, client: anthropic.Anthropic,
         ]
         remapped_depends_on = list(dict.fromkeys(remapped_depends_on))
         resolved_nodes = _resolve_agent_nodes(agent.nodes)
-        resolved_agent = agent.model_copy(
-            update={
-                "parent_id": remapped_parent,
-                "depends_on": remapped_depends_on,
-                "nodes": resolved_nodes,
-            }
+        final_agents.append(
+            agent.model_copy(
+                update={
+                    "parent_id": remapped_parent,
+                    "depends_on": remapped_depends_on,
+                    "nodes": resolved_nodes,
+                }
+            )
         )
-        # Story 2.3: flight_path/estimated_tokens/estimated_duration_seconds
-        # are always server-computed from this agent's now-resolved nodes,
-        # never trusted from the LLM (Boundaries) -- computed here, after
-        # node_id sanitization/remapping, so the path is ordered over the
-        # final, deduped neighbor references, not the LLM's raw ones.
-        final_agents.append(select_flight_path(resolved_agent, project_root))
 
     # AC #1 / Boundaries: exactly one agent has parent_id=null. Zero (every
     # parent_id was non-null, or the response was empty) or more than one
@@ -431,17 +425,8 @@ def decompose_task(intent: str, project_root: Path, client: anthropic.Anthropic,
     # graph would deadlock a run -- reject it here as an LLM-contract error.
     _check_acyclic(final_agents)
 
-    # Story 2.3: the aggregate is always the sum of every agent's own
-    # (already server-computed) estimate -- never an independent LLM value.
-    aggregate_tokens = sum(agent.estimated_tokens for agent in final_agents)
-    aggregate_duration = sum(agent.estimated_duration_seconds for agent in final_agents)
-    aggregate_cost_usd = sum(agent.estimated_cost_usd for agent in final_agents)
-
-    return parsed.model_copy(
-        update={
-            "agents": final_agents,
-            "aggregate_estimated_tokens": aggregate_tokens,
-            "aggregate_estimated_duration_seconds": aggregate_duration,
-            "aggregate_estimated_cost_usd": aggregate_cost_usd,
-        }
-    )
+    # Flight paths and estimates are always server-computed from the
+    # resolved nodes and dependencies, never trusted from the LLM -- for the
+    # whole plan at once, since an agent's input includes what its
+    # dependencies write.
+    return estimate_plan(parsed.model_copy(update={"agents": final_agents}), project_root, model)

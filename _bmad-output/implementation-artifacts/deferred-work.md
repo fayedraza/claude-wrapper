@@ -171,10 +171,12 @@ Findings surfaced incidentally during review that are pre-existing or out of sco
 - source_spec: `_bmad-output/implementation-artifacts/spec-2-3-flight-path-cost-estimate.md`
   summary: `DagBlueprint.aggregate_estimated_duration_seconds` is a flat sum of every agent's own duration estimate, which overstates real wall-clock time for any agents that could run in parallel (they're only linked by declared `parent_id`/`depends_on` edges, not forced to run sequentially).
   evidence: Surfaced by the blind-hunter review. No execution/concurrency model exists yet (nothing runs — Epic 3 owns real dispatch/parallelism), so a critical-path-aware duration estimate can't be built correctly until that model is decided; a flat sum is the only thing computable today and matches FR-10's own acknowledged "known source of estimate error" framing.
+  status: resolved by `spec-estimate-accuracy.md` -- the run's duration is now the longest path through `depends_on`, in the backend (`estimate.longest_path_seconds`) and in the run's live telemetry.
 
 - source_spec: `_bmad-output/implementation-artifacts/spec-2-3-flight-path-cost-estimate.md`
   summary: `_node_token_cost` reads a required `codebase_file` node's full content via `errors="replace"` even if the file is binary, counting replacement characters as if they were real text content instead of falling back to the flat constant.
   evidence: Surfaced by the blind-hunter review. Low practical impact (replacement chars are still roughly 1:1 with the file's real byte count, so the resulting estimate isn't wildly off) and low probability (an LLM-declared `codebase_file` node is expected to name real source files, which are text) — worth a proper binary-sniff guard if this ever proves to matter with real usage.
+  status: resolved by `spec-estimate-accuracy.md` -- `_node_token_cost` is gone; `estimate.py` reads a file the way the engine does and counts a binary file as a one-line note.
 
 - source_spec: `_bmad-output/implementation-artifacts/spec-2-3-flight-path-cost-estimate.md`
   summary: `formatDuration` in `ProposedAgentList.tsx` has no hours component, so a large aggregate estimate across many agents would render as an awkward value like "182m 3s" instead of "3h 2m 3s".
@@ -247,3 +249,13 @@ Findings surfaced incidentally during review that are pre-existing or out of sco
 - source_spec: `_bmad-output/implementation-artifacts/spec-3-7-trouble-push-cancel.md`
   summary: An agent in trouble waits forever with no "waiting since" indicator and no notification outside the page (title, browser notification), so a user on another tab isn't told.
   evidence: Story 3.7 review; await_decision has no limit and notification is in-page only.
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-estimate-accuracy.md`
+  summary: Dependents count an upstream agent's whole expected output, reasoning included, as their input, though only its result text is passed on.
+  evidence: OUTPUT_TOKENS includes thinking (it is counted as output tokens), while build_user_message embeds only the result. Errs high, the safe direction; needs result-length vs output-token data from recorded runs to set a result share.
+- source_spec: `_bmad-output/implementation-artifacts/spec-estimate-accuracy.md`
+  summary: Writing speed (120 tok/s) and output allowances are the same for every model, though they were measured on Opus 5.5 only.
+  evidence: Only prices vary with the model. Sonnet and Haiku likely write faster, so their time estimates will run high; needs recorded runs on those models.
+- source_spec: `_bmad-output/implementation-artifacts/spec-estimate-accuracy.md`
+  summary: Extra calls after a Push (3.7) or an answered question (3.8) are not estimated; each resends the task and the text written so far.
+  evidence: The pre-run estimate covers one call per agent; how often agents pause is not known before the run.

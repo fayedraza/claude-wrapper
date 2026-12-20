@@ -275,10 +275,10 @@ def test_stopping_closes_the_connection_and_discards_the_reply(fake_redis, claud
     claude.held = {"a"}
     saver = InMemorySaver()
     run_id = start(
-        agent("a", project_root, parent_id=None),
-        agent("b", project_root, depends_on=["a"]),
-        agent("c", project_root, depends_on=["b"]),
-        agent("d", project_root),
+        agent("a", parent_id=None),
+        agent("b", depends_on=["a"]),
+        agent("c", depends_on=["b"]),
+        agent("d"),
         saver=saver,
     )
     # d's whole reply, then a's partial one.
@@ -317,7 +317,7 @@ def test_stopping_closes_the_connection_and_discards_the_reply(fake_redis, claud
 def test_stopping_before_any_text(fake_redis, claude, start, project_root, received, before) -> None:
     claude.partial = ""
     (claude.silent if before == "headers" else claude.held).add("a")
-    run_id = start(agent("a", project_root, parent_id=None))
+    run_id = start(agent("a", parent_id=None))
     _until(lambda: "a" in claude.called if before == "headers" else "content_block_start" in received)
 
     stop_agent(fake_redis, run_id, "a")
@@ -329,7 +329,7 @@ def test_stopping_before_any_text(fake_redis, claude, start, project_root, recei
 
 def test_stopping_an_agent_that_has_not_started(fake_redis, claude, start, project_root) -> None:
     claude.held = {"a"}
-    run_id = start(agent("a", project_root, parent_id=None), agent("b", project_root, depends_on=["a"]))
+    run_id = start(agent("a", parent_id=None), agent("b", depends_on=["a"]))
     _until(lambda: claude.called == ["a"])
 
     assert stop_agent(fake_redis, run_id, "b").agents[1].status == "cancelled"
@@ -345,7 +345,7 @@ def test_stopping_an_agent_that_has_not_started(fake_redis, claude, start, proje
 def test_stop_run_stops_everything(fake_redis, claude, start, project_root) -> None:
     claude.held = {"a", "b"}
     run_id = start(
-        agent("a", project_root, parent_id=None), agent("b", project_root), agent("c", project_root, depends_on=["a"])
+        agent("a", parent_id=None), agent("b"), agent("c", depends_on=["a"])
     )
     _until(lambda: len(claude.called) == 2)
 
@@ -362,7 +362,7 @@ def test_stop_run_stops_everything(fake_redis, claude, start, project_root) -> N
 
 def test_stopping_a_finished_agent_changes_nothing(fake_redis, claude, start, project_root) -> None:
     claude.held = {"b"}
-    run_id = start(agent("a", project_root, parent_id=None), agent("b", project_root, depends_on=["a"]))
+    run_id = start(agent("a", parent_id=None), agent("b", depends_on=["a"]))
     _until(lambda: "b" in claude.called)
 
     stop_agent(fake_redis, run_id, "a")
@@ -388,7 +388,7 @@ def test_a_stop_saved_as_the_reply_arrives_wins_consistently(fake_redis, claude,
         return transition(self, run_id, agent_id, **fields)
 
     monkeypatch.setattr(Mirror, "transition", stop_first)
-    run_id = start(agent("a", project_root, parent_id=None), agent("b", project_root, depends_on=["a"]))
+    run_id = start(agent("a", parent_id=None), agent("b", depends_on=["a"]))
     _until(_finished(fake_redis, run_id))
 
     agents = _agents(fake_redis, run_id)
@@ -400,7 +400,7 @@ def test_a_stop_saved_as_the_reply_arrives_wins_consistently(fake_redis, claude,
 
 def test_redis_down_leaves_the_agent_running(fake_redis, claude, start, project_root) -> None:
     claude.held = {"a"}
-    run_id = start(agent("a", project_root, parent_id=None))
+    run_id = start(agent("a", parent_id=None))
     _until(lambda: "a" in claude.called)
     fake_redis.down = True
 
@@ -418,7 +418,7 @@ def test_redis_down_leaves_the_agent_running(fake_redis, claude, start, project_
 
 def test_endpoints(fake_redis, claude, start, project_root) -> None:
     claude.held = {"a", "b"}
-    run_id = start(agent("a", project_root, parent_id=None), agent("b", project_root))
+    run_id = start(agent("a", parent_id=None), agent("b"))
     _until(lambda: len(claude.called) == 2)
     api = TestClient(app)
 
@@ -433,7 +433,7 @@ def test_endpoints(fake_redis, claude, start, project_root) -> None:
 
 def test_a_saved_stop_survives_a_restart(fake_redis, project_root) -> None:
     mirror = Mirror(fake_redis)
-    mirror.provision_run("r", "p", blueprint([agent("a", project_root, parent_id=None), agent("b", project_root)]), "m")
+    mirror.provision_run("r", "p", blueprint([agent("a", parent_id=None), agent("b")]), "m")
     mirror.write_node("r", "a", status="executing")
     mirror.write_node("r", "b", status="executing")
 
@@ -448,7 +448,7 @@ def test_a_saved_stop_survives_a_restart(fake_redis, project_root) -> None:
 
 def test_stopping_an_abandoned_run_ends_it(fake_redis, project_root) -> None:
     mirror = Mirror(fake_redis)
-    mirror.provision_run("r", "p", blueprint([agent("a", project_root, parent_id=None)]), "m")
+    mirror.provision_run("r", "p", blueprint([agent("a", parent_id=None)]), "m")
     mirror.write_node("r", "a", status="executing")
 
     run = stop_run(fake_redis, "r")
@@ -462,7 +462,7 @@ def test_stopping_an_abandoned_run_ends_it(fake_redis, project_root) -> None:
 
 def test_a_stop_whose_redis_reply_is_lost_still_stops_the_agent(fake_redis, claude, start, project_root) -> None:
     claude.held = {"a"}
-    run_id = start(agent("a", project_root, parent_id=None), agent("b", project_root, depends_on=["a"]))
+    run_id = start(agent("a", parent_id=None), agent("b", depends_on=["a"]))
     _until(lambda: "a" in claude.called)
 
     fake_redis.lost_replies = 1
@@ -482,7 +482,7 @@ def test_a_finish_whose_redis_reply_is_lost_keeps_the_result(fake_redis, claude,
         return transition(self, run_id, agent_id, **fields)
 
     monkeypatch.setattr(Mirror, "transition", lose_reply)
-    run_id = start(agent("a", project_root, parent_id=None), agent("b", project_root, depends_on=["a"]))
+    run_id = start(agent("a", parent_id=None), agent("b", depends_on=["a"]))
     _until(_finished(fake_redis, run_id))
 
     agents = _agents(fake_redis, run_id)
@@ -493,7 +493,7 @@ def test_a_finish_whose_redis_reply_is_lost_keeps_the_result(fake_redis, claude,
 
 def test_stopping_again_closes_a_call_left_open(fake_redis, claude, start, project_root) -> None:
     claude.held = {"a"}
-    run_id = start(agent("a", project_root, parent_id=None))
+    run_id = start(agent("a", parent_id=None))
     _until(lambda: "a" in claude.called)
     # Saved as stopped, but the backend never got to close the call.
     Mirror(fake_redis).transition(run_id, "a", status="cancelled", error="Stopped by you")
@@ -507,7 +507,7 @@ def test_redis_failing_only_on_the_save_leaves_the_agent_running(
     fake_redis, claude, start, project_root, monkeypatch
 ) -> None:
     claude.held = {"a"}
-    run_id = start(agent("a", project_root, parent_id=None))
+    run_id = start(agent("a", parent_id=None))
     _until(lambda: "a" in claude.called)
 
     def fail(*args, **kwargs):
@@ -526,7 +526,7 @@ def test_redis_failing_only_on_the_save_leaves_the_agent_running(
 
 def test_redis_failing_after_the_save_is_still_a_success(fake_redis, claude, start, project_root, monkeypatch) -> None:
     claude.held = {"a"}
-    run_id = start(agent("a", project_root, parent_id=None))
+    run_id = start(agent("a", parent_id=None))
     _until(lambda: "a" in claude.called)
     reads: list[str] = []
     read_run = Mirror.read_run
@@ -554,7 +554,7 @@ def test_a_stop_just_before_the_call_prevents_it(fake_redis, claude, start, proj
         return call(*args, **kwargs)
 
     monkeypatch.setattr(dispatch, "call_agent", stop_then_call)
-    run_id = start(agent("a", project_root, parent_id=None))
+    run_id = start(agent("a", parent_id=None))
     _until(_finished(fake_redis, run_id))
 
     assert _agents(fake_redis, run_id)["a"].status == "cancelled"
@@ -563,7 +563,7 @@ def test_a_stop_just_before_the_call_prevents_it(fake_redis, claude, start, proj
 
 def test_an_agent_saved_as_stopped_never_starts(fake_redis, claude, start, project_root) -> None:
     claude.held = {"a"}
-    run_id = start(agent("a", project_root, parent_id=None), agent("b", project_root, depends_on=["a"]))
+    run_id = start(agent("a", parent_id=None), agent("b", depends_on=["a"]))
     _until(lambda: "a" in claude.called)
     # Saved, with b's thread not told yet.
     Mirror(fake_redis).transition(run_id, "b", status="cancelled", error="Stopped by you")
@@ -583,7 +583,7 @@ def test_a_failure_that_loses_to_a_stop_stays_cancelled(fake_redis, claude, star
         return transition(self, run_id, agent_id, **fields)
 
     monkeypatch.setattr(Mirror, "transition", stop_first)
-    run_id = start(agent("a", project_root, parent_id=None))
+    run_id = start(agent("a", parent_id=None))
     _until(_finished(fake_redis, run_id))
 
     assert _agents(fake_redis, run_id)["a"].error == "Stopped by you"
@@ -592,7 +592,7 @@ def test_a_failure_that_loses_to_a_stop_stays_cancelled(fake_redis, claude, star
 
 def test_reconciling_never_overwrites_a_stop_and_the_run_agrees(fake_redis, project_root) -> None:
     """a finished, its save failed, and then the user stopped it."""
-    bp = blueprint([agent("a", project_root, parent_id=None)])
+    bp = blueprint([agent("a", parent_id=None)])
     mirror = Mirror(fake_redis)
     mirror.provision_run("r", "p", bp, "m")
     mirror.write_node("r", "a", status="cancelled", error="Stopped by you")
@@ -618,7 +618,7 @@ def _in_trouble(fake_redis, run_id: str, agent_id: str = "a") -> Callable[[], bo
 def test_a_recoverable_failure_puts_the_agent_in_trouble(fake_redis, claude, start, project_root, how, message) -> None:
     """Story 3.7: the agent waits for a decision; its dependent waits too."""
     claude.broken = {"a": how}
-    run_id = start(agent("a", project_root, parent_id=None), agent("b", project_root, depends_on=["a"]))
+    run_id = start(agent("a", parent_id=None), agent("b", depends_on=["a"]))
     _until(_in_trouble(fake_redis, run_id))
 
     agents = _agents(fake_redis, run_id)
@@ -630,7 +630,7 @@ def test_a_recoverable_failure_puts_the_agent_in_trouble(fake_redis, claude, sta
 
 def test_an_error_from_claude_still_fails_the_agent(fake_redis, claude, start, project_root) -> None:
     claude.broken = {"a": "overloaded"}
-    run_id = start(agent("a", project_root, parent_id=None), agent("b", project_root, depends_on=["a"]))
+    run_id = start(agent("a", parent_id=None), agent("b", depends_on=["a"]))
     _until(_finished(fake_redis, run_id))
 
     agents = _agents(fake_redis, run_id)
@@ -641,7 +641,7 @@ def test_an_error_from_claude_still_fails_the_agent(fake_redis, claude, start, p
 def test_a_call_that_takes_too_long_puts_the_agent_in_trouble(fake_redis, claude, start, project_root, monkeypatch) -> None:
     monkeypatch.setattr(agent_call, "REQUEST_TIMEOUT_SECONDS", 0.2)
     claude.held = {"a"}
-    run_id = start(agent("a", project_root, parent_id=None))
+    run_id = start(agent("a", parent_id=None))
     _until(_in_trouble(fake_redis, run_id))
 
     view = _agents(fake_redis, run_id)["a"]
@@ -654,7 +654,7 @@ def test_a_call_that_takes_too_long_puts_the_agent_in_trouble(fake_redis, claude
 
 def test_a_restart_before_the_final_write_keeps_a_stopped_run_cancelled(fake_redis, project_root) -> None:
     mirror = Mirror(fake_redis)
-    mirror.provision_run("r", "p", blueprint([agent("a", project_root, parent_id=None)]), "m")
+    mirror.provision_run("r", "p", blueprint([agent("a", parent_id=None)]), "m")
     mirror.write_node("r", "a", status="cancelled", error="Stopped by you")
 
     recover_interrupted_runs(fake_redis)
@@ -666,7 +666,7 @@ def test_a_restart_before_the_final_write_keeps_a_stopped_run_cancelled(fake_red
 
 def test_a_reply_cut_off_at_the_limit_is_trouble_with_its_tokens(fake_redis, claude, start, project_root) -> None:
     claude.broken = {"a": "cut off"}
-    run_id = start(agent("a", project_root, parent_id=None))
+    run_id = start(agent("a", parent_id=None))
     _until(_in_trouble(fake_redis, run_id))
 
     view = _agents(fake_redis, run_id)["a"]
@@ -678,7 +678,7 @@ def test_a_reply_cut_off_at_the_limit_is_trouble_with_its_tokens(fake_redis, cla
 @pytest.mark.parametrize(("how", "status"), [("dropped", "trouble"), ("overloaded", "failed"), ("ended", "trouble")])
 def test_a_broken_reply_shows_the_tokens_known_so_far(fake_redis, claude, start, project_root, how, status) -> None:
     claude.broken = {"a": how}
-    run_id = start(agent("a", project_root, parent_id=None))
+    run_id = start(agent("a", parent_id=None))
     _until(lambda: _agents(fake_redis, run_id)["a"].status == status)
 
     view = _agents(fake_redis, run_id)["a"]
@@ -687,7 +687,7 @@ def test_a_broken_reply_shows_the_tokens_known_so_far(fake_redis, claude, start,
 
 def test_a_model_with_a_lower_limit_uses_its_own(fake_redis, claude, start, project_root) -> None:
     claude.token_limit = 32000
-    run_id = start(agent("a", project_root, parent_id=None))
+    run_id = start(agent("a", parent_id=None))
     _until(_finished(fake_redis, run_id))
 
     assert _agents(fake_redis, run_id)["a"].status == "completed"
@@ -696,7 +696,7 @@ def test_a_model_with_a_lower_limit_uses_its_own(fake_redis, claude, start, proj
 
 def _path_agent(agent_id: str, project_root, **options):
     nodes = [node("n1", neighbors=["n2"]), node("n2", neighbors=["n1", "n3"]), node("n3", neighbors=["n2"])]
-    return agent(agent_id, project_root, nodes=nodes, **options)
+    return agent(agent_id, nodes=nodes, **options)
 
 
 def test_reported_nodes_reach_the_mirror_while_the_reply_streams(fake_redis, claude, start, project_root) -> None:

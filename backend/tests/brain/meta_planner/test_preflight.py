@@ -6,6 +6,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from brain.claude_model import DEFAULT_MODEL
+from brain.meta_planner.estimate import estimate_plan
 from brain.meta_planner.flight_path import select_flight_path
 from brain.meta_planner.models import AgentSpec, DagBlueprint
 from brain.meta_planner.preflight import (
@@ -21,21 +23,19 @@ from gateway.main import app, get_anthropic_client, get_checkpointer, get_claude
 from langgraph.checkpoint.memory import InMemorySaver
 
 
-def _agent(node_id: str, nodes, project_root: Path, parent_id: str | None = None) -> AgentSpec:
+MODEL = DEFAULT_MODEL
+
+
+def _agent(node_id: str, nodes, parent_id: str | None = None) -> AgentSpec:
+    """An agent with its flight path; `_blueprint` estimates it."""
     return select_flight_path(
-        AgentSpec(node_id=node_id, parent_id=parent_id, responsibility=f"{node_id} work", nodes=nodes),
-        project_root,
+        AgentSpec(node_id=node_id, parent_id=parent_id, responsibility=f"{node_id} work", nodes=nodes)
     )
 
 
-def _blueprint(agents: list[AgentSpec]) -> DagBlueprint:
-    return DagBlueprint(
-        intent="add OAuth2 login",
-        agents=agents,
-        aggregate_estimated_tokens=sum(a.estimated_tokens for a in agents),
-        aggregate_estimated_duration_seconds=sum(a.estimated_duration_seconds for a in agents),
-        aggregate_estimated_cost_usd=sum(a.estimated_cost_usd for a in agents),
-    )
+def _blueprint(agents: list[AgentSpec], project_root: Path = Path("/nonexistent")) -> DagBlueprint:
+    """A plan estimated like `decompose_task` estimates one."""
+    return estimate_plan(DagBlueprint(intent="add OAuth2 login", agents=agents), project_root, MODEL)
 
 
 @pytest.fixture
@@ -50,7 +50,6 @@ def mixed_blueprint(make_node, project_root: Path) -> DagBlueprint:
             make_node("gh", source="mcp", source_ref="github_bridge", required=True),
             make_node("extra", source="codebase_file", source_ref="backend/other.py", required=False),
         ],
-        project_root,
     )
     worker = _agent(
         "worker",
@@ -59,10 +58,9 @@ def mixed_blueprint(make_node, project_root: Path) -> DagBlueprint:
             make_node("docs_noref", source="local_docs", source_ref=None, required=True),
             make_node("search", source="mcp", topic="Web search", required=True),
         ],
-        project_root,
         parent_id="main",
     )
-    return _blueprint([orchestrator, worker])
+    return _blueprint([orchestrator, worker], project_root)
 
 
 def _items(checklist, agent_id: str):
@@ -118,7 +116,7 @@ def test_saved_file_grant_pre_checks_normalized_path(mixed_blueprint, claude_dir
 def test_saved_grant_pre_checks_optional_and_sensitive_items(make_node, mixed_blueprint, project_root, claude_dir) -> None:
     add_grant(claude_dir, "file", "backend/other.py")
     add_grant(claude_dir, "file", "config/.env")
-    env = _agent("env", [make_node("env", source="local_docs", source_ref="config/.env", required=True)], project_root)
+    env = _agent("env", [make_node("env", source="local_docs", source_ref="config/.env", required=True)])
     blueprint = _blueprint([*mixed_blueprint.agents, env])
 
     checklist = build_checklist(blueprint, claude_dir)
@@ -138,7 +136,7 @@ def test_saved_mcp_grant_pre_checks_exact_trimmed(mixed_blueprint, claude_dir) -
 def test_saved_grant_of_other_kind_does_not_pre_check(make_node, project_root, claude_dir) -> None:
     add_grant(claude_dir, "mcp", "x.py")
     blueprint = _blueprint(
-        [_agent("main", [make_node("f", source="codebase_file", source_ref="x.py", required=False)], project_root)]
+        [_agent("main", [make_node("f", source="codebase_file", source_ref="x.py", required=False)])]
     )
 
     items = _items(build_checklist(blueprint, claude_dir), "main")
@@ -155,7 +153,6 @@ def test_sensitive_file_is_flagged(make_node, project_root, claude_dir) -> None:
                     make_node("env", source="local_docs", source_ref="config/.env", required=True),
                     make_node("plain", source="local_docs", source_ref="config/app.toml", required=True),
                 ],
-                project_root,
             )
         ]
     )
@@ -168,7 +165,7 @@ def test_sensitive_file_is_flagged(make_node, project_root, claude_dir) -> None:
 
 def test_agent_with_only_claude_context_has_no_items(make_node, project_root, claude_dir) -> None:
     blueprint = _blueprint(
-        [_agent("main", [make_node("ctx", source="claude_context", required=True)], project_root)]
+        [_agent("main", [make_node("ctx", source="claude_context", required=True)])]
     )
 
     checklist = build_checklist(blueprint, claude_dir)
@@ -190,7 +187,7 @@ def test_build_checklist_never_writes_grants(mixed_blueprint, claude_dir) -> Non
 def test_reject_one_item_removes_node_and_recomputes(mixed_blueprint, claude_dir, project_root) -> None:
     decisions = _approve_all(mixed_blueprint, claude_dir, **{"main:code": False, "main:extra": False})
 
-    approved = apply_decisions(mixed_blueprint, decisions, project_root)
+    approved = apply_decisions(mixed_blueprint, decisions, project_root, model=MODEL)
 
     main_before = mixed_blueprint.agents[0]
     main_after = approved.agents[0]
@@ -199,13 +196,14 @@ def test_reject_one_item_removes_node_and_recomputes(mixed_blueprint, claude_dir
     # Dangling neighbor reference to the rejected node is dropped.
     assert all("code" not in n.neighbors for n in main_after.nodes)
     assert main_after.estimated_tokens < main_before.estimated_tokens
-    assert main_after == select_flight_path(main_after, project_root)
+    assert main_after == select_flight_path(main_after)
     # Other agents unchanged.
     assert approved.agents[1] == mixed_blueprint.agents[1]
-    # Aggregates equal the sum of per-agent estimates.
+    # Tokens and cost are sums; time is the longest dependency chain (these
+    # two agents don't depend on each other).
     assert approved.aggregate_estimated_tokens == sum(a.estimated_tokens for a in approved.agents)
     assert approved.aggregate_estimated_duration_seconds == pytest.approx(
-        sum(a.estimated_duration_seconds for a in approved.agents)
+        max(a.estimated_duration_seconds for a in approved.agents)
     )
     assert approved.aggregate_estimated_cost_usd == pytest.approx(sum(a.estimated_cost_usd for a in approved.agents))
 
@@ -213,7 +211,7 @@ def test_reject_one_item_removes_node_and_recomputes(mixed_blueprint, claude_dir
 def test_approving_an_optional_item_gives_it_to_the_agent(mixed_blueprint, claude_dir, project_root) -> None:
     (project_root / "backend" / "other.py").write_text("OPTIONAL CONTENT" * 50, encoding="utf-8")
 
-    approved = apply_decisions(mixed_blueprint, _approve_all(mixed_blueprint, claude_dir), project_root)
+    approved = apply_decisions(mixed_blueprint, _approve_all(mixed_blueprint, claude_dir), project_root, model=MODEL)
 
     main = approved.agents[0]
     assert "extra" in main.flight_path
@@ -228,7 +226,7 @@ def test_rejecting_an_optional_item_changes_nothing_the_agent_uses(mixed_bluepri
     (project_root / "backend" / "other.py").write_text("OPTIONAL CONTENT", encoding="utf-8")
     decisions = _approve_all(mixed_blueprint, claude_dir, **{"main:extra": False})
 
-    approved = apply_decisions(mixed_blueprint, decisions, project_root)
+    approved = apply_decisions(mixed_blueprint, decisions, project_root, model=MODEL)
 
     main = approved.agents[0]
     assert main.flight_path == mixed_blueprint.agents[0].flight_path
@@ -239,7 +237,7 @@ def test_rejecting_an_optional_item_changes_nothing_the_agent_uses(mixed_bluepri
 def test_reject_all_still_returns_a_plan(mixed_blueprint, claude_dir, project_root) -> None:
     decisions = [d.model_copy(update={"approved": False}) for d in _approve_all(mixed_blueprint, claude_dir)]
 
-    approved = apply_decisions(mixed_blueprint, decisions, project_root)
+    approved = apply_decisions(mixed_blueprint, decisions, project_root, model=MODEL)
 
     assert approved.agents[0].flight_path == ["ctx"]
     assert approved.agents[1].flight_path == ["docs_noref"]
@@ -260,14 +258,14 @@ def test_stale_decision_keys_are_rejected(mixed_blueprint, claude_dir, project_r
     decisions = [*_approve_all(mixed_blueprint, claude_dir), PreflightDecision(agent_id=agent_id, node_id=node_id, approved=True)]
 
     with pytest.raises(PreflightValidationError):
-        apply_decisions(mixed_blueprint, decisions, project_root)
+        apply_decisions(mixed_blueprint, decisions, project_root, model=MODEL)
 
 
 def test_missing_decision_is_rejected(mixed_blueprint, claude_dir, project_root) -> None:
     decisions = _approve_all(mixed_blueprint, claude_dir)[1:]
 
     with pytest.raises(PreflightValidationError):
-        apply_decisions(mixed_blueprint, decisions, project_root)
+        apply_decisions(mixed_blueprint, decisions, project_root, model=MODEL)
 
 
 def test_duplicate_decision_is_rejected(mixed_blueprint, claude_dir, project_root) -> None:
@@ -275,7 +273,7 @@ def test_duplicate_decision_is_rejected(mixed_blueprint, claude_dir, project_roo
     decisions.append(decisions[0].model_copy(update={"approved": False}))
 
     with pytest.raises(PreflightValidationError):
-        apply_decisions(mixed_blueprint, decisions, project_root)
+        apply_decisions(mixed_blueprint, decisions, project_root, model=MODEL)
 
 
 # --- gateway ----------------------------------------------------------------
@@ -387,16 +385,17 @@ def test_same_node_id_on_two_agents_rejects_only_one(make_node, project_root, cl
     shared = dict(source="codebase_file", source_ref="shared.py", required=True)
     blueprint = _blueprint(
         [
-            _agent("main", [make_node("code", **shared), make_node("ctx", source="claude_context", required=True)], project_root),
-            _agent("worker", [make_node("code", **shared)], project_root, parent_id="main"),
-        ]
+            _agent("main", [make_node("code", **shared), make_node("ctx", source="claude_context", required=True)]),
+            _agent("worker", [make_node("code", **shared)], parent_id="main"),
+        ],
+        project_root,
     )
     decisions = [
         PreflightDecision(agent_id="main", node_id="code", approved=False),
         PreflightDecision(agent_id="worker", node_id="code", approved=True),
     ]
 
-    approved = apply_decisions(blueprint, decisions, project_root)
+    approved = apply_decisions(blueprint, decisions, project_root, model=MODEL)
 
     assert [n.node_id for n in approved.agents[0].nodes] == ["ctx"]
     assert approved.agents[0].flight_path == ["ctx"]
@@ -407,7 +406,7 @@ def test_same_node_id_on_two_agents_rejects_only_one(make_node, project_root, cl
 @pytest.mark.parametrize("source_ref", ["../outside.py", "sub/../../outside.py", "/etc/passwd"])
 def test_file_outside_project_is_sensitive(make_node, project_root, claude_dir, source_ref) -> None:
     blueprint = _blueprint(
-        [_agent("main", [make_node("f", source="local_docs", source_ref=source_ref, required=True)], project_root)]
+        [_agent("main", [make_node("f", source="local_docs", source_ref=source_ref, required=True)])]
     )
 
     item = _items(build_checklist(blueprint, claude_dir), "main")[0]
@@ -419,7 +418,7 @@ def test_file_outside_project_is_sensitive(make_node, project_root, claude_dir, 
 
 def test_file_inside_project_via_dotdot_is_not_outside(make_node, project_root, claude_dir) -> None:
     blueprint = _blueprint(
-        [_agent("main", [make_node("f", source="local_docs", source_ref="a/../b.md", required=True)], project_root)]
+        [_agent("main", [make_node("f", source="local_docs", source_ref="a/../b.md", required=True)])]
     )
 
     item = _items(build_checklist(blueprint, claude_dir), "main")[0]
@@ -432,7 +431,7 @@ def test_file_inside_project_via_dotdot_is_not_outside(make_node, project_root, 
 )
 def test_secret_names_and_dirs_are_sensitive(make_node, project_root, claude_dir, source_ref) -> None:
     blueprint = _blueprint(
-        [_agent("main", [make_node("f", source="local_docs", source_ref=source_ref, required=True)], project_root)]
+        [_agent("main", [make_node("f", source="local_docs", source_ref=source_ref, required=True)])]
     )
 
     item = _items(build_checklist(blueprint, claude_dir), "main")[0]
@@ -444,7 +443,7 @@ def test_secret_names_and_dirs_are_sensitive(make_node, project_root, claude_dir
 def test_unnamed_mcp_gets_placeholder_and_is_never_pre_checked(make_node, project_root, claude_dir) -> None:
     add_grant(claude_dir, "mcp", "unnamed MCP server")
     blueprint = _blueprint(
-        [_agent("main", [make_node("m", source="mcp", source_ref=None, topic="   ", required=True)], project_root)]
+        [_agent("main", [make_node("m", source="mcp", source_ref=None, topic="   ", required=True)])]
     )
 
     item = _items(build_checklist(blueprint, claude_dir), "main")[0]
@@ -456,12 +455,12 @@ def test_unnamed_mcp_gets_placeholder_and_is_never_pre_checked(make_node, projec
 
 def _dup_agent_blueprint(make_node, project_root) -> DagBlueprint:
     node = make_node("code", source="local_docs", source_ref="a.md", required=True)
-    return _blueprint([_agent("main", [node], project_root), _agent("main", [node], project_root, parent_id="main")])
+    return _blueprint([_agent("main", [node]), _agent("main", [node], parent_id="main")])
 
 
 def _dup_node_blueprint(make_node, project_root) -> DagBlueprint:
     node = make_node("code", source="local_docs", source_ref="a.md", required=True)
-    return _blueprint([_agent("main", [node, node], project_root)])
+    return _blueprint([_agent("main", [node, node])])
 
 
 @pytest.mark.parametrize("factory", [_dup_agent_blueprint, _dup_node_blueprint])
@@ -471,7 +470,7 @@ def test_duplicate_ids_are_rejected(make_node, project_root, claude_dir, factory
     with pytest.raises(PreflightValidationError):
         build_checklist(blueprint, claude_dir)
     with pytest.raises(PreflightValidationError):
-        apply_decisions(blueprint, [], project_root)
+        apply_decisions(blueprint, [], project_root, model=MODEL)
 
 
 @pytest.mark.parametrize("factory", [_dup_agent_blueprint, _dup_node_blueprint])

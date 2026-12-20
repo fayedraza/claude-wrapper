@@ -210,7 +210,7 @@ def test_two_resumes_at_once_start_one_run(real_redis, tmp_path: Path) -> None:
         mirror.write_node(source, "b", status="failed")
         mirror.write_run(source, status="failed")
         launched.clear()
-        plans += [plan_resume(real_redis, source, set()).plan_id for _ in range(6)]
+        plans += [plan_resume(real_redis, source, set(), tmp_path, "m").plan_id for _ in range(6)]
         with ThreadPoolExecutor(6) as pool:
             winners = set(pool.map(start, plans[1:]))
         created += winners

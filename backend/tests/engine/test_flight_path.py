@@ -109,7 +109,6 @@ def test_stripping_removes_every_marker_line_but_keeps_code() -> None:
 def test_the_agent_is_told_its_nodes_in_planned_order(project_root: Path) -> None:
     spec = agent(
         "a",
-        project_root,
         parent_id=None,
         nodes=[node("n1", neighbors=["n2"]), node("n2", topic="Second\ntopic", neighbors=["n1"]), node("x", required=False)],
     )
@@ -123,7 +122,7 @@ def test_the_agent_is_told_its_nodes_in_planned_order(project_root: Path) -> Non
 
 
 def test_an_agent_without_context_gets_no_node_list(project_root: Path) -> None:
-    assert "@@node" not in build_user_message("intent", agent("a", project_root, parent_id=None), {}, project_root)
+    assert "@@node" not in build_user_message("intent", agent("a", parent_id=None), {}, project_root)
 
 
 # --- the engine ---------------------------------------------------------------
@@ -148,9 +147,9 @@ def _start(fake_redis, client, project_root: Path, agents, launch=lambda task: t
     )
 
 
-def _path_agent(agent_id: str, project_root: Path, **options):
+def _path_agent(agent_id: str, **options):
     nodes = [node("n1", neighbors=["n2"]), node("n2", neighbors=["n1", "n3"]), node("n3", neighbors=["n2"])]
-    return agent(agent_id, project_root, nodes=nodes, **options)
+    return agent(agent_id, nodes=nodes, **options)
 
 
 def _agents(fake_redis, run_id: str) -> dict:
@@ -181,7 +180,7 @@ def test_a_run_records_the_entered_nodes_and_keeps_markers_out_of_results(
         fake_redis,
         fake_agent_client,
         project_root,
-        [_path_agent("a", project_root, parent_id=None), agent("b", project_root, depends_on=["a"])],
+        [_path_agent("a", parent_id=None), agent("b", depends_on=["a"])],
     )
     monkeypatch.undo()
 
@@ -201,7 +200,7 @@ def test_a_run_records_the_entered_nodes_and_keeps_markers_out_of_results(
 
 
 def test_no_markers_means_no_record(fake_redis, fake_agent_client, project_root) -> None:
-    run_id = _start(fake_redis, fake_agent_client, project_root, [_path_agent("a", project_root, parent_id=None)])
+    run_id = _start(fake_redis, fake_agent_client, project_root, [_path_agent("a", parent_id=None)])
 
     a = _agents(fake_redis, run_id)["a"]
     assert (a.flight_path, a.entered_nodes, a.current_node) == (["n1", "n2", "n3"], [], None)
@@ -211,7 +210,7 @@ def test_an_agent_in_trouble_keeps_where_it_was(fake_redis, fake_agent_client, p
     fake_agent_client.behaviors["a"] = lambda _kw: "@@node: n1\n@@node: n2\n"  # nothing but markers: no text
 
     run_id = _start(
-        fake_redis, fake_agent_client, project_root, [_path_agent("a", project_root, parent_id=None)], launch=launch_in_thread
+        fake_redis, fake_agent_client, project_root, [_path_agent("a", parent_id=None)], launch=launch_in_thread
     )
     wait_until(lambda: _agents(fake_redis, run_id)["a"].status == "trouble")
 
@@ -235,7 +234,7 @@ def test_a_marker_after_a_stop_is_not_written(fake_redis, fake_agent_client, pro
         return original(self, run_id, *args, **kwargs)
 
     monkeypatch.setattr(Mirror, "provision_run", remember)
-    run_id = _start(fake_redis, fake_agent_client, project_root, [_path_agent("a", project_root, parent_id=None)])
+    run_id = _start(fake_redis, fake_agent_client, project_root, [_path_agent("a", parent_id=None)])
 
     a = _agents(fake_redis, run_id)["a"]
     assert a.status == "cancelled"
@@ -256,12 +255,12 @@ def test_a_kept_agent_carries_its_record_into_a_resumed_run(fake_redis, fake_age
         fake_redis,
         fake_agent_client,
         project_root,
-        [_path_agent("a", project_root, parent_id=None), agent("b", project_root, depends_on=["a"])],
+        [_path_agent("a", parent_id=None), agent("b", depends_on=["a"])],
     )
     fake_agent_client.behaviors.clear()
     before = _agents(fake_redis, run_id)["a"]
 
-    plan = plan_resume(fake_redis, run_id, set())
+    plan = plan_resume(fake_redis, run_id, set(), project_root, "m1")
     decisions = [
         PreflightDecision(agent_id=i.agent_id, node_id=i.node_id, approved=True)
         for g in build_checklist(plan, project_root / ".claude").agents
@@ -292,7 +291,7 @@ def test_the_record_is_saved_in_run_json_and_read_back(fake_redis, fake_agent_cl
         fake_redis,
         fake_agent_client,
         project_root,
-        [_path_agent("a", project_root, parent_id=None), _path_agent("b", project_root, depends_on=["a"])],
+        [_path_agent("a", parent_id=None), _path_agent("b", depends_on=["a"])],
         launch=launch_in_thread,
     )
     wait_until(lambda: _agents(fake_redis, run_id)["b"].status == "trouble")
@@ -320,7 +319,7 @@ def test_the_record_is_saved_in_run_json_and_read_back(fake_redis, fake_agent_cl
 
 
 def test_files_from_before_the_record_still_open(fake_redis, fake_agent_client, project_root) -> None:
-    run_id = _start(fake_redis, fake_agent_client, project_root, [_path_agent("a", project_root, parent_id=None)])
+    run_id = _start(fake_redis, fake_agent_client, project_root, [_path_agent("a", parent_id=None)])
     folder = project_root / save_run(fake_redis, run_id, project_root)
     path = folder / "run.json"
     data = json.loads(path.read_text())
@@ -352,7 +351,7 @@ def test_past_the_cap_the_record_stops_but_the_current_node_follows(
 
     Mirror.transitions = watch
     try:
-        run_id = _start(fake_redis, fake_agent_client, project_root, [_path_agent("a", project_root, parent_id=None)])
+        run_id = _start(fake_redis, fake_agent_client, project_root, [_path_agent("a", parent_id=None)])
     finally:
         Mirror.transitions = original
 
@@ -377,7 +376,7 @@ def test_past_the_cap_the_record_stops_but_the_current_node_follows(
     ],
 )
 def test_oversized_node_ids_in_a_saved_file_are_refused(fake_redis, fake_agent_client, project_root, change) -> None:
-    run_id = _start(fake_redis, fake_agent_client, project_root, [_path_agent("a", project_root, parent_id=None)])
+    run_id = _start(fake_redis, fake_agent_client, project_root, [_path_agent("a", parent_id=None)])
     folder = project_root / save_run(fake_redis, run_id, project_root)
     path = folder / "run.json"
     data = json.loads(path.read_text())

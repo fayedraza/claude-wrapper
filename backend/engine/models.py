@@ -168,8 +168,8 @@ class RunAgentView(BaseModel):
     file_fingerprints: dict[str, str | None] | None = None
     started_at: str | None = None
     finished_at: str | None = None
-    # The approved estimate it ran with (Story 3.5): planned context only,
-    # so it covers input. None for kept agents and runs from before 3.5.
+    # The approved estimate it ran with (Story 3.5): input and output
+    # together. None for kept agents and runs from before 3.5.
     estimated_tokens: int | None = None
     estimated_duration_seconds: float | None = None
 

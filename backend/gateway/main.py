@@ -561,11 +561,16 @@ def read_resume(
 
 @app.post("/api/runs/{run_id}/resume", response_model=PlannedBlueprint)
 def create_resume_plan(
-    payload: ResumeRequest, run_id: str = Depends(open_run), redis_client: redis.Redis = Depends(get_redis)
+    payload: ResumeRequest,
+    run_id: str = Depends(open_run),
+    claude_dir: Path = Depends(get_claude_dir),
+    redis_client: redis.Redis = Depends(get_redis),
+    model: ResolvedModel = Depends(get_model),
 ) -> PlannedBlueprint:
     """Story 3.10: a plan that continues this run, for Pre-Flight to
-    approve. Starts nothing; no Claude call."""
-    return plan_resume(redis_client, run_id, set(payload.rerun))
+    approve, estimated for the configured model. Starts nothing; no Claude
+    call."""
+    return plan_resume(redis_client, run_id, set(payload.rerun), claude_dir.parent, model.model)
 
 
 @app.get("/api/runs/{run_id}", response_model=RunView)

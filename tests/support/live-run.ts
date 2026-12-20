@@ -25,7 +25,7 @@ export const plan = {
   intent: 'add OAuth2 login',
   agents: [agent('main', null, []), agent('api-worker', 'main', ['main']), agent('docs-worker', 'main', [])],
   aggregate_estimated_tokens: 1500,
-  aggregate_estimated_duration_seconds: 6,
+  aggregate_estimated_duration_seconds: 4,
   aggregate_estimated_cost_usd: 0.003,
 };
 

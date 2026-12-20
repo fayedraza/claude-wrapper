@@ -47,6 +47,7 @@ from brain.claude_model import ResolvedModel, model_rejection_message
 from brain.meta_planner.flight_path import resolve_under_project
 from brain.meta_planner.models import AgentSpec, Node
 from brain.meta_planner.preflight import checklist_item
+from brain.meta_planner.prompt_limits import MAX_EMBEDDED_CHARS, MAX_FILE_CHARS
 
 from .stop import StopSignal
 
@@ -60,12 +61,6 @@ MAX_TOKENS = 128000
 
 # Longest an agent's whole Claude call may take, in seconds.
 REQUEST_TIMEOUT_SECONDS = 1800.0
-
-# Per-file cap on approved file content sent to Claude.
-MAX_FILE_CHARS = 20_000
-
-# Total cap across dependency results and file content in one prompt.
-MAX_EMBEDDED_CHARS = 120_000
 
 # Rough size of a token, for estimating an unfinished reply.
 CHARS_PER_TOKEN = 4

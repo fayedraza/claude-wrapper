@@ -24,7 +24,7 @@ test.describe('Live telemetry', () => {
     await expect(row(page, 'main')).toContainText('Time: 30s · estimated 2s');
     await expect(totals(page)).toContainText('Whole run');
     await expect(totals(page)).toContainText('Tokens: at least 1k (in 1k · out at least 40) · estimated 1.5k');
-    await expect(totals(page)).toContainText('Time: 30s · estimated 6s');
+    await expect(totals(page)).toContainText('Time: 30s · estimated 4s');
 
     await log.step('Waiting agents show their estimate and no timer');
     await expect(row(page, 'api-worker')).toContainText('Tokens: — · estimated 500');
@@ -73,7 +73,7 @@ test.describe('Live telemetry', () => {
       { end: true },
     );
     await expect(totals(page)).toContainText('Tokens: 4.5k (in 3.6k · out 900) · estimated 1.5k');
-    await expect(totals(page)).toContainText('Time: 9s · estimated 6s');
+    await expect(totals(page)).toContainText('Time: 9s · estimated 4s');
     await page.clock.runFor(5000);
     await expect(totals(page)).toContainText('Time: 9s');
   });
