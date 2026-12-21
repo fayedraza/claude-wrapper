@@ -36,6 +36,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import anthropic
+import anyio.to_thread
 import redis
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -79,6 +80,7 @@ from brain.settings_router.models import (
 )
 from brain.settings_router.router import SettingsPathError, classify_request
 from brain.settings_router.summary import get_current_configuration
+from dynamic_tools import processes as mcp_processes
 from dynamic_tools.discovery import clean_text, discover_servers, known_servers
 from dynamic_tools.models import ConfiguredServer
 from dynamic_tools.scrub import scrub_known
@@ -150,6 +152,13 @@ async def lifespan(app_: FastAPI) -> AsyncIterator[None]:
             logger.warning("Marked %d run(s) interrupted by a backend restart: %s", len(settled), ", ".join(settled))
     except Exception as exc:  # noqa: BLE001 -- startup must not depend on Redis
         logger.warning("Could not check for interrupted runs at startup: %s", exc)
+    try:
+        # Story 4.1b: MCP servers a previous process left running.
+        swept = await anyio.to_thread.run_sync(mcp_processes.sweep)
+        if swept:
+            logger.warning("Stopped %d MCP server process group(s) left by a restart", swept)
+    except Exception as exc:  # noqa: BLE001 -- startup must not depend on it
+        logger.warning("Could not stop MCP servers left by a restart: %s", exc)
     try:
         cleaned = git_ops.clean_up_after_restart()
         if cleaned:
@@ -734,7 +743,8 @@ def create_run(
 ) -> StartRunResponse:
     """Story 3.1b: apply the Pre-Flight decisions to the stored plan, have
     the Engine provision the run, and dispatch its agents in the
-    background. Agents are read-only: no tools, no writes.
+    background. Agents never write project files; they may call the tools
+    of the MCP servers approved for them (Story 4.1b).
 
     Story 1.5a: the run works in the project its plan was made in, with
     that project's configured model, whatever project is current now."""

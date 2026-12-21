@@ -109,6 +109,44 @@ test.describe('Live task list', () => {
     await expect(row(page, 'api-worker').getByText('Uses results from: main')).toBeVisible();
   });
 
+  test('[P1] the details list the tool calls run, those refused, and server problems', async ({ page }) => {
+    // Story 4.1b: recorded calls and problems, as plain text.
+    const call = (tool: string, outcome: string, result: string, changes = false) => ({
+      server: 'github',
+      tool,
+      can_make_changes: changes,
+      input_summary: '{"query": "login"}',
+      outcome,
+      result_summary: result,
+      duration_seconds: 1.5,
+      at: '2026-12-21T10:00:00Z',
+    });
+    await startRun(
+      page,
+      view({ main: 'completed' }, 'executing', {
+        main: {
+          tool_calls: [
+            call('search_issues', 'ok', 'found: login'),
+            call('create_issue', 'cancelled', 'Stopped while it ran; it may have run.', true),
+            call('search_issues', 'refused', 'Invalid input, so the tool wasn\'t run'),
+          ],
+          server_problems: ["Couldn't start jira: its command wasn't found"],
+        },
+      }),
+    );
+
+    await page.getByRole('button', { name: 'Show details of main' }).click();
+    const problems = row(page, 'main').getByRole('list', { name: 'MCP server problems of main' });
+    await expect(problems).toContainText("Couldn't start jira: its command wasn't found");
+    const ran = row(page, 'main').getByRole('list', { name: 'Tool calls of main' });
+    await expect(ran.getByRole('listitem')).toHaveCount(2);
+    await expect(ran).toContainText('github/search_issues: ok, 1.5 s. Input: {"query": "login"}. Result: found: login');
+    await expect(ran).toContainText('github/create_issue (can make changes): cancelled');
+    const refused = row(page, 'main').getByRole('list', { name: 'Tool calls refused, not run of main' });
+    await expect(refused.getByRole('listitem')).toHaveCount(1);
+    await expect(refused).toContainText("Invalid input, so the tool wasn't run");
+  });
+
   test('[P0] the question badge shows only on an agent waiting for an answer', async ({ page }) => {
     const live = await startRun(page, view({ main: 'waiting_input', 'docs-worker': 'executing' }, 'executing'));
 

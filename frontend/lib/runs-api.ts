@@ -24,6 +24,24 @@ export interface EnteredNode {
   at: string;
 }
 
+/** One MCP tool call an agent made (Story 4.1b). Summaries are short and
+ * scrubbed of the server's credentials. */
+export interface ToolCallRecord {
+  /** Empty when the agent named a tool it wasn't given. */
+  server: string;
+  tool: string;
+  /** As approved in Pre-Flight: the tool isn't declared read-only. */
+  can_make_changes?: boolean;
+  input_summary: string;
+  /** refused: never run (unknown tool, invalid input, over the limit).
+   * cancelled: stopped while it ran, so it may have run. */
+  outcome: "ok" | "error" | "refused" | "cancelled";
+  result_summary: string;
+  duration_seconds: number;
+  /** ISO 8601 UTC. */
+  at: string;
+}
+
 export interface RunAgentView {
   agent_id: string;
   responsibility: string;
@@ -39,6 +57,10 @@ export interface RunAgentView {
   current_node?: string | null;
   /** Every node it reported entering, in order; may differ from the plan. */
   entered_nodes?: EnteredNode[];
+  /** Every MCP tool call it made, in order (Story 4.1b). Missing for older runs. */
+  tool_calls?: ToolCallRecord[];
+  /** Its MCP server problems, as plain text: one that couldn't start, tools not offered. */
+  server_problems?: string[];
   /** `null` until the agent starts; shown as "planned". */
   status: AgentStatus | null;
   result: string | null;
@@ -137,6 +159,8 @@ export interface SavePreview {
   files: { path: string; bytes: number }[];
   /** Text that looks like a credential; never the credential itself. */
   secrets: { kind: string; agent_id: string | null; starts_with: string }[];
+  /** Plain notes about what the files hold, e.g. tool call summaries (Story 4.1b). */
+  notes?: string[];
 }
 
 export interface ResumeAgent {

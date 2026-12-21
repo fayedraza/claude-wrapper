@@ -22,7 +22,8 @@ item gives it to the agent: its node becomes required.
 An item's identity is `(agent node_id, node node_id)`: node ids are only
 unique within one agent. Files are read-only. Story 4.1a: an MCP item from
 the developer's own configuration also carries its server's scope and tools
-(flagged when they can make changes); agents can't call them until 4.1b.
+(flagged when they can make changes); an agent calls the approved
+server's tools during the run (Story 4.1b).
 """
 
 from __future__ import annotations

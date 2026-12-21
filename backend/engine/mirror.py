@@ -12,7 +12,8 @@ reads only these (never checkpoint blobs):
   `entered_nodes`, Story 3.4), and for trouble (Story 3.7) its reason,
   the text it had written so far (`kept_text`, never shown as a result), and
   its newest thinking; for a question (Story 3.8), the question, with the
-  same kept text and thinking. Absent until the agent is first touched
+  same kept text and thinking. `tool_calls` and `server_problems` (JSON,
+  Story 4.1b) hold its MCP tool calls and server problems. Absent until the agent is first touched
   ("planned").
   `pauses` (JSON) holds each wait on the developer as `[start, end]`: a
   write that enters a pause status opens one, and a write that leaves it or
@@ -84,9 +85,16 @@ def _entered_json(agent: RunAgentView) -> str | None:
     return json.dumps([e.model_dump() for e in agent.entered_nodes]) if agent.entered_nodes else None
 
 
+def _tools_json(agent: RunAgentView) -> dict[str, str | None]:
+    return {
+        "tool_calls": json.dumps([c.model_dump() for c in agent.tool_calls]) if agent.tool_calls else None,
+        "server_problems": json.dumps(agent.server_problems) if agent.server_problems else None,
+    }
+
+
 def _kept_fields(agent: RunAgentView, source_run_id: str) -> dict[str, str]:
-    """An agent's result from an earlier run. Its tokens stay with the run
-    that spent them."""
+    """An agent's result from an earlier run, with the tool calls that
+    produced it. Its tokens stay with the run that spent them."""
     return _encode(
         {
             "status": "completed",
@@ -94,6 +102,7 @@ def _kept_fields(agent: RunAgentView, source_run_id: str) -> dict[str, str]:
             "kept_from": agent.kept_from or source_run_id,
             "file_fingerprints": None if agent.file_fingerprints is None else json.dumps(agent.file_fingerprints),
             "entered_nodes": _entered_json(agent),
+            **_tools_json(agent),
         }
     )
 
@@ -331,6 +340,7 @@ class Mirror:
                             if data["file_fingerprints"] is not None:
                                 data["file_fingerprints"] = json.dumps(data["file_fingerprints"])
                             data["entered_nodes"] = _entered_json(agent)
+                            data.update(_tools_json(agent))
                             data["pauses"] = json.dumps(data["pauses"]) if data["pauses"] else None
                             data["tokens_estimated"] = data["tokens_estimated"] or None
                             pipe.hset(node_key(run.run_id, agent.agent_id), mapping=_encode(data))
@@ -521,6 +531,8 @@ class Mirror:
                     flight_path=agent.get("flight_path", []),
                     current_node=(node.get("current_node") or None) if node.get("status") != "completed" else None,
                     entered_nodes=json.loads(node["entered_nodes"]) if "entered_nodes" in node else [],
+                    tool_calls=json.loads(node["tool_calls"]) if "tool_calls" in node else [],
+                    server_problems=json.loads(node["server_problems"]) if "server_problems" in node else [],
                     status=node.get("status"),
                     result=node.get("result"),
                     error=node.get("error"),

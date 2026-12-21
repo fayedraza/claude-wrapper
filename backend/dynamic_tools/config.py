@@ -201,6 +201,19 @@ def _str_args(value: Any) -> list[str]:
     return list(value)
 
 
+# Bounds for a server's own tool-call `timeout` (seconds).
+MIN_TOOL_TIMEOUT = 1.0
+MAX_TOOL_TIMEOUT = 1800.0
+
+
+def _tool_timeout(value: Any) -> float | None:
+    """A server's `timeout`, in milliseconds, as seconds; None when unset or
+    not a positive number (Story 4.1b)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
+        return None
+    return min(max(float(value) / 1000.0, MIN_TOOL_TIMEOUT), MAX_TOOL_TIMEOUT)
+
+
 def _to_config(
     name: str,
     scope: ServerScope,
@@ -217,7 +230,14 @@ def _to_config(
         kind = "http"
     if kind not in _KNOWN_KINDS:
         kind = str(raw_type)
-    base: dict[str, Any] = {"name": name, "scope": scope, "kind": kind, "approved": approved, "cwd": str(project_root)}
+    base: dict[str, Any] = {
+        "name": name,
+        "scope": scope,
+        "kind": kind,
+        "approved": approved,
+        "cwd": str(project_root),
+        "tool_timeout": _tool_timeout(entry.get("timeout")),
+    }
 
     try:
         raw_command = _str(entry.get("command"))

@@ -13,8 +13,8 @@ requests for the same server share one start. A failure's reason is
 scrubbed of every configured value that could carry a credential.
 
 `known_servers` reports the same records from config and the cache only,
-never starting anything (for Pre-Flight). Agents don't call tools yet
-(Story 4.1b reuses `open_session`).
+never starting anything (for Pre-Flight). Agents call tools through
+`runtime.py` (Story 4.1b), which reuses `open_session`.
 """
 
 from __future__ import annotations
@@ -121,11 +121,14 @@ def _http_client(headers: dict[str, str], timeout: float) -> httpx.AsyncClient:
 
 
 @asynccontextmanager
-async def open_session(config: ServerConfig, timeout: float = START_TIMEOUT_SECONDS) -> AsyncIterator[ClientSession]:
+async def open_session(
+    config: ServerConfig, timeout: float = START_TIMEOUT_SECONDS, call_timeout: float | None = None
+) -> AsyncIterator[ClientSession]:
     """An initialized session with one server. A stdio server's process
     group is stopped when the context exits, however it exits. Its stderr
-    is discarded, never logged."""
-    read_timeout = timedelta(seconds=timeout)
+    is discarded, never logged. `timeout` limits starting or connecting;
+    `call_timeout` (default: the same) each request after that."""
+    read_timeout = timedelta(seconds=call_timeout if call_timeout is not None else timeout)
     if config.kind == "stdio":
         params = StdioServerParameters(
             command=config.command, args=list(config.args), env=dict(config.env), cwd=config.cwd
@@ -140,9 +143,11 @@ async def open_session(config: ServerConfig, timeout: float = START_TIMEOUT_SECO
                 yield session
         return
     headers = dict(config.headers)
+    # An HTTP request must be allowed to last as long as a call may.
+    http_timeout = max(timeout, call_timeout or 0.0)
     if config.kind == "sse":
         async with (
-            sse_client(config.url, headers=headers, timeout=timeout) as (read, write),
+            sse_client(config.url, headers=headers, timeout=http_timeout) as (read, write),
             ClientSession(read, write, read_timeout_seconds=read_timeout) as session,
         ):
             with anyio.fail_after(timeout):
@@ -151,7 +156,7 @@ async def open_session(config: ServerConfig, timeout: float = START_TIMEOUT_SECO
         return
     if config.kind == "http":
         async with (
-            _http_client(headers, timeout) as http_client,
+            _http_client(headers, http_timeout) as http_client,
             streamable_http_client(config.url, http_client=http_client) as (read, write, _),
             ClientSession(read, write, read_timeout_seconds=read_timeout) as session,
         ):

@@ -80,6 +80,8 @@ class SavePreview(BaseModel):
     # With likely secrets hidden.
     files: list[SavedFile]
     secrets: list[SecretFinding]
+    # Plain notes about what the files hold (Story 4.1b: tool calls).
+    notes: list[str] = []
 
 
 class SaveRequest(BaseModel):
@@ -128,6 +130,28 @@ class EnteredNode(BaseModel):
     at: str
 
 
+# ok / error: it ran (or its server wasn't running). refused: never run (an
+# unknown tool, invalid input, over the limit), and not counted. cancelled:
+# stopped by you while it ran, so it may have run.
+ToolCallOutcome = Literal["ok", "error", "refused", "cancelled"]
+
+
+class ToolCallRecord(BaseModel):
+    """One MCP tool call an agent made (Story 4.1b). Summaries are short and
+    scrubbed of the server's configured secrets."""
+
+    # The server's name; empty when the agent named a tool it wasn't given.
+    server: str
+    tool: str
+    # As approved in Pre-Flight: the tool isn't declared read-only.
+    can_make_changes: bool = False
+    input_summary: str
+    outcome: ToolCallOutcome
+    result_summary: str
+    duration_seconds: float
+    at: str
+
+
 class RunAgentView(BaseModel):
     agent_id: str
     responsibility: str
@@ -145,6 +169,10 @@ class RunAgentView(BaseModel):
     # Every node it reported entering, in order, which may differ from the
     # plan (Story 3.4). Empty if it never reported.
     entered_nodes: list[EnteredNode] = []
+    # Every MCP tool call it made, in order (Story 4.1b), and its server
+    # problems (one that couldn't start, tools not offered), as plain text.
+    tool_calls: list[ToolCallRecord] = []
+    server_problems: list[str] = []
     status: AgentStatus | None = None
     result: str | None = None
     error: str | None = None

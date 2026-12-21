@@ -48,7 +48,9 @@ const GRANT_NAME_ONLY_NOTE = "Matches a saved permission's name, but it comes fr
 
 function itemNote(item: PreflightItem): string {
   if (isConfiguredServer(item)) {
-    return item.saved_grant ? "Agents can't call tools yet. Matches a saved grant." : "Agents can't call tools yet.";
+    // Story 4.1b: the agent calls the approved server's tools while it runs.
+    const note = "The agent can call this server's tools while it runs.";
+    return item.saved_grant ? `${note} Matches a saved grant.` : note;
   }
   if (item.unnamed) return "Read-only MCP access. The plan did not name this server.";
   if (item.kind === "mcp") {

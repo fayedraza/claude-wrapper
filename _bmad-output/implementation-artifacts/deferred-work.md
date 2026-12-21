@@ -275,3 +275,6 @@ Findings surfaced incidentally during review that are pre-existing or out of sco
 - source_spec: `_bmad-output/implementation-artifacts/spec-4-1a-real-mcp-servers.md`
   summary: e2e `permission-manager.spec.ts` "[P0] revoking a grant removes it from the list" fails now and then (the revoked row stays visible for 15 s).
   evidence: Failed once in the Story 1.5b build and once in the Story 4.1a run (2026-12-20), passing on other full runs; 4.1a doesn't touch the Permission Manager, grant storage or its endpoints. It runs against the real backend, so likely a timing or list-refresh race.
+- source_spec: `_bmad-output/implementation-artifacts/spec-4-1b-agents-call-tools.md`
+  summary: The pre-run estimate doesn't account for tool rounds: each round resends the whole conversation (input grows), plus tool definitions and results.
+  evidence: Left out of Story 4.1b by design (developer approved, 2026-12-20). estimate.py still charges 500 tokens and 1.5 s per required MCP node; tool-heavy agents will run over their estimate. Calibrate from recorded runs with tool calls once there are some.

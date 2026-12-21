@@ -109,6 +109,11 @@ export default function SavePanel({ runId }: { runId: string }) {
                     ))}
                   </ul>
                 </details>
+                {(preview.notes ?? []).map((note) => (
+                  <p key={note} className="mt-space-2">
+                    {note}
+                  </p>
+                ))}
                 {preview.secrets.length > 0 ? (
                   <div className="mt-space-3">
                     <p className="font-semibold text-status-failed dark:text-status-failed-dark">

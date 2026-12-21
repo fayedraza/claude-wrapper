@@ -234,7 +234,8 @@ test.describe('Pre-Flight checklist', () => {
     await expect(
       row.getByText("This server uses credentials from your configuration; they're never sent to Claude or shown."),
     ).toBeVisible();
-    await expect(row.getByText("Agents can't call tools yet.")).toBeVisible();
+    await expect(row.getByText("The agent can call this server's tools while it runs.")).toBeVisible();
+    await expect(row.getByText("Agents can't call tools yet.")).toHaveCount(0);
 
     await log.step('The tool list opens without toggling the checkbox');
     const tools = dialog.getByRole('list', { name: 'Tools of github' });

@@ -14,6 +14,7 @@ import {
   TERMINAL_STATUSES,
   type RunAgentView,
   type RunViewMode,
+  type ToolCallRecord,
 } from "@/lib/runs-api";
 import AgentGraphPanel from "./AgentGraphPanel";
 import ResumePanel from "./ResumePanel";
@@ -146,6 +147,45 @@ interface RunAgentRowProps {
 // trouble orange or, for a question, amber.
 const TROUBLE_RING = "shadow-[0_2px_8px_rgba(0,0,0,.05),0_0_0_2px_rgba(255,140,66,.30)]";
 const QUESTION_RING = "shadow-[0_2px_8px_rgba(0,0,0,.05),0_0_0_2px_rgba(245,166,35,.32)]";
+
+/** One recorded tool call, as plain text. */
+function toolCallText(call: ToolCallRecord): string {
+  const name = call.server ? `${call.server}/${call.tool}` : call.tool;
+  const changes = call.can_make_changes ? " (can make changes)" : "";
+  return `${name}${changes}: ${call.outcome}, ${call.duration_seconds.toFixed(1)} s. Input: ${call.input_summary}. Result: ${call.result_summary}`;
+}
+
+/** Story 4.1b: the agent's MCP tool calls -- those run and those refused,
+ * apart -- and its server problems, as plain text (the live view comes
+ * later). */
+function AgentToolActivity({ agent }: { agent: RunAgentView }) {
+  const calls = agent.tool_calls ?? [];
+  const ran = calls.filter((call) => call.outcome !== "refused");
+  const refused = calls.filter((call) => call.outcome === "refused");
+  const problems = agent.server_problems ?? [];
+  if (calls.length === 0 && problems.length === 0) return null;
+  const sections: { label: string; items: string[] }[] = [
+    { label: "MCP server problems", items: problems },
+    { label: `Tool calls (${ran.length})`, items: ran.map(toolCallText) },
+    { label: `Tool calls refused, not run (${refused.length})`, items: refused.map(toolCallText) },
+  ];
+  return (
+    <div className="mb-space-2 break-words text-small text-text1 dark:text-text1-dark">
+      {sections
+        .filter((section) => section.items.length > 0)
+        .map((section) => (
+          <div key={section.label} className="mb-space-2">
+            <p>{section.label}:</p>
+            <ul aria-label={`${section.label.replace(/ \(\d+\)$/, "")} of ${agent.agent_id}`} className="list-disc pl-space-4">
+              {section.items.map((item, index) => (
+                <li key={`${index}-${item}`}>{item}</li>
+              ))}
+            </ul>
+          </div>
+        ))}
+    </div>
+  );
+}
 
 function RunAgentRow({ runId, agent, runEnd, onViewGraph, onOpenDrawer }: RunAgentRowProps) {
   const [resultOpen, setResultOpen] = useState(false);
@@ -315,6 +355,7 @@ function RunAgentRow({ runId, agent, runEnd, onViewGraph, onOpenDrawer }: RunAge
                 Uses results from: {agent.depends_on.join(", ")}
               </p>
             )}
+            <AgentToolActivity agent={agent} />
             <AgentContextGraph
               agentId={agent.agent_id}
               nodes={agent.nodes}

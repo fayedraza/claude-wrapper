@@ -102,6 +102,9 @@ class ServerConfig:
     problem_status: ServerStatus | None = None
     uses_credentials: bool = False
     cwd: str | None = None
+    # Seconds one tool call may take, from the entry's `timeout` (in
+    # milliseconds, as Claude Code's MCP timeouts are); None for the default.
+    tool_timeout: float | None = None
     # Every value (and part of one) that could carry a credential.
     secrets: tuple[str, ...] = ()
 

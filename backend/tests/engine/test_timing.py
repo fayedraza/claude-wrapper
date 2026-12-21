@@ -228,7 +228,7 @@ def test_pauses_are_saved_and_older_files_read_as_none(fake_redis, troubled, clo
     folder = project_root / save_run(fake_redis, troubled, project_root)
     path = folder / "run.json"
     data = json.loads(path.read_text())
-    assert data["version"] == 5
+    assert data["version"] == 6
     assert data["agents"][0]["pauses"] == [[_iso(0), _iso(120)]]
 
     elsewhere = FakeRedis()

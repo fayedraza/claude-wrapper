@@ -7,6 +7,10 @@ the server and anything it spawned -- is terminated when the context
 exits, however it exits: a clean finish, an error, a timeout or a
 cancellation. If the OS refuses a group signal (some sandboxes do), only
 the server process itself is stopped.
+
+Story 4.1b: while a server runs, its process group is recorded in
+`processes.py`'s registry, so a backend that crashes leaves nothing behind
+once it starts again; the entry is removed when the group is stopped.
 """
 
 from __future__ import annotations
@@ -21,10 +25,13 @@ from typing import TextIO
 
 import anyio
 import anyio.lowlevel
+import anyio.to_thread
 from anyio.streams.text import TextReceiveStream
 from mcp import types
 from mcp.client.stdio import StdioServerParameters, get_default_environment
 from mcp.shared.message import SessionMessage
+
+from . import processes
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +127,11 @@ async def stdio_group_client(server: StdioServerParameters, errlog: TextIO) -> A
     if posix:
         with suppress(OSError):
             pgid = os.getpgid(process.pid)
+    recorded: str | None = None
+    if pgid is not None:
+        # Shielded: a stop now must not leave the process unrecorded.
+        with anyio.CancelScope(shield=True):
+            recorded = await anyio.to_thread.run_sync(processes.remember, process.pid, pgid)
 
     async def stdout_reader() -> None:
         assert process.stdout is not None
@@ -168,3 +180,5 @@ async def stdio_group_client(server: StdioServerParameters, errlog: TextIO) -> A
                 await stream.aclose()
             with suppress(Exception):
                 await process.aclose()
+            if recorded is not None:
+                await anyio.to_thread.run_sync(processes.forget, recorded)

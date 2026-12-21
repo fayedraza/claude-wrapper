@@ -29,6 +29,12 @@ Questions (Story 3.8) take the same path: an agent whose call ends in
 `AgentQuestion` is saved as `waiting_input` with its question, and waits
 the same way for an answer or a stop. The answer continues it as a push
 does.
+
+Tools (Story 4.1b): each agent keeps one `AgentSession` across its calls,
+so its tool call limit counts every push and answer, and what it was
+offered stays the same. Its tool calls and server problems are written to
+the mirror as they happen and with every pause and final status. Its
+servers live inside each call, so none run while it waits.
 """
 
 from __future__ import annotations
@@ -54,6 +60,7 @@ from .agent_call import (
     AgentStopped,
     AgentPause,
     AgentQuestion,
+    AgentSession,
     question_context,
     AgentTrouble,
     Reply,
@@ -160,6 +167,27 @@ def build_graph(
                     logger.exception("mirror write failed: %s/%s %s", run_id, agent_id, description)
                     return not stop.stopped
 
+            # Story 4.1b: the same across every call of this agent.
+            session = AgentSession()
+            activity = session.activity
+
+            def tool_fields() -> dict[str, str]:
+                fields: dict[str, str] = {}
+                if activity.calls:
+                    fields["tool_calls"] = json.dumps(activity.calls)
+                if activity.problems:
+                    fields["server_problems"] = json.dumps(activity.problems)
+                return fields
+
+            def on_tools() -> None:
+                """Record a tool call or a server problem. Never after a
+                final status (compare-and-set)."""
+                fields = tool_fields()
+                if fields:
+                    write("tool activity", **fields)
+
+            activity.on_change = on_tools
+
             def stopped(input_tokens: int = 0, output_tokens: int = 0) -> dict[str, Any]:
                 """Discard the work: nothing but the status is saved."""
                 write("stopped", status="cancelled", error=stop.reason, finished_at=utc_now(), kept_text="", question="")
@@ -175,6 +203,15 @@ def build_graph(
 
                 if input_tokens or output_tokens:
                     _guarded(f"{run_id}/{agent_id} cancelled tokens", record_tokens)
+
+                def record_tools() -> None:
+                    # Tool calls ran, or may have, even though the work is
+                    # discarded: the record of them stays (Story 4.1b).
+                    if mirror.read_node(run_id, agent_id).get("status") == "cancelled":
+                        mirror.write_node(run_id, agent_id, **tool_fields())
+
+                if tool_fields():
+                    _guarded(f"{run_id}/{agent_id} tool calls", record_tools)
                 return {"statuses": {agent_id: "cancelled"}}
 
             statuses = state.get("statuses", {})
@@ -261,6 +298,7 @@ def build_graph(
                     "output_tokens": max(base["output_tokens"] + output_tokens, live.get("output_tokens", 0)),
                 }
 
+
             spent: dict[str, int] = {}
             estimated = False
             # Every pause so far: the text written in that call and the
@@ -269,8 +307,11 @@ def build_graph(
             turns: list[Turn] = []
             # All the text written so far.
             kept = ""
-            # The text written in the call that just paused, until replied to.
+            # The text written in the call that just paused, until replied to,
+            # its tool rounds, and the text of the message it paused in.
             written = ""
+            rounds: tuple = ()
+            last: str | None = None
             use_thinking = True
             fingerprints = None
             # The question it is waiting on an answer to (Story 3.8), else None.
@@ -299,8 +340,8 @@ def build_graph(
             def paused(exc: AgentPause) -> dict[str, int]:
                 """Take in a pause: its tokens, its text, and whether the
                 model can show thinking."""
-                nonlocal kept, written, use_thinking
-                written = exc.text
+                nonlocal kept, written, rounds, last, use_thinking
+                written, rounds, last = exc.text, exc.rounds, exc.last
                 kept = join_text(kept, exc.text)
                 use_thinking = use_thinking and exc.thinking_available
                 return absorb(exc.input_tokens, exc.output_tokens, exc.estimated)
@@ -323,6 +364,7 @@ def build_graph(
                         on_thinking=on_thinking,
                         continuation=turns or None,
                         thinking=use_thinking,
+                        session=session,
                     )
                 except AgentStopped as exc:
                     return stopped(**totals(exc.input_tokens, exc.output_tokens))
@@ -344,7 +386,7 @@ def build_graph(
                     # away the work so far: back to trouble, so the developer
                     # can push again. This call wrote nothing that is kept.
                     question = None
-                    written = ""
+                    written, rounds, last = "", (), None
                     trouble = (str(exc), "failure")
                     sums = absorb(exc.input_tokens, exc.output_tokens, exc.estimated)
                 except Exception as exc:  # noqa: BLE001 -- any agent error fails only this agent
@@ -371,6 +413,7 @@ def build_graph(
                         current_node="",
                         finished_at=utc_now(),
                         **({"thinking_available": False} if not outcome.thinking_available else {}),
+                        **tool_fields(),
                         # The kept text is part of the result now.
                         **({"kept_text": "", "question": "", "question_context": ""} if kept else {}),
                     ):
@@ -395,6 +438,7 @@ def build_graph(
                     "tokens_estimated": estimated,
                     "thinking": shown_thinking(),
                     "thinking_available": use_thinking,
+                    **tool_fields(),
                 }
                 saved = save_trouble(fields)
                 if saved is False:
@@ -418,7 +462,12 @@ def build_graph(
                 # The push (or answer) saved `executing`; carry on from the
                 # whole exchange so far.
                 turns.append(
-                    (written, Reply("guidance", reply) if question is None else Reply("answer", reply, question))
+                    Turn(
+                        written,
+                        Reply("guidance", reply) if question is None else Reply("answer", reply, question),
+                        rounds,
+                        last,
+                    )
                 )
 
             if write(
@@ -429,6 +478,7 @@ def build_graph(
                 tokens_estimated=estimated or None,
                 **({"kept_text": "", "question": "", "question_context": ""} if kept else {}),
                 **spent,
+                **tool_fields(),
             ):
                 return {"statuses": {agent_id: "failed"}}
             return stopped(**spent)
