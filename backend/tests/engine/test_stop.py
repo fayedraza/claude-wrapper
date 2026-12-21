@@ -383,7 +383,8 @@ def test_stopping_a_finished_agent_changes_nothing(fake_redis, claude, start, pr
 
     before = get_run(fake_redis, run_id)
     assert before.status == "completed"
-    assert stop_agent(fake_redis, run_id, "b") == stop_run(fake_redis, run_id) == before
+    after_agent, after_run = stop_agent(fake_redis, run_id, "b"), stop_run(fake_redis, run_id)
+    assert after_agent.same_as(before) and after_run.same_as(before)
 
 
 def test_a_stop_saved_as_the_reply_arrives_wins_consistently(fake_redis, claude, start, project_root, monkeypatch) -> None:

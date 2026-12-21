@@ -104,6 +104,12 @@ class SavedToolCall(_Strict):
     at: Timestamp
 
 
+class SavedUnavailableServer(_Strict):
+    server: Annotated[str, Field(max_length=500)]
+    scope: Annotated[str, Field(max_length=50)]
+    reason_kind: Literal["failed_to_start", "not_configured", "moved_scope", "stopped"]
+
+
 class SavedAgent(_Strict):
     agent_id: AgentId
     responsibility: str
@@ -138,6 +144,9 @@ class SavedAgent(_Strict):
     # files had none.
     tool_calls: Annotated[list[SavedToolCall], Field(max_length=MAX_TOOL_CALLS)] = []
     server_problems: Annotated[list[Annotated[str, Field(max_length=1000)]], Field(max_length=MAX_SERVER_PROBLEMS)] = []
+    # Also format 6 (Story 4.1c; format 6 was never released without it):
+    # the servers its last call couldn't use, as names, scopes and kinds.
+    unavailable_servers: Annotated[list[SavedUnavailableServer], Field(max_length=MAX_SERVER_PROBLEMS)] = []
 
 
 class SavedRun(_Strict):

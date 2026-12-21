@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from brain.meta_planner.models import DagBlueprint, Node, TaskType
 from brain.meta_planner.preflight import PreflightDecision
@@ -152,6 +152,31 @@ class ToolCallRecord(BaseModel):
     at: str
 
 
+class ActiveToolCall(BaseModel):
+    """An MCP tool call running now (Story 4.1c). Live only: shown while
+    the agent executes, never saved in run files."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    server: str
+    tool: str
+    can_make_changes: bool = False
+    started_at: str
+
+
+# Why a server wasn't available to an agent's current or last call.
+UnavailableReason = Literal["failed_to_start", "not_configured", "moved_scope", "stopped"]
+
+
+class UnavailableServer(BaseModel):
+    """A server an agent's current or last call couldn't use (Story 4.1c).
+    The matching text is in `server_problems`."""
+
+    server: str
+    scope: str
+    reason_kind: UnavailableReason
+
+
 class RunAgentView(BaseModel):
     agent_id: str
     responsibility: str
@@ -173,6 +198,11 @@ class RunAgentView(BaseModel):
     # problems (one that couldn't start, tools not offered), as plain text.
     tool_calls: list[ToolCallRecord] = []
     server_problems: list[str] = []
+    # The tool calls running now (Story 4.1c), while it executes; empty
+    # once it pauses or ends. Never saved in run files.
+    active_tool_calls: list[ActiveToolCall] = []
+    # The servers its current or last call couldn't use (Story 4.1c).
+    unavailable_servers: list[UnavailableServer] = []
     status: AgentStatus | None = None
     result: str | None = None
     error: str | None = None
@@ -238,4 +268,12 @@ class RunView(BaseModel):
     can_resume: bool = False
     # Why an unfinished run can't be resumed, when there is something to say.
     resume_note: str | None = None
+    # The backend's clock when this view was read (ISO 8601 UTC, Story
+    # 4.1c), so the page can time running calls by the backend's clock.
+    # Not part of what changed: compare views with `same_as`.
+    server_time: str | None = None
     agents: list[RunAgentView]
+
+    def same_as(self, other: RunView) -> bool:
+        """Equal apart from when each was read."""
+        return self.model_copy(update={"server_time": None}) == other.model_copy(update={"server_time": None})

@@ -140,7 +140,7 @@ def test_resume_keeps_finished_agents_and_runs_the_rest(
     assert agents["c"].estimated_duration_seconds == running["c"].estimated_duration_seconds
     # The old run only gains a link.
     after = get_run(fake_redis, unfinished)
-    assert after == before.model_copy(update={"resumed_by": new_id, "can_resume": False})
+    assert after.same_as(before.model_copy(update={"resumed_by": new_id, "can_resume": False}))
 
 
 def test_a_resumed_run_can_itself_be_resumed(fake_redis, project_root, fake_agent_client, start, unfinished) -> None:

@@ -24,6 +24,7 @@ import StatusChip, { STATUS_STYLES, type RowStatus } from "@/components/run/Stat
 import { cancelledOf, estimated, NONE_YET, REUSED } from "@/components/run/telemetry";
 import { formatTokenCount } from "@/lib/format";
 import type { RunAgentView } from "@/lib/runs-api";
+import { mcpLine } from "@/lib/tool-activity";
 import { CARD_HEIGHT, CARD_WIDTH, edgeId, layoutAgents, routePath, type Point } from "./layout";
 
 type AgentNode = Node<{ agent: RunAgentView }, "agent">;
@@ -46,16 +47,29 @@ function cancelledSummary(agent: RunAgentView): string | null {
   return cancelled > 0 ? `at least ${formatTokenCount(cancelled)} cancelled` : null;
 }
 
+// This canvas's React Flow id, and so the id of the keyboard help it gives
+// every card (`react-flow__node-desc-<id>`), kept when a card adds its own
+// description.
+const FLOW_ID = "run-canvas";
+const NODE_HELP_ID = `react-flow__node-desc-${FLOW_ID}`;
+
+/** The id of an agent card's MCP line. */
+function mcpLineId(agentId: string): string {
+  return `card-mcp-${agentId}`;
+}
+
 function AgentCard({ data: { agent }, selected }: NodeProps<AgentNode>) {
   const status: RowStatus = agent.status ?? "planned";
   const tokens = tokenSummary(agent);
   const cancelled = cancelledSummary(agent);
+  const mcp = mcpLine(agent);
+  const above = tokens || cancelled || mcp;
   return (
     <div
       data-testid={`card-${agent.agent_id}`}
       data-status={status}
       style={{ width: CARD_WIDTH, height: CARD_HEIGHT }}
-      className={`flex flex-col rounded-[18px] border bg-surface px-space-4 py-space-3 text-left dark:bg-surface-dark ${
+      className={`flex flex-col overflow-hidden rounded-[18px] border bg-surface px-space-4 py-space-3 text-left dark:bg-surface-dark ${
         agent.status === null
           ? "border-dashed border-[#D9D2C0] dark:border-white/25"
           : "border-[#EFE7DA] shadow-[0_2px_8px_rgba(0,0,0,.05)] dark:border-white/10"
@@ -85,7 +99,23 @@ function AgentCard({ data: { agent }, selected }: NodeProps<AgentNode>) {
           {cancelled}
         </span>
       )}
-      <span className={`${tokens || cancelled ? "mt-[4px]" : "mt-auto"} flex min-w-0 items-center justify-between gap-space-2`}>
+      {mcp && (
+        <>
+          <span
+            data-testid="card-mcp"
+            className={`${tokens || cancelled ? "" : "mt-auto"} truncate text-label text-text2 dark:text-text2-dark`}
+            title={mcp.text}
+          >
+            {mcp.text}
+          </span>
+          {/* The card's description: its servers only, which don't change
+              as calls start and end. */}
+          <span id={mcpLineId(agent.agent_id)} hidden>
+            {mcp.servers}
+          </span>
+        </>
+      )}
+      <span className={`${above ? "mt-[4px]" : "mt-auto"} flex min-w-0 items-center justify-between gap-space-2`}>
         <StatusChip status={status} />
         {agent.status === "waiting_input" && (
           <span className="text-label font-bold text-text1 dark:text-text1-dark">? Question</span>
@@ -172,7 +202,13 @@ export default function RunCanvas({ agents, selectedId, onSelect }: RunCanvasPro
         ]
           .filter(Boolean)
           .join(", "),
-        domAttributes: { "aria-pressed": agent.agent_id === selectedId, "aria-roledescription": "agent" },
+        domAttributes: {
+          "aria-pressed": agent.agent_id === selectedId,
+          "aria-roledescription": "agent",
+          // Its MCP line, read as a description after React Flow's own
+          // keyboard help: not announced as it changes.
+          ...(mcpLine(agent) ? { "aria-describedby": `${NODE_HELP_ID} ${mcpLineId(agent.agent_id)}` } : {}),
+        },
       })),
     [agents, layout, selectedId]
   );
@@ -266,6 +302,7 @@ export default function RunCanvas({ agents, selectedId, onSelect }: RunCanvasPro
         className="run-canvas overflow-hidden rounded-lg border border-[#EFE7DA] bg-bg dark:border-white/10 dark:bg-bg-dark"
       >
         <ReactFlow
+          id={FLOW_ID}
           nodes={nodes}
           edges={edges}
           nodeTypes={NODE_TYPES}

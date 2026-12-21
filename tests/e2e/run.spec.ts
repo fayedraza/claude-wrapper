@@ -1,6 +1,6 @@
 import type { Page, Route } from '@playwright/test';
 import { test, expect, log } from '../support/merged-fixtures';
-import { json, startRun, view } from '../support/live-run';
+import { activeCall, json, mcpNode, startRun, toolCall, view } from '../support/live-run';
 
 // Stories 3.1b and 3.2: Approve & Run starts the run and the page follows it
 // live. Ordinary backend calls are mocked with page.route(); the live update
@@ -145,6 +145,104 @@ test.describe('Live task list', () => {
     const refused = row(page, 'main').getByRole('list', { name: 'Tool calls refused, not run of main' });
     await expect(refused.getByRole('listitem')).toHaveCount(1);
     await expect(refused).toContainText("Invalid input, so the tool wasn't run");
+  });
+
+  test('[P0] the row says which tool is being called, live, and counts the calls', async ({ page }) => {
+    // Story 4.1c: visible without opening details; text, not colour.
+    const tools = (id: string) => row(page, id).getByTestId('agent-tools');
+    const start = '2026-12-21T10:00:00Z';
+    const github = { nodes: [mcpNode('github')] };
+    const live = await startRun(
+      page,
+      view({ main: 'executing' }, 'executing', {
+        main: { ...github, active_tool_calls: [activeCall('github', 'search_issues', start)] },
+      }),
+      { clockTime: '2026-12-21T10:00:03Z' },
+    );
+    await expect(tools('main')).toHaveText('Calling github › search_issues… 3s');
+    await page.clock.runFor(2000);
+    await expect(tools('main')).toHaveText('Calling github › search_issues… 5s');
+    // Nothing on rows with no tool activity.
+    await expect(tools('docs-worker')).toHaveCount(0);
+
+    await log.step('Two at once, the first able to make changes');
+    await live.send(
+      view({ main: 'executing' }, 'executing', {
+        main: {
+          ...github,
+          active_tool_calls: [activeCall('github', 'create_issue', start, true), activeCall('github', 'search_issues', start)],
+        },
+      }),
+    );
+    await expect(tools('main')).toHaveText('Calling github › create_issue… 5s · can make changes · +1 more');
+
+    await log.step('Ended: the count goes up; a refused call is counted apart');
+    const calls = [toolCall('github', 'create_issue', 'ok'), toolCall('github', 'search_issues', 'ok'), toolCall('github', 'nope', 'refused')];
+    await live.send(view({ main: 'executing' }, 'executing', { main: { ...github, tool_calls: calls } }));
+    await expect(tools('main')).toHaveText('2 tool calls · 1 refused');
+
+    await log.step('Paused: no "Calling…", the counts stay');
+    await live.send(
+      view({ main: 'waiting_input' }, 'executing', {
+        main: { ...github, tool_calls: calls, question: 'Which one?', active_tool_calls: [activeCall('github', 'slow', start)] },
+      }),
+    );
+    await expect(tools('main')).toHaveText('2 tool calls · 1 refused');
+
+    await log.step('Stopped mid-call: the cancelled call counts; a server problem is counted');
+    const stopped = [...calls, toolCall('github', 'slow', 'cancelled')];
+    await live.send(
+      view({ main: 'cancelled' }, 'cancelled', {
+        main: { ...github, tool_calls: stopped, server_problems: ["Couldn't start jira: its command wasn't found"] },
+      }),
+      { end: true },
+    );
+    await expect(tools('main')).toHaveText('3 tool calls (1 cancelled) · 1 refused · 1 server problem');
+    await expect(tools('main')).not.toContainText('Calling');
+    // Never inputs or results on the row.
+    await expect(row(page, 'main')).not.toContainText('found: login');
+  });
+
+  test('[P1] the row counts errors and cancelled calls, flags any change-making call, and times by the backend clock', async ({ page }) => {
+    const tools = (id: string) => row(page, id).getByTestId('agent-tools');
+    const github = { nodes: [mcpNode('github')] };
+    // The browser's clock is 7 s behind the backend's: the timer follows the backend.
+    const live = await startRun(
+      page,
+      view({ main: 'executing' }, 'executing', {
+        main: {
+          ...github,
+          active_tool_calls: [
+            activeCall('github', 'search_issues', '2026-12-21T10:00:00Z'),
+            activeCall('github', 'create_issue', '2026-12-21T10:00:05Z', true),
+          ],
+        },
+      }),
+      { clockTime: '2026-12-21T10:00:03Z' },
+    );
+    await live.send({
+      ...view({ main: 'executing' }, 'executing', {
+        main: {
+          ...github,
+          active_tool_calls: [
+            activeCall('github', 'search_issues', '2026-12-21T10:00:00Z'),
+            activeCall('github', 'create_issue', '2026-12-21T10:00:05Z', true),
+          ],
+          tool_calls: [
+            toolCall('github', 'a', 'ok'),
+            toolCall('github', 'b', 'error'),
+            toolCall('github', 'c', 'error'),
+            toolCall('github', 'd', 'cancelled'),
+          ],
+        },
+      }),
+      server_time: '2026-12-21T10:00:10Z',
+    });
+    await expect(tools('main')).toHaveText(
+      'Calling github › search_issues… 10s · can make changes · +1 more · 4 tool calls (2 errors, 1 cancelled)',
+    );
+    await page.clock.runFor(2000);
+    await expect(tools('main')).toContainText('search_issues… 12s');
   });
 
   test('[P0] the question badge shows only on an agent waiting for an answer', async ({ page }) => {

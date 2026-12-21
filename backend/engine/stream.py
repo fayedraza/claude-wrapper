@@ -105,7 +105,7 @@ async def stream_run(subscription: RunSubscription) -> AsyncIterator[str]:
                 continue
             latest = await in_thread(subscription.read)
             last_read = time.monotonic()
-            if latest != run:
+            if not latest.same_as(run):
                 run = latest
                 yield _event("run", run.model_dump_json())
             else:

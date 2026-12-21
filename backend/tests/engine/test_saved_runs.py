@@ -372,7 +372,7 @@ def test_a_saved_run_opens_and_resumes_with_an_empty_redis(api, fake_redis, fake
 
     opened = api.get(f"/api/runs/{A}").json()
     assert opened["can_resume"] is True
-    expected = original.model_dump(mode="json", exclude={"plan_id", "model_source", "project_root"})
+    expected = original.model_dump(mode="json", exclude={"plan_id", "model_source", "project_root", "server_time"})
     assert {k: v for k, v in opened.items() if k in expected} == expected
     # Story 1.5a: it belongs to the project it was found in.
     assert opened["project_root"] == str(project_root)

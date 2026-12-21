@@ -92,6 +92,12 @@ _EMPTY_SCHEMA: dict[str, Any] = {"type": "object", "properties": {}}
 
 ServerKey = tuple[str, str]  # (name, scope)
 
+# Why a server isn't available to an agent's call (Story 4.1c).
+FAILED_TO_START = "failed_to_start"
+NOT_CONFIGURED = "not_configured"
+MOVED_SCOPE = "moved_scope"
+STOPPED = "stopped"
+
 
 def _now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
@@ -168,15 +174,24 @@ class Route:
 @dataclass
 class ToolActivity:
     """One agent's tool use across all its calls, pushes and answers: the
-    calls made, server problems, and what it was offered (fixed on its first
-    call). `count` is the calls actually run. `on_change` is called after
-    every change, on the agent's thread."""
+    calls made, the calls running now, server problems, the servers not
+    available to its current or last call, and what it was offered (fixed
+    on its first call). `count` is the calls actually run. `on_change` is
+    called after every change, on the agent's thread, with what changed:
+    `CHANGE_ACTIVE` when only the running calls did (a call starting),
+    `CHANGE_RECORD` otherwise."""
 
     cap: int = MAX_TOOL_CALLS
     count: int = 0
     calls: list[dict[str, Any]] = field(default_factory=list)
+    # The calls running now (Story 4.1c): server, tool, can_make_changes,
+    # started_at. Live only: shown while they run, never saved.
+    active: list[dict[str, Any]] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
-    on_change: Callable[[], None] | None = None
+    # The servers its current or last call couldn't use (Story 4.1c):
+    # {server, scope, reason_kind}, reset as each call starts.
+    unavailable: list[dict[str, str]] = field(default_factory=list)
+    on_change: Callable[[str], None] | None = None
     offered: list[dict[str, Any]] | None = None
     routes: dict[str, Route] = field(default_factory=dict)
     # Tool result characters sent to Claude so far.
@@ -186,10 +201,10 @@ class ToolActivity:
     def limit_reached(self) -> bool:
         return self.count >= self.cap
 
-    def _changed(self) -> None:
+    def _changed(self, what: str = "record") -> None:
         if self.on_change is not None:
             try:
-                self.on_change()
+                self.on_change(what)
             except Exception:  # noqa: BLE001 -- recording must never fail the agent
                 logger.exception("recording tool activity failed")
 
@@ -199,7 +214,48 @@ class ToolActivity:
             self.problems.append(text)
             self._changed()
 
-    def record(self, call: dict[str, Any]) -> None:
+    def new_call(self) -> None:
+        """A Claude call starts: no server is unavailable to it yet."""
+        if self.unavailable:
+            self.unavailable = []
+            self._changed()
+
+    def add_unavailable(self, server: str, scope: str, reason_kind: str, problem: str) -> None:
+        """A server this call can't use, and the problem as text."""
+        entry = {"server": _short_name(server), "scope": scope, "reason_kind": reason_kind}
+        changed = False
+        if entry not in self.unavailable:
+            self.unavailable.append(entry)
+            changed = True
+        text = _cap(problem, MAX_PROBLEM_CHARS)
+        if text not in self.problems:
+            self.problems.append(text)
+            changed = True
+        if changed:
+            self._changed()
+
+    def start(self, call: dict[str, Any]) -> None:
+        """A call to a server starts."""
+        self.active.append(call)
+        self._changed("active")
+
+    def _drop(self, active: dict[str, Any] | None) -> bool:
+        for i, running in enumerate(self.active):
+            if running is active:
+                del self.active[i]
+                return True
+        return False
+
+    def end(self, active: dict[str, Any]) -> None:
+        """A started call ends without a record (one is normally written
+        with `record`, which ends it too)."""
+        if self._drop(active):
+            self._changed()
+
+    def record(self, call: dict[str, Any], ending: dict[str, Any] | None = None) -> None:
+        """Record a finished call, ending its running entry in the same
+        change."""
+        self._drop(ending)
         self.calls.append(call)
         self._changed()
 
@@ -343,22 +399,25 @@ class ToolBox:
                         f"{summary.name} is now configured in the {other.scope} scope, not the {summary.scope} "
                         "scope it was approved in, so it wasn't started"
                     )
+                    kind = MOVED_SCOPE
                 else:
                     problem = f"{summary.name} is no longer in your configuration, so it wasn't started"
-                self._unavailable(key, problem)
+                    kind = NOT_CONFIGURED
+                self._unavailable(key, problem, kind)
                 continue
             record = without_starting(config)
             if record is not None:
-                self._unavailable(key, f"{summary.name} wasn't started: {record.reason}")
+                self._unavailable(key, f"{summary.name} wasn't started: {record.reason}", FAILED_TO_START)
                 continue
             wanted.append(config)
         return wanted
 
-    def _unavailable(self, key: ServerKey, problem: str) -> None:
+    def _unavailable(self, key: ServerKey, problem: str, reason_kind: str) -> None:
         self.unavailable[key] = problem
-        self.activity.add_problem(problem)
+        self.activity.add_unavailable(key[0], key[1], reason_kind, problem)
 
     async def _open(self) -> None:
+        self.activity.new_call()
         configs = self._resolve()
         await asyncio.gather(*(self._start(config) for config in configs))
         if self.activity.offered is None:
@@ -371,7 +430,7 @@ class ToolBox:
             return
         del self._running[key]
         reason = failure_reason(exc, config, CALL_TIMEOUT_SECONDS) if exc is not None else CONNECTION_LOST
-        self._unavailable(key, f"{config.name} stopped: {reason}")
+        self._unavailable(key, f"{config.name} stopped: {reason}", STOPPED)
 
     async def _start(self, config: ServerConfig) -> None:
         loop = asyncio.get_running_loop()
@@ -406,18 +465,18 @@ class ToolBox:
         except asyncio.CancelledError:
             if ready.cancelled() and not task.cancelled():
                 # The server went away before it was ready; not a stop.
-                self._unavailable(key, f"Couldn't start {config.name}: it stopped while starting")
+                self._unavailable(key, f"Couldn't start {config.name}: it stopped while starting", FAILED_TO_START)
                 done.set()
                 return
             raise
         except BaseException as exc:  # noqa: BLE001 -- a failed start is reported on the agent
             reason = failure_reason(exc, config, start_timeout)
-            self._unavailable(key, f"Couldn't start {config.name}: {reason}")
+            self._unavailable(key, f"Couldn't start {config.name}: {reason}", FAILED_TO_START)
             done.set()
             return
         if task.done():
             # It stopped between being ready and now.
-            self._unavailable(key, f"{config.name} stopped right after starting")
+            self._unavailable(key, f"{config.name} stopped right after starting", FAILED_TO_START)
             return
         self._running[key] = running
 
@@ -535,7 +594,9 @@ class ToolBox:
             plans.append((use, route, refusal))
         return list(await asyncio.gather(*(self._one(use, route, refusal) for use, route, refusal in plans)))
 
-    def _record(self, use: ToolUse, route: Route | None, secrets, outcome: str, result: str, started, at) -> None:
+    def _record(
+        self, use: ToolUse, route: Route | None, secrets, outcome: str, result: str, started, at, active=None
+    ) -> None:
         self.activity.record(
             {
                 "server": _short_name(route.server) if route is not None else "",
@@ -546,7 +607,8 @@ class ToolBox:
                 "result_summary": summarize(result, secrets),
                 "duration_seconds": round(time.monotonic() - started, 3),
                 "at": at,
-            }
+            },
+            ending=active,
         )
 
     def _fit(self, text: str) -> str:
@@ -571,6 +633,7 @@ class ToolBox:
         started = time.monotonic()
         running = self._running.get(route.key) if route is not None else None
         secrets = running.config.secrets if running is not None else ()
+        active: dict[str, Any] | None = None
         if refusal is not None:
             text, is_error, outcome = refusal, True, "refused"
         elif running is None:
@@ -581,14 +644,32 @@ class ToolBox:
             is_error, outcome = True, "error"
         else:
             assert route is not None
+            # Shown live while it runs (Story 4.1c).
+            active = {
+                "server": _short_name(route.server),
+                "tool": _short_name(route.tool),
+                "can_make_changes": route.can_make_changes,
+                "started_at": at,
+            }
+            self.activity.start(active)
             try:
                 text, is_error = await self._call(running, route, use.input)
             except asyncio.CancelledError:
-                self._record(use, route, secrets, "cancelled", CANCELLED_NOTE, started, at)
+                try:
+                    self._record(use, route, secrets, "cancelled", CANCELLED_NOTE, started, at, active)
+                finally:
+                    self.activity.end(active)
+                raise
+            except BaseException:
+                self.activity.end(active)
                 raise
             outcome = "error" if is_error else "ok"
-        text = self._fit(scrub.scrub_known(scrub.scrub(text, secrets)))
-        self._record(use, route, secrets, outcome, text, started, at)
+        try:
+            text = self._fit(scrub.scrub_known(scrub.scrub(text, secrets)))
+            self._record(use, route, secrets, outcome, text, started, at, active)
+        finally:
+            if active is not None:
+                self.activity.end(active)
         return {
             "type": "tool_result",
             "tool_use_id": use.id,

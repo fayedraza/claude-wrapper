@@ -19,6 +19,9 @@ export function useRun(runId: string) {
   const [reconnecting, setReconnecting] = useState(false);
   // Bumped by "Try again" to reconnect after an error.
   const [connectAttempt, setConnectAttempt] = useState(0);
+  // The backend's clock minus this browser's, in ms, as of the last update
+  // (Story 4.1c): add it to Date.now() to time by the backend's clock.
+  const [clockOffset, setClockOffset] = useState(0);
 
   useEffect(() => {
     let connection: AbortController | null = null;
@@ -42,6 +45,8 @@ export function useRun(runId: string) {
             done = TERMINAL_STATUSES.has(next.status);
             failures = 0;
             setRun(next);
+            const serverTime = next.server_time ? Date.parse(next.server_time) : NaN;
+            setClockOffset(Number.isNaN(serverTime) ? 0 : serverTime - Date.now());
             setError(null);
             setReconnecting(false);
           },
@@ -99,5 +104,5 @@ export function useRun(runId: string) {
 
   const reload = useCallback(() => setConnectAttempt((n) => n + 1), []);
 
-  return { run, error, missing, reconnecting, retry, reload };
+  return { run, error, missing, reconnecting, retry, reload, clockOffset };
 }

@@ -1,6 +1,6 @@
 import type { Page, Route } from '@playwright/test';
 import { test, expect, log } from '../support/merged-fixtures';
-import { json, startRun, view } from '../support/live-run';
+import { activeCall, json, mcpNode, startRun, toolCall, view } from '../support/live-run';
 import { CARD_HEIGHT, CARD_WIDTH, edgeId, layoutAgents } from '../../frontend/components/canvas/layout';
 
 // Story 3.3: the run as a map of its agents, live, next to the list.
@@ -106,6 +106,92 @@ test.describe('Run canvas', () => {
     await expect(page.getByTestId('run-agent-api-worker')).toHaveAttribute('data-status', 'executing');
     await expect(canvas(page)).toHaveCount(0);
     expect((await live.state()).opens).toBe(opens);
+  });
+
+  test('[P0] a card names the MCP servers its agent uses, and the one it is calling', async ({ page }) => {
+    // Story 4.1c: one truncated line, labelled existing in text.
+    const servers = { nodes: [mcpNode('github'), mcpNode('db')] };
+    const live = await startRun(page, view({ main: 'executing' }, 'executing', { ...typed, main: { ...typed.main, ...servers } }));
+    await openCanvas(page);
+    const mcp = card(page, 'main').getByTestId('card-mcp');
+    await expect(mcp).toHaveText('MCP: github (existing), db (existing)');
+    await expect(mcp).toHaveAttribute('title', 'MCP: github (existing), db (existing)');
+    // Read with the card, after React Flow's keyboard help.
+    await expect(node(page, 'main')).toHaveAccessibleDescription(/MCP: github \(existing\), db \(existing\)$/);
+    // A plain agent has no MCP line.
+    await expect(card(page, 'api-worker').getByTestId('card-mcp')).toHaveCount(0);
+    const before = await card(page, 'main').boundingBox();
+
+    await log.step('While a call runs, the card says so; its size stays');
+    await live.send(
+      view({ main: 'executing' }, 'executing', {
+        ...typed,
+        main: { ...typed.main, ...servers, active_tool_calls: [activeCall('github', 'search_issues', '2026-12-21T10:00:00Z')] },
+      }),
+    );
+    await expect(mcp).toHaveText('MCP: github (existing), db (existing) · calling github › search_issues');
+    // The description stays the server list only.
+    await expect(node(page, 'main')).toHaveAccessibleDescription(/MCP: github \(existing\), db \(existing\)$/);
+    expect(await card(page, 'main').boundingBox()).toEqual(before);
+
+    await log.step('A server that failed to start is left out; a finished run keeps the line');
+    await live.send(
+      view({ main: 'completed' }, 'executing', {
+        ...typed,
+        main: {
+          ...typed.main,
+          ...servers,
+          tool_calls: [toolCall('github', 'search_issues', 'ok')],
+          server_problems: ["Couldn't start db: its command wasn't found"],
+          unavailable_servers: [{ server: 'db', scope: 'user', reason_kind: 'failed_to_start' }],
+          active_tool_calls: [activeCall('github', 'slow', '2026-12-21T10:00:00Z')],
+        },
+      }),
+    );
+    await expect(mcp).toHaveText('MCP: github (existing)');
+    expect(await card(page, 'main').boundingBox()).toEqual(before);
+  });
+
+  test('[P1] a server a call could not use is left off the card, whatever the reason', async ({ page }) => {
+    // `git` shares a start with `github`; only the one named is left off.
+    const servers = { nodes: [mcpNode('git'), mcpNode('github')] };
+    const live = await startRun(page, view({ main: 'executing' }, 'executing', { main: servers }));
+    await openCanvas(page);
+    const mcp = card(page, 'main').getByTestId('card-mcp');
+    await expect(mcp).toHaveText('MCP: git (existing), github (existing)');
+    for (const reason_kind of ['failed_to_start', 'not_configured', 'moved_scope', 'stopped']) {
+      await live.send(
+        view({ main: 'executing' }, 'executing', {
+          main: { ...servers, unavailable_servers: [{ server: 'git', scope: 'user', reason_kind }] },
+        }),
+      );
+      await expect(mcp).toHaveText('MCP: github (existing)');
+      await live.send(view({ main: 'executing' }, 'executing', { main: servers }));
+      await expect(mcp).toHaveText('MCP: git (existing), github (existing)');
+    }
+  });
+
+  test('[P1] a card with tokens, cancelled tokens and an MCP line keeps its size and its status', async ({ page }) => {
+    await startRun(
+      page,
+      view({ main: 'completed' }, 'executing', {
+        main: { nodes: [mcpNode('github')], cancelled_input_tokens: 500, cancelled_output_tokens: 20 },
+      }),
+    );
+    await openCanvas(page);
+    const main = card(page, 'main');
+    await expect(main.getByText(/cancelled$/).first()).toBeVisible();
+    await expect(main.getByTestId('card-mcp')).toHaveText('MCP: github (existing)');
+    // Its own size, before the canvas zoom.
+    expect(await main.evaluate((el) => [(el as HTMLElement).offsetWidth, (el as HTMLElement).offsetHeight])).toEqual([
+      CARD_WIDTH,
+      CARD_HEIGHT,
+    ]);
+    // The status chip still sits inside the card.
+    const box = (await main.boundingBox())!;
+    const chip = (await main.getByText('completed', { exact: true }).boundingBox())!;
+    expect(chip.y + chip.height).toBeLessThanOrEqual(box.y + box.height);
+    expect(chip.y).toBeGreaterThanOrEqual(box.y);
   });
 
   test('[P0] an agent can be selected, read and stopped by keyboard', async ({ page }) => {

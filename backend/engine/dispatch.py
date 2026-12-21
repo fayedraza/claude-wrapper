@@ -172,25 +172,53 @@ def build_graph(
             activity = session.activity
 
             def tool_fields() -> dict[str, str]:
+                """The tool record: calls made, server problems, and the
+                servers the current or last call couldn't use. No side
+                effects."""
                 fields: dict[str, str] = {}
                 if activity.calls:
                     fields["tool_calls"] = json.dumps(activity.calls)
                 if activity.problems:
                     fields["server_problems"] = json.dumps(activity.problems)
+                    # Every unavailable server is also a problem, so once
+                    # any was written this keeps it current, even when empty.
+                    fields["unavailable_servers"] = json.dumps(activity.unavailable)
                 return fields
 
-            def on_tools() -> None:
-                """Record a tool call or a server problem. Never after a
-                final status (compare-and-set)."""
-                fields = tool_fields()
-                if fields:
-                    write("tool activity", **fields)
+            def active_field() -> dict[str, str]:
+                """The calls running now (Story 4.1c)."""
+                return {"active_tool_calls": json.dumps(activity.active)}
+
+            def clear_active() -> dict[str, str]:
+                """No call shown as running: written as the agent starts,
+                pauses or ends. Only the written field is cleared; the
+                agent's own list empties as its calls end."""
+                return {"active_tool_calls": "[]"}
+
+            def on_tools(what: str) -> None:
+                """Write a tool call starting (only the running list) or
+                ending, or a server problem (the record, the running list
+                and the problems). Never after a final status
+                (compare-and-set)."""
+                if what == "active":
+                    write("tool call started", **active_field())
+                else:
+                    write("tool activity", **tool_fields(), **active_field())
 
             activity.on_change = on_tools
 
             def stopped(input_tokens: int = 0, output_tokens: int = 0) -> dict[str, Any]:
                 """Discard the work: nothing but the status is saved."""
-                write("stopped", status="cancelled", error=stop.reason, finished_at=utc_now(), kept_text="", question="")
+                fields = {**tool_fields(), **clear_active()}
+                write(
+                    "stopped",
+                    status="cancelled",
+                    error=stop.reason,
+                    finished_at=utc_now(),
+                    kept_text="",
+                    question="",
+                    **clear_active(),
+                )
 
                 def record_tokens() -> None:
                     if mirror.read_node(run_id, agent_id).get("status") == "cancelled":
@@ -206,12 +234,12 @@ def build_graph(
 
                 def record_tools() -> None:
                     # Tool calls ran, or may have, even though the work is
-                    # discarded: the record of them stays (Story 4.1b).
+                    # discarded: the record of them stays (Story 4.1b), and
+                    # none is shown as running (4.1c).
                     if mirror.read_node(run_id, agent_id).get("status") == "cancelled":
-                        mirror.write_node(run_id, agent_id, **tool_fields())
+                        mirror.write_node(run_id, agent_id, **fields)
 
-                if tool_fields():
-                    _guarded(f"{run_id}/{agent_id} tool calls", record_tools)
+                _guarded(f"{run_id}/{agent_id} tool calls", record_tools)
                 return {"statuses": {agent_id: "cancelled"}}
 
             statuses = state.get("statuses", {})
@@ -223,7 +251,8 @@ def build_graph(
                 write("cancelled", status="cancelled", error=CANCELLED_MESSAGE, finished_at=utc_now())
                 return {"statuses": {agent_id: "cancelled"}}
 
-            if not write("executing", status="executing", started_at=utc_now()):
+            # A call left running by a crash never shows as live (4.1c).
+            if not write("executing", status="executing", started_at=utc_now(), **clear_active()):
                 return stopped()
             results = state.get("results", {})
             # The context nodes it reports entering, in order (Story 3.4).
@@ -414,6 +443,7 @@ def build_graph(
                         finished_at=utc_now(),
                         **({"thinking_available": False} if not outcome.thinking_available else {}),
                         **tool_fields(),
+                        **clear_active(),
                         # The kept text is part of the result now.
                         **({"kept_text": "", "question": "", "question_context": ""} if kept else {}),
                     ):
@@ -439,6 +469,7 @@ def build_graph(
                     "thinking": shown_thinking(),
                     "thinking_available": use_thinking,
                     **tool_fields(),
+                    **clear_active(),
                 }
                 saved = save_trouble(fields)
                 if saved is False:
@@ -479,6 +510,7 @@ def build_graph(
                 **({"kept_text": "", "question": "", "question_context": ""} if kept else {}),
                 **spent,
                 **tool_fields(),
+                **clear_active(),
             ):
                 return {"statuses": {agent_id: "failed"}}
             return stopped(**spent)

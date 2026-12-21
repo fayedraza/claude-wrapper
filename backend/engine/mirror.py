@@ -13,8 +13,11 @@ reads only these (never checkpoint blobs):
   the text it had written so far (`kept_text`, never shown as a result), and
   its newest thinking; for a question (Story 3.8), the question, with the
   same kept text and thinking. `tool_calls` and `server_problems` (JSON,
-  Story 4.1b) hold its MCP tool calls and server problems. Absent until the agent is first touched
-  ("planned").
+  Story 4.1b) hold its MCP tool calls and server problems;
+  `unavailable_servers` (JSON, Story 4.1c) the servers its current or last
+  call couldn't use, and `active_tool_calls` the calls running now, read
+  only while it executes and never kept or saved. Absent until the agent is
+  first touched ("planned").
   `pauses` (JSON) holds each wait on the developer as `[start, end]`: a
   write that enters a pause status opens one, and a write that leaves it or
   finishes the agent closes it, in the same transaction.
@@ -33,12 +36,21 @@ from datetime import UTC, datetime
 from typing import Any
 
 import redis
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from brain.meta_planner.models import AgentSpec, DagBlueprint
 
 from .errors import RunCorruptError, RunNotFoundError
-from .models import PAUSE_STATUSES, TERMINAL_STATUSES, RunAgentView, RunSummary, RunView
+from .models import (
+    PAUSE_STATUSES,
+    TERMINAL_STATUSES,
+    ActiveToolCall,
+    RunAgentView,
+    RunSummary,
+    RunView,
+    ToolCallRecord,
+    UnavailableServer,
+)
 from .store import redis_call
 
 logger = logging.getLogger(__name__)
@@ -89,6 +101,9 @@ def _tools_json(agent: RunAgentView) -> dict[str, str | None]:
     return {
         "tool_calls": json.dumps([c.model_dump() for c in agent.tool_calls]) if agent.tool_calls else None,
         "server_problems": json.dumps(agent.server_problems) if agent.server_problems else None,
+        "unavailable_servers": json.dumps([u.model_dump() for u in agent.unavailable_servers])
+        if agent.unavailable_servers
+        else None,
     }
 
 
@@ -118,6 +133,25 @@ _RUN_AGENT_FIELDS = {
     "estimated_tokens",
     "estimated_duration_seconds",
 }
+
+
+_TOOL_CALLS = TypeAdapter(list[ToolCallRecord])
+_PROBLEMS = TypeAdapter(list[str])
+_UNAVAILABLE = TypeAdapter(list[UnavailableServer])
+_ACTIVE = TypeAdapter(list[ActiveToolCall])
+
+
+def _json_list(node: dict[str, str], name: str, adapter: TypeAdapter, run_id: str, agent_id: str) -> list:
+    """A tool-activity list from a node hash; unreadable data is shown as
+    none (and logged), so the rest of the run still loads."""
+    raw = node.get(name)
+    if not raw:
+        return []
+    try:
+        return adapter.validate_python(json.loads(raw))
+    except (ValueError, ValidationError) as exc:
+        logger.warning("unreadable %s for %s/%s, shown as none: %s", name, run_id, agent_id, exc)
+        return []
 
 
 def _encode(fields: dict[str, Any]) -> dict[str, str]:
@@ -341,6 +375,8 @@ class Mirror:
                                 data["file_fingerprints"] = json.dumps(data["file_fingerprints"])
                             data["entered_nodes"] = _entered_json(agent)
                             data.update(_tools_json(agent))
+                            # Live only: an imported run has no call running.
+                            data.pop("active_tool_calls", None)
                             data["pauses"] = json.dumps(data["pauses"]) if data["pauses"] else None
                             data["tokens_estimated"] = data["tokens_estimated"] or None
                             pipe.hset(node_key(run.run_id, agent.agent_id), mapping=_encode(data))
@@ -531,8 +567,13 @@ class Mirror:
                     flight_path=agent.get("flight_path", []),
                     current_node=(node.get("current_node") or None) if node.get("status") != "completed" else None,
                     entered_nodes=json.loads(node["entered_nodes"]) if "entered_nodes" in node else [],
-                    tool_calls=json.loads(node["tool_calls"]) if "tool_calls" in node else [],
-                    server_problems=json.loads(node["server_problems"]) if "server_problems" in node else [],
+                    tool_calls=_json_list(node, "tool_calls", _TOOL_CALLS, run_id, agent["agent_id"]),
+                    server_problems=_json_list(node, "server_problems", _PROBLEMS, run_id, agent["agent_id"]),
+                    unavailable_servers=_json_list(node, "unavailable_servers", _UNAVAILABLE, run_id, agent["agent_id"]),
+                    # Only while it executes: a list left by a crash never shows.
+                    active_tool_calls=_json_list(node, "active_tool_calls", _ACTIVE, run_id, agent["agent_id"])
+                    if node.get("status") == "executing"
+                    else [],
                     status=node.get("status"),
                     result=node.get("result"),
                     error=node.get("error"),
@@ -579,6 +620,7 @@ class Mirror:
                 resumed_by=run.get("resumed_by"),
                 can_resume=unfinished and has_plan and not continued,
                 resume_note=PLAN_GONE_MESSAGE if unfinished and not has_plan and not continued else None,
+                server_time=utc_now(),
                 agents=views,
             )
         except (ValueError, KeyError, TypeError, ValidationError) as exc:
