@@ -107,6 +107,8 @@ class RunSummary(BaseModel):
     saved_in: str | None = None
     # Why it can't be read, when known.
     problem: str | None = None
+    # The project folder it ran in (Story 1.5a); None for older runs.
+    project_root: str | None = None
 
 
 class RunList(BaseModel):
@@ -197,6 +199,8 @@ class RunView(BaseModel):
     # The project's Git commit when the run started; None if unknown.
     git_commit: str | None = None
     git_dirty: bool | None = None
+    # The project folder it runs in (Story 1.5a); None for runs from before.
+    project_root: str | None = None
     # Links between a run and the one that continues it (Story 3.10).
     resumed_from: str | None = None
     resumed_by: str | None = None

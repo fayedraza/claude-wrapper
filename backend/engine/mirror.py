@@ -217,6 +217,7 @@ class Mirror:
         source: RunView | None = None,
         kept: Iterable[RunAgentView] = (),
         git: tuple[str | None, bool | None] = (None, None),
+        project_root: str | None = None,
     ) -> str:
         """`blueprint` is what runs; `plan` is the full plan it came from,
         kept so the run can be resumed. With a `source`, the run continues
@@ -252,6 +253,7 @@ class Mirror:
                 "resumed_from": source.run_id if source else None,
                 "git_commit": git[0],
                 "git_dirty": git[1],
+                "project_root": project_root,
             }
         )
         if source is None:
@@ -303,7 +305,7 @@ class Mirror:
         ]
         fields = run.model_dump(
             include={"plan_id", "intent", "model", "status", "error", "created_at", "finished_at", "resumed_from",
-                     "resumed_by", "git_commit", "git_dirty"}
+                     "resumed_by", "git_commit", "git_dirty", "project_root"}
         )
         with redis_call():
             with self._client.pipeline() as pipe:
@@ -350,9 +352,14 @@ class Mirror:
             raw = self._client.hget(run_key(run_id), "plan")
         return None if raw is None else DagBlueprint.model_validate_json(raw)
 
+    def read_project(self, run_id: str) -> str | None:
+        """The project folder the run ran in; None for runs from before Story 1.5a."""
+        with redis_call():
+            return self._client.hget(run_key(run_id), "project_root") or None
+
     def list_runs(self) -> list[RunSummary]:
         """Every stored run, newest first, unreadable ones last."""
-        fields = ("intent", "status", "created_at", "agents", "resumed_from", "resumed_by")
+        fields = ("intent", "status", "created_at", "agents", "resumed_from", "resumed_by", "project_root")
         with redis_call():
             keys = [k for k in self._client.scan_iter(match="run:*", count=200) if self._client.type(k) == "hash"]
             pipe = self._client.pipeline(transaction=False)
@@ -362,7 +369,9 @@ class Mirror:
         runs = [self._summary(key.removeprefix("run:"), *row) for key, row in zip(keys, rows, strict=True)]
         return sorted(runs, key=lambda r: r.created_at or "", reverse=True)
 
-    def _summary(self, run_id: str, intent, status, created_at, agents, resumed_from, resumed_by) -> RunSummary:
+    def _summary(
+        self, run_id: str, intent, status, created_at, agents, resumed_from, resumed_by, project_root
+    ) -> RunSummary:
         try:
             agent_ids = [a["agent_id"] for a in json.loads(agents)]
             with redis_call():
@@ -379,10 +388,11 @@ class Mirror:
                 completed_count=statuses.count("completed"),
                 resumed_from=resumed_from,
                 resumed_by=resumed_by,
+                project_root=project_root or None,
             )
         except (ValueError, KeyError, TypeError, ValidationError):
             logger.warning("run %s has unreadable data", run_id)
-            return RunSummary(run_id=run_id, readable=False)
+            return RunSummary(run_id=run_id, readable=False, project_root=project_root or None)
 
     def write_run(self, run_id: str, **fields: Any) -> None:
         self._write(run_id, run_key(run_id), fields)
@@ -551,6 +561,7 @@ class Mirror:
                 error=run.get("error"),
                 git_commit=run.get("git_commit"),
                 git_dirty=run["git_dirty"] == "True" if "git_dirty" in run else None,
+                project_root=run.get("project_root") or None,
                 resumed_from=run.get("resumed_from"),
                 resumed_by=run.get("resumed_by"),
                 can_resume=unfinished and has_plan and not continued,

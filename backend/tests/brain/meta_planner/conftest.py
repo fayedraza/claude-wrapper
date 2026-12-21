@@ -49,8 +49,11 @@ def project_root(tmp_path: Path) -> Path:
 def claude_dir(tmp_path: Path) -> Path:
     """An empty `.claude/` directory under the same project root, for the
     gateway-level tests that override `get_claude_dir`."""
+    from tests.conftest import choose_project
+
     d = tmp_path / ".claude"
     d.mkdir()
+    choose_project(tmp_path)
     return d
 
 

@@ -20,7 +20,14 @@ from engine.mirror import Mirror
 from engine.runs import get_run, list_all_runs
 from engine.saved_runs import import_if_missing, list_saved, preview_save, save_run
 from engine.secret_scan import SecretScanner
-from gateway.main import app, get_agent_client, get_checkpointer, get_claude_dir, get_redis, get_run_launcher
+from gateway.main import (
+    app,
+    get_agent_client,
+    get_checkpointer,
+    get_claude_dir,
+    get_redis,
+    get_run_launcher,
+)
 from tests.conftest import FakeRedis
 
 from .conftest import agent, agent_client_factory, agent_id_of, blueprint, node
@@ -41,7 +48,7 @@ def _provision(
     ).model_copy(update={"intent": intent})
     plan.agents[0].task_type = "build"
     mirror = Mirror(redis_client)
-    mirror.provision_run(run_id, "p", plan, "claude-x", "/Users/me/.claude/settings.json", plan=plan, git=("f" * 40, True))
+    mirror.provision_run(run_id, "p", plan, "claude-x", "/Users/me/.claude/settings.json", plan=plan, git=("f" * 40, True), project_root=str(project_root.resolve()))
     mirror.write_run(run_id, created_at="2026-12-15T12:00:00Z")
     from engine.agent_call import fingerprint
 
@@ -365,8 +372,10 @@ def test_a_saved_run_opens_and_resumes_with_an_empty_redis(api, fake_redis, fake
 
     opened = api.get(f"/api/runs/{A}").json()
     assert opened["can_resume"] is True
-    expected = original.model_dump(mode="json", exclude={"plan_id", "model_source"})
+    expected = original.model_dump(mode="json", exclude={"plan_id", "model_source", "project_root"})
     assert {k: v for k, v in opened.items() if k in expected} == expected
+    # Story 1.5a: it belongs to the project it was found in.
+    assert opened["project_root"] == str(project_root)
 
     plan = api.post(f"/api/runs/{A}/resume", json={}).json()
     # Approval is asked for again, only for the agent that will run.

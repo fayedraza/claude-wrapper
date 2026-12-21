@@ -22,6 +22,9 @@ the Redis mirror), and resolves the user's configured Claude model per
 request for every Claude call. WebSocket/SSE streaming is built in later
 stories -- see
 `_bmad-output/planning-artifacts/architecture/architecture-claude-wrapper-2026-08-30/ARCHITECTURE-SPINE.md`.
+Story 1.5a adds `/api/projects/*`: the developer chooses which project
+folder every feature works on. It is resolved per request, never falls back
+to the app's own repo, and a run keeps the project it started in.
 """
 
 import logging
@@ -40,7 +43,11 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from pydantic import BaseModel, Field, field_validator
 
-from brain.claude_model import ResolvedModel, model_rejection_message, resolve_model_with_source
+from brain.claude_model import (
+    ResolvedModel,
+    model_rejection_message,
+    resolve_model_with_source,
+)
 from brain.meta_planner.decompose import (
     MetaPlannerLLMError,
     MetaPlannerValidationError,
@@ -73,7 +80,19 @@ from brain.settings_router.models import (
 from brain.settings_router.router import SettingsPathError, classify_request
 from brain.settings_router.summary import get_current_configuration
 from engine.agent_call import AgentClientFactory
-from engine.errors import AgentNotInTroubleError, AgentNotWaitingError, PlanNotFoundError, RunCorruptError, RunNotFoundError, RunNotResumableError, RunNotSaveableError, SaveFailedError, StoreUnavailableError
+from engine.errors import (
+    AgentNotInTroubleError,
+    AgentNotWaitingError,
+    PlanNotFoundError,
+    RunCorruptError,
+    RunNotFoundError,
+    RunNotResumableError,
+    RunNotSaveableError,
+    SaveFailedError,
+    StoreUnavailableError,
+)
+from engine.git_state import current_branch
+from engine.mirror import CHECKPOINT_TTL_SECONDS, Mirror
 from engine.models import (
     PlannedBlueprint,
     ResumePreview,
@@ -86,16 +105,26 @@ from engine.models import (
     StartRunRequest,
     StartRunResponse,
 )
-from engine.plan_store import load_plan, load_resume_note, save_plan
+from engine.plan_store import load_plan, load_plan_project, load_resume_note, save_plan
 from engine.recovery import recover_interrupted_runs
 from engine.resume import agents_to_run, plan_resume, preview_resume
-from engine.saved_runs import import_if_missing, preview_save, save_run
 from engine.runs import Launcher, get_run, launch_in_thread, list_all_runs, start_run
-from engine.mirror import CHECKPOINT_TTL_SECONDS
+from engine.saved_runs import import_if_missing, preview_save, save_run
 from engine.stop import answer_agent, push_agent, stop_agent, stop_run
-from engine.stream import RunSubscription, stream_run
 from engine.store import STORE_UNAVAILABLE_MESSAGE, redis_call
+from engine.stream import RunSubscription, stream_run
 from gateway.errors import ErrorEnvelope
+from projects import store as project_store
+from projects.browse import (
+    FolderListing,
+    ProjectPathError,
+    check_project,
+    create_folder,
+    list_folders,
+    needs_confirm,
+)
+from projects.store import ProjectStoreError
+
 
 @asynccontextmanager
 async def lifespan(app_: FastAPI) -> AsyncIterator[None]:
@@ -126,23 +155,84 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# backend/gateway/main.py -> parents[1] is backend/, parents[2] is the repo
-# root, where the git-aware .claude/ control center Story 1.1 confirmed
-# lives. Overridable two ways: pytest's TestClient-based tests override
-# get_claude_dir() in-process via dependency_overrides; a live server
-# process (e.g. an E2E test run driving a real browser against a real
-# backend, where dependency_overrides isn't reachable) instead sets
-# CLAUDE_WRAPPER_CLAUDE_DIR before startup to point at an isolated temp
-# directory -- without this, such a run would read and write this repo's
-# own real, git-tracked .claude/ (confirmed: .claude/settings.json is
-# tracked, not gitignored).
-_claude_dir_override = os.environ.get("CLAUDE_WRAPPER_CLAUDE_DIR")
-DEFAULT_CLAUDE_DIR = Path(_claude_dir_override) if _claude_dir_override else Path(__file__).resolve().parents[2] / ".claude"
+# Story 1.5a: the project is the one the developer chose in the app, kept
+# in ~/.claude-wrapper/projects.json and resolved per request. There is no
+# fallback to this app's own repo. CLAUDE_WRAPPER_CLAUDE_DIR (a `.claude/`
+# directory) still overrides it, for E2E runs against a live server and as
+# a manual override: when set, its parent is the project and the chooser is
+# disabled. pytest's TestClient tests override get_claude_dir() instead.
+CLAUDE_DIR_ENV = "CLAUDE_WRAPPER_CLAUDE_DIR"
+
+NOT_CHOSEN_MESSAGE = "Choose a project first."
+LOCKED_MESSAGE = f"The project is set by {CLAUDE_DIR_ENV}, so it can't be changed here."
+
+
+class ProjectNotChosenError(Exception):
+    pass
+
+
+class ProjectLockedError(Exception):
+    pass
+
+
+class BroadFolderError(Exception):
+    pass
+
+
+class RunProjectUnknownError(Exception):
+    pass
+
+
+RUN_PROJECT_UNKNOWN_MESSAGE = "This run is from before projects were recorded, so it can't be resumed or saved."
+
+
+def _env_locked() -> bool:
+    return bool(os.environ.get(CLAUDE_DIR_ENV))
+
+
+def current_project_root() -> Path:
+    """The project folder, checked now (resolved, existing, readable, not
+    the app's own repo). ProjectNotChosenError when there is none, or its
+    folder can no longer be used. With CLAUDE_WRAPPER_CLAUDE_DIR set, its
+    parent is the project, under the same checks."""
+    value = os.environ.get(CLAUDE_DIR_ENV)
+    if value:
+        folder = str(Path(value).expanduser().absolute().parent)
+        try:
+            return check_project(folder)
+        except ProjectPathError as exc:
+            raise ProjectNotChosenError(f"The project set by {CLAUDE_DIR_ENV} ({folder}) can't be used: {exc}") from exc
+    current = project_store.load().current
+    if current is None:
+        raise ProjectNotChosenError(NOT_CHOSEN_MESSAGE)
+    try:
+        return check_project(current)
+    except ProjectPathError as exc:
+        raise ProjectNotChosenError(f"The project folder {current} can't be used: {exc} Choose a project.") from exc
+
+
+def current_project_or_none() -> Path | None:
+    """The current project, or None when there is none to use."""
+    try:
+        return current_project_root()
+    except ProjectNotChosenError:
+        return None
+
+
+def stored_project(path: str | Path, owner: str) -> Path:
+    """A plan's or run's own project folder, checked again now; 400
+    `project.invalid_folder` when it is gone or can't be used."""
+    try:
+        return check_project(str(path))
+    except ProjectPathError as exc:
+        raise ProjectPathError(f"The {owner}'s project folder is gone or can't be used ({path}): {exc}") from exc
 
 
 def get_claude_dir() -> Path:
-    """FastAPI dependency for the `.claude/` control-center directory. Overridden in tests."""
-    return DEFAULT_CLAUDE_DIR
+    """FastAPI dependency for the current project's `.claude/` directory,
+    resolved per request; 409 `project.not_chosen` when there is none.
+    Overridden in tests."""
+    return current_project_root() / ".claude"
 
 
 def get_anthropic_client() -> anthropic.Anthropic:
@@ -232,6 +322,54 @@ class ProposeRequest(BaseModel):
 
 class DecomposeRequest(BaseModel):
     intent: str
+
+
+@app.exception_handler(ProjectNotChosenError)
+async def handle_project_not_chosen(request: Request, exc: ProjectNotChosenError) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content=ErrorEnvelope(error_code="project.not_chosen", message=str(exc)).model_dump(),
+    )
+
+
+@app.exception_handler(ProjectLockedError)
+async def handle_project_locked(request: Request, exc: ProjectLockedError) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content=ErrorEnvelope(error_code="project.locked", message=str(exc)).model_dump(),
+    )
+
+
+@app.exception_handler(BroadFolderError)
+async def handle_broad_folder(request: Request, exc: BroadFolderError) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content=ErrorEnvelope(error_code="project.needs_confirm", message=str(exc)).model_dump(),
+    )
+
+
+@app.exception_handler(ProjectStoreError)
+async def handle_project_store_error(request: Request, exc: ProjectStoreError) -> JSONResponse:
+    return JSONResponse(
+        status_code=500,
+        content=ErrorEnvelope(error_code="project.save_failed", message=str(exc)).model_dump(),
+    )
+
+
+@app.exception_handler(RunProjectUnknownError)
+async def handle_run_project_unknown(request: Request, exc: RunProjectUnknownError) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content=ErrorEnvelope(error_code="runs.project_unknown", message=str(exc)).model_dump(),
+    )
+
+
+@app.exception_handler(ProjectPathError)
+async def handle_project_path_error(request: Request, exc: ProjectPathError) -> JSONResponse:
+    return JSONResponse(
+        status_code=400,
+        content=ErrorEnvelope(error_code="project.invalid_folder", message=str(exc)).model_dump(),
+    )
 
 
 @app.exception_handler(SettingsPathError)
@@ -455,7 +593,7 @@ def decompose(
     `claude_dir`'s parent -- the same repo root `get_claude_dir()` resolves
     relative to.
     """
-    project_root = claude_dir.parent
+    project_root = claude_dir.parent.resolve()
     # Check the plan store first, so a down Redis costs no Claude call.
     with redis_call():
         redis_client.ping()
@@ -466,42 +604,55 @@ def decompose(
         if message is None:
             raise
         raise MetaPlannerLLMError(message) from exc
-    plan_id = save_plan(redis_client, blueprint)
+    plan_id = save_plan(redis_client, blueprint, project_root=project_root)
     return PlannedBlueprint(**blueprint.model_dump(), plan_id=plan_id)
+
+
+def _plan_project(redis_client: redis.Redis, plan_id: str) -> Path:
+    """The project a plan was made in, checked again now. Plans from before
+    Story 1.5a don't know it: they use the current project."""
+    stored = load_plan_project(redis_client, plan_id)
+    if stored is not None:
+        return stored_project(stored, "plan")
+    return current_project_root()
 
 
 @app.post("/api/preflight/checklist", response_model=PreflightChecklist)
 def preflight_checklist(
     payload: PreflightChecklistRequest,
-    claude_dir: Path = Depends(get_claude_dir),
     redis_client: redis.Redis = Depends(get_redis),
 ) -> PreflightChecklist:
     """Story 3.1a/3.1b: derive the per-agent file/MCP checklist for a stored
     plan. Saved grants are read only to pre-check matching items; nothing
-    is written."""
+    is written. Story 1.5a: from the plan's own project's grants, whatever
+    project is current now."""
     plan = load_plan(redis_client, payload.plan_id)
-    return build_checklist(agents_to_run(plan, load_resume_note(redis_client, payload.plan_id)), claude_dir)
+    project_root = _plan_project(redis_client, payload.plan_id)
+    return build_checklist(agents_to_run(plan, load_resume_note(redis_client, payload.plan_id)), project_root / ".claude")
 
 
 @app.post("/api/runs", response_model=StartRunResponse)
 def create_run(
     payload: StartRunRequest,
-    claude_dir: Path = Depends(get_claude_dir),
     make_client: AgentClientFactory = Depends(get_agent_client),
-    model: ResolvedModel = Depends(get_model),
     redis_client: redis.Redis = Depends(get_redis),
     checkpointer: BaseCheckpointSaver = Depends(get_checkpointer),
     launch: Launcher = Depends(get_run_launcher),
 ) -> StartRunResponse:
     """Story 3.1b: apply the Pre-Flight decisions to the stored plan, have
     the Engine provision the run, and dispatch its agents in the
-    background. Agents are read-only: no tools, no writes."""
+    background. Agents are read-only: no tools, no writes.
+
+    Story 1.5a: the run works in the project its plan was made in, with
+    that project's configured model, whatever project is current now."""
+    load_plan(redis_client, payload.plan_id)  # an unknown plan is a 404 first
+    project_root = _plan_project(redis_client, payload.plan_id)
     run_id = start_run(
         payload.plan_id,
         payload.decisions,
         redis_client=redis_client,
-        project_root=claude_dir.parent,
-        model=model,
+        project_root=project_root,
+        model=resolve_model_with_source(project_root / ".claude"),
         make_client=make_client,
         checkpointer=checkpointer,
         launch=launch,
@@ -509,68 +660,81 @@ def create_run(
     return StartRunResponse(run_id=run_id)
 
 
-def open_run(
-    run_id: str, claude_dir: Path = Depends(get_claude_dir), redis_client: redis.Redis = Depends(get_redis)
-) -> str:
+def open_run(run_id: str, redis_client: redis.Redis = Depends(get_redis)) -> str:
     """Dependency for pages about one past run: a run that is only saved in
-    the project (Story 3.11) is loaded first, then works like any other."""
-    import_if_missing(redis_client, run_id, claude_dir.parent)
-    return run_id
+    the current project (Story 3.11) is loaded first, then works like any
+    other. A run already stored opens whatever project is current, or none."""
+    if Mirror(redis_client).run_exists(run_id):
+        return run_id
+    # Looked up only now, so viewing a stored run never needs a project.
+    project_root = current_project_or_none()
+    if project_root is not None:
+        import_if_missing(redis_client, run_id, project_root)
+    return run_id  # else nowhere to look: it is simply not found
+
+
+def run_project(redis_client: redis.Redis, run_id: str) -> Path:
+    """The project a run ran in (Story 1.5a), checked again now; never the
+    current one. 409 `runs.project_unknown` for runs from before that."""
+    mirror = Mirror(redis_client)
+    if not mirror.run_exists(run_id):
+        raise RunNotFoundError(f"Run {run_id!r} was not found.")
+    stored = mirror.read_project(run_id)
+    if stored is None:
+        raise RunProjectUnknownError(RUN_PROJECT_UNKNOWN_MESSAGE)
+    return stored_project(stored, "run")
 
 
 @app.get("/api/runs", response_model=RunList)
 def read_runs(
     claude_dir: Path = Depends(get_claude_dir), redis_client: redis.Redis = Depends(get_redis)
 ) -> RunList:
-    """Stories 3.10 and 3.11: every stored or saved run, newest first."""
+    """Stories 3.10 and 3.11: every stored or saved run, newest first.
+    Story 1.5a: the current project's runs, and older runs that don't know
+    their project."""
     return list_all_runs(redis_client, claude_dir.parent)
 
 
 @app.get("/api/runs/{run_id}/save", response_model=SavePreview)
-def read_save(
-    run_id: str = Depends(open_run),
-    claude_dir: Path = Depends(get_claude_dir),
-    redis_client: redis.Redis = Depends(get_redis),
-) -> SavePreview:
+def read_save(run_id: str = Depends(open_run), redis_client: redis.Redis = Depends(get_redis)) -> SavePreview:
     """Story 3.11: what saving would write, and likely secrets in it."""
-    return preview_save(redis_client, run_id, claude_dir.parent)
+    return preview_save(redis_client, run_id, run_project(redis_client, run_id))
 
 
 @app.post("/api/runs/{run_id}/save", response_model=SaveResponse)
 def create_save(
     payload: SaveRequest,
     run_id: str = Depends(open_run),
-    claude_dir: Path = Depends(get_claude_dir),
     redis_client: redis.Redis = Depends(get_redis),
 ) -> SaveResponse:
-    """Story 3.11: write the run to the project as files. Never commits."""
-    return SaveResponse(folder=save_run(redis_client, run_id, claude_dir.parent, hide_secrets=payload.hide_secrets))
+    """Story 3.11: write the run to its own project as files. Never commits."""
+    project_root = run_project(redis_client, run_id)
+    return SaveResponse(folder=save_run(redis_client, run_id, project_root, hide_secrets=payload.hide_secrets))
 
 
 @app.get("/api/runs/{run_id}/resume", response_model=ResumePreview)
 def read_resume(
     run_id: str = Depends(open_run),
     rerun: list[str] = Query(default=[]),
-    claude_dir: Path = Depends(get_claude_dir),
     redis_client: redis.Redis = Depends(get_redis),
 ) -> ResumePreview:
     """Story 3.10: which agents resuming would keep and run, and which kept
     ones read files that have changed. Starts nothing."""
-    return preview_resume(redis_client, run_id, set(rerun), claude_dir.parent)
+    return preview_resume(redis_client, run_id, set(rerun), run_project(redis_client, run_id))
 
 
 @app.post("/api/runs/{run_id}/resume", response_model=PlannedBlueprint)
 def create_resume_plan(
     payload: ResumeRequest,
     run_id: str = Depends(open_run),
-    claude_dir: Path = Depends(get_claude_dir),
     redis_client: redis.Redis = Depends(get_redis),
-    model: ResolvedModel = Depends(get_model),
 ) -> PlannedBlueprint:
     """Story 3.10: a plan that continues this run, for Pre-Flight to
     approve, estimated for the configured model. Starts nothing; no Claude
-    call."""
-    return plan_resume(redis_client, run_id, set(payload.rerun), claude_dir.parent, model.model)
+    call. Story 1.5a: planned in the run's own project, with its model."""
+    project_root = run_project(redis_client, run_id)
+    model = resolve_model_with_source(project_root / ".claude")
+    return plan_resume(redis_client, run_id, set(payload.rerun), project_root, model.model)
 
 
 @app.get("/api/runs/{run_id}", response_model=RunView)
@@ -725,3 +889,142 @@ def delete_permission_grant(
     `team`) it currently lives in."""
     revoke_grant(claude_dir, grant_id)
     return {"status": "revoked", "id": grant_id}
+
+
+# --- Story 1.5a: choosing the project -------------------------------------
+
+
+class ProjectInfo(BaseModel):
+    path: str
+    name: str
+    # The current Git branch, read-only; None when it isn't a Git repository.
+    branch: str | None = None
+
+
+class CurrentProject(BaseModel):
+    project: ProjectInfo | None
+    # True when CLAUDE_WRAPPER_CLAUDE_DIR sets the project: the chooser is off.
+    locked: bool = False
+    # Why the remembered project can't be used, if it can't.
+    problem: str | None = None
+    # The folder the app was started from, offered when it could be the project.
+    suggestion: str | None = None
+
+
+class RecentProject(BaseModel):
+    path: str
+    name: str
+    opened_at: str
+    # Its folder is gone or can't be used; it can't be opened.
+    missing: bool = False
+
+
+class RecentProjects(BaseModel):
+    projects: list[RecentProject]
+
+
+class ChooseProjectRequest(BaseModel):
+    path: str = Field(max_length=4096)
+    # Needed for the home folder, `/`, a folder above home or one holding the app.
+    confirm_broad: bool = False
+
+
+class CreateProjectRequest(BaseModel):
+    parent: str = Field(max_length=4096)
+    name: str = Field(max_length=255)
+
+
+def _project_info(root: Path) -> ProjectInfo:
+    return ProjectInfo(path=str(root), name=root.name or str(root), branch=current_branch(root))
+
+
+def _suggestion() -> str | None:
+    try:
+        cwd = check_project(os.getcwd())
+    except (ProjectPathError, OSError):
+        return None
+    return None if needs_confirm(cwd) else str(cwd)
+
+
+def _check_unlocked() -> None:
+    if _env_locked():
+        raise ProjectLockedError(LOCKED_MESSAGE)
+
+
+def _current_view() -> CurrentProject:
+    locked = _env_locked()
+    try:
+        root = current_project_root()
+    except ProjectNotChosenError as exc:
+        remembered = locked or project_store.load().current is not None
+        return CurrentProject(
+            project=None,
+            locked=locked,
+            problem=str(exc) if remembered else None,
+            suggestion=None if locked else _suggestion(),
+        )
+    return CurrentProject(project=_project_info(root), locked=locked)
+
+
+@app.get("/api/projects/current", response_model=CurrentProject)
+def read_current_project() -> CurrentProject:
+    """Story 1.5a: the project every feature works on, if one is chosen."""
+    return _current_view()
+
+
+@app.put("/api/projects/current", response_model=CurrentProject)
+def choose_project(payload: ChooseProjectRequest) -> CurrentProject:
+    """Story 1.5a: make an existing folder the project. Refuses a missing or
+    unreadable path, a file, and the app's own repo. A broad folder (home,
+    `/`, above home, or one holding the app) needs `confirm_broad`. Runs
+    already going keep their own project."""
+    _check_unlocked()
+    root = check_project(payload.path)
+    warning = needs_confirm(root)
+    if warning is not None and not payload.confirm_broad:
+        raise BroadFolderError(warning)
+    project_store.set_current(root)
+    return _current_view()
+
+
+@app.post("/api/projects/create", response_model=CurrentProject)
+def create_project(payload: CreateProjectRequest) -> CurrentProject:
+    """Story 1.5a: make a new, empty folder and open it as the project.
+    Refuses a name that already exists there. If the choice can't be saved,
+    the new folder is removed again."""
+    _check_unlocked()
+    created = create_folder(payload.parent, payload.name)
+    try:
+        project_store.set_current(check_project(str(created)))
+    except BaseException:
+        try:
+            created.rmdir()  # only ever the empty folder just made
+        except OSError:
+            pass
+        raise
+    return _current_view()
+
+
+@app.get("/api/projects/recent", response_model=RecentProjects)
+def read_recent_projects() -> RecentProjects:
+    """Story 1.5a: the last 10 projects, most recent first. One whose folder
+    is gone is marked missing."""
+    projects = []
+    for entry in project_store.load().recent:
+        try:
+            check_project(entry.path)
+            missing = False
+        except ProjectPathError:
+            missing = True
+        path = Path(entry.path)
+        projects.append(
+            RecentProject(path=entry.path, name=path.name or entry.path, opened_at=entry.opened_at, missing=missing)
+        )
+    return RecentProjects(projects=projects)
+
+
+@app.get("/api/projects/browse", response_model=FolderListing)
+def browse_folders(path: str | None = Query(default=None, max_length=4096), show_hidden: bool = False) -> FolderListing:
+    """Story 1.5a: the folders in a folder (home when none is given), at
+    most 500, for picking a project. Never lists files."""
+    return list_folders(path, show_hidden)

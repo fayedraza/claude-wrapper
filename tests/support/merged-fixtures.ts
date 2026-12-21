@@ -4,6 +4,7 @@ import { test as apiRequestFixture } from '@seontechnologies/playwright-utils/ap
 import { test as recurseFixture } from '@seontechnologies/playwright-utils/recurse/fixtures';
 // Browser-only utilities — this project is fullstack (frontend + backend).
 import { test as interceptFixture } from '@seontechnologies/playwright-utils/intercept-network-call/fixtures';
+import { test as pageReadyFixture } from './page-ready';
 import { test as networkErrorFixture } from '@seontechnologies/playwright-utils/network-error-monitor/fixtures';
 
 // NOT merged yet: './auth-fixture' (createAuthFixtures()). Verified by running
@@ -18,7 +19,9 @@ import { test as networkErrorFixture } from '@seontechnologies/playwright-utils/
 // auth-provider.ts are fully scaffolded and ready — merge authFixture back in
 // here once a real auth endpoint exists and auth-provider.ts's TODOs are
 // resolved.
-export const test = mergeTests(apiRequestFixture, recurseFixture, interceptFixture, networkErrorFixture);
+// pageReadyFixture last: its `page` waits for the app to be ready after
+// goto/reload (Story 1.5a).
+export const test = mergeTests(apiRequestFixture, recurseFixture, interceptFixture, networkErrorFixture, pageReadyFixture);
 
 export { expect } from '@playwright/test';
 export { log };

@@ -149,6 +149,11 @@ def project_root(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def claude_dir(project_root: Path) -> Path:
+    # Gateway tests override get_claude_dir with this; paths resolved
+    # lazily (a plan's or a saved run's project) read the chosen project.
+    from tests.conftest import choose_project
+
+    choose_project(project_root)
     return project_root / ".claude"
 
 

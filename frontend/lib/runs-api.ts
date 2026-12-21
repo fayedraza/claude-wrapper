@@ -93,6 +93,8 @@ export interface RunView {
   /** The project's Git commit when the run started; null if unknown. */
   git_commit?: string | null;
   git_dirty?: boolean | null;
+  /** The project folder it ran in (Story 1.5a); null for runs from before. */
+  project_root?: string | null;
   /** Links between a run and the one that continues it. */
   resumed_from?: string | null;
   resumed_by?: string | null;

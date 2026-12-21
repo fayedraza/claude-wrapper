@@ -21,8 +21,8 @@ from brain.claude_model import ResolvedModel
 from brain.meta_planner.preflight import PreflightDecision, apply_decisions
 
 from .agent_call import AgentClientFactory
-from .errors import StoreUnavailableError
 from .dispatch import execute_run, settle_unfinished
+from .errors import StoreUnavailableError
 from .git_state import git_state
 from .mirror import CHECKPOINT_TTL_SECONDS, Mirror, run_key, utc_now
 from .models import RunAgentView, RunList, RunSummary, RunView
@@ -114,6 +114,7 @@ def start_run(
             source=source,
             kept=kept,
             git=git,
+            project_root=str(_resolved(project_root)),
         )
         if winner != run_id:
             # Someone else continued it first: theirs is the one to open.
@@ -177,14 +178,28 @@ def list_runs(redis_client: redis.Redis) -> list[RunSummary]:
     return Mirror(redis_client).list_runs()
 
 
+def _resolved(path: str | Path) -> Path:
+    try:
+        return Path(path).resolve()
+    except (OSError, RuntimeError):
+        return Path(path)
+
+
+def in_project(run: RunSummary, project_root: Path) -> bool:
+    """Whether a stored run belongs in this project's list, comparing
+    resolved paths. Runs from before Story 1.5a don't know their project,
+    so they show in every one."""
+    return not run.project_root or _resolved(run.project_root) == _resolved(project_root)
+
+
 def list_all_runs(redis_client: redis.Redis, project_root: Path) -> RunList:
-    """Runs in Redis and runs saved in the project, as one list, newest
-    first and unreadable ones last. Saved runs are listed even when Redis
-    is down."""
+    """The project's runs in Redis and runs saved in the project, as one
+    list, newest first and unreadable ones last. Saved runs are listed even
+    when Redis is down."""
     saved = list_saved(project_root)
     store_error = None
     try:
-        stored = list_runs(redis_client)
+        stored = [r for r in list_runs(redis_client) if in_project(r, project_root)]
     except StoreUnavailableError as exc:
         stored, store_error = [], str(exc)
     folders = {r.run_id: r.saved_in for r in saved if r.readable}

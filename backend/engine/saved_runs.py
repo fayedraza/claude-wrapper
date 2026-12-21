@@ -36,7 +36,15 @@ from brain.settings_router.router import sanitize_slug
 
 from .errors import PlanNotFoundError, RunNotSaveableError, SaveFailedError
 from .mirror import Mirror
-from .models import MAX_ENTERED_NODES, TERMINAL_STATUSES, RunAgentView, RunSummary, RunView, SavedFile, SavePreview
+from .models import (
+    MAX_ENTERED_NODES,
+    TERMINAL_STATUSES,
+    RunAgentView,
+    RunSummary,
+    RunView,
+    SavedFile,
+    SavePreview,
+)
 from .resume import original_plan
 from .secret_scan import SecretFinding, SecretScanner
 
@@ -286,6 +294,8 @@ def import_if_missing(client: redis.Redis, run_id: str, project_root: Path) -> N
         if entry.run is not None and entry.run.run_id == run_id:
             view = _to_view(entry.run)
             view.resumed_by = _continued_by(entries).get(run_id)
+            # It belongs to the project it was found in (Story 1.5a).
+            view.project_root = str(project_root.resolve())
             mirror.import_run(view, entry.run.plan)
             return
 

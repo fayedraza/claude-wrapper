@@ -98,14 +98,16 @@ def preview_resume(client: redis.Redis, run_id: str, rerun: set[str], project_ro
 
 
 def plan_resume(client: redis.Redis, run_id: str, rerun: set[str], project_root: Path, model: str) -> PlannedBlueprint:
-    """Save a plan that continues the run. Returns only the agents that will
+    """Save a plan that continues the run, in `project_root` (the run's own
+    project). Returns only the agents that will
     run, which is what Pre-Flight then asks about, estimated for `model`
     with the kept agents' real results as their dependents' input."""
     run = _resumable_run(client, run_id)
     reasons = _reasons_to_run(run, rerun)
     plan = original_plan(client, run)
     note = ResumeNote(run_id=run_id, kept=[a.agent_id for a in run.agents if a.agent_id not in reasons])
-    plan_id = save_plan(client, plan, resume=note)
+    # The continuing plan runs in the project of the run it continues.
+    plan_id = save_plan(client, plan, resume=note, project_root=project_root)
     estimated = estimate_plan(agents_to_run(plan, note), project_root, model, kept_results(run, note), planned=plan)
     return PlannedBlueprint(**estimated.model_dump(), plan_id=plan_id)
 
