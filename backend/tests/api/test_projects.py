@@ -43,7 +43,7 @@ def test_opening_a_folder_makes_it_current_and_recent(client: TestClient, folder
     response = _choose(client, folder)
 
     assert response.status_code == 200
-    assert response.json()["project"] == {"path": str(folder), "name": "my-project", "branch": None}
+    assert response.json()["project"] == {"path": str(folder), "name": "my-project", "branch": None, "repo_root": None}
     assert client.get("/api/projects/current").json()["project"]["path"] == str(folder)
     (recent,) = client.get("/api/projects/recent").json()["projects"]
     assert (recent["path"], recent["missing"]) == (str(folder), False)

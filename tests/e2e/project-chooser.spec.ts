@@ -14,6 +14,8 @@ interface Project {
   path: string;
   name: string;
   branch: string | null;
+  /** Story 1.5b: the git repo it is in; null when none. */
+  repo_root: string | null;
 }
 
 interface Recent {
@@ -40,7 +42,14 @@ async function stubProjects(page: Page, recent: Recent[] = []) {
   const state: { current: Project | null; chosen: string[] } = { current: null, chosen: [] };
   const json = (route: Route, status: number, body: unknown) =>
     route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
-  const view = () => ({ project: state.current, locked: false, problem: null, suggestion: null });
+  const view = () => ({
+    project: state.current,
+    locked: false,
+    problem: null,
+    suggestion: null,
+    allow_file_urls: false,
+    git_available: true,
+  });
   const refuse = (route: Route, status: number, code: string, message: string) =>
     json(route, status, { error_code: code, message, node_id: null });
 
@@ -57,17 +66,23 @@ async function stubProjects(page: Page, recent: Recent[] = []) {
       );
     }
     state.chosen.push(path);
-    state.current = { path, name: name(path), branch: path.endsWith('my-app') ? 'main' : null };
+    // my-app is a git repo; the rest aren't.
+    const repo = path.endsWith('my-app');
+    state.current = { path, name: name(path), branch: repo ? 'main' : null, repo_root: repo ? path : null };
     return json(route, 200, view());
   });
   await page.route('**/api/projects/create', async (route) => {
-    const { parent, name: folder } = route.request().postDataJSON() as { parent: string; name: string };
+    const { parent, name: folder, init } = route.request().postDataJSON() as {
+      parent: string;
+      name: string;
+      init: boolean;
+    };
     if (folder === 'my-app') {
       return refuse(route, 400, 'project.invalid_folder', 'A folder named my-app already exists there.');
     }
     const path = `${parent}/${folder}`;
     state.chosen.push(path);
-    state.current = { path, name: folder, branch: null };
+    state.current = { path, name: folder, branch: init ? 'main' : null, repo_root: init ? path : null };
     return json(route, 200, view());
   });
   // Recents: what was opened here, newest first, then the given ones.
@@ -79,6 +94,17 @@ async function stubProjects(page: Page, recent: Recent[] = []) {
     ];
     return json(route, 200, { projects });
   });
+  // Story 1.5b: opening my-app (a repo) shows the branch step.
+  await page.route('**/api/projects/branches', (route) =>
+    json(route, 200, {
+      repo_root: state.current?.repo_root,
+      current: 'main',
+      detached: false,
+      dirty: false,
+      local: [{ name: 'main', current: true }],
+      remote: [],
+    })
+  );
   await page.route('**/api/projects/browse**', (route) => {
     const url = new URL(route.request().url());
     const path = url.searchParams.get('path') ?? HOME;
@@ -91,6 +117,17 @@ async function stubProjects(page: Page, recent: Recent[] = []) {
     return json(route, 200, { path, parent, entries, truncated: false });
   });
   return state;
+}
+
+/** Story 1.5b: after opening a git repo the branch step asks; keep the branch. */
+async function keepBranch(page: Page) {
+  await page.getByRole('dialog', { name: 'Choose a branch' }).getByRole('button', { name: 'Keep main' }).click();
+  await expect(page.getByRole('dialog', { name: 'Choose a branch' })).toHaveCount(0);
+}
+
+/** Story 1.5b: after opening a folder that isn't a repo, the offer to make one; decline it. */
+async function declineRepo(page: Page) {
+  await page.getByRole('dialog', { name: 'Create a git repo' }).getByRole('button', { name: 'Not now' }).click();
 }
 
 test.describe('Project chooser', () => {
@@ -112,6 +149,7 @@ test.describe('Project chooser', () => {
 
     await page.getByRole('textbox', { name: 'Folder path' }).fill(`${HOME}/code/my-app`);
     await page.getByRole('button', { name: 'Open', exact: true }).click();
+    await keepBranch(page);
 
     const header = page.getByRole('group', { name: 'Current project' });
     await expect(header.getByTestId('current-project')).toHaveText('my-app');
@@ -203,6 +241,7 @@ test.describe('Project chooser', () => {
     await page.getByRole('textbox', { name: 'Folder path' }).fill(`${HOME}/code/my-app`);
     await page.getByRole('button', { name: 'Open', exact: true }).click();
     await expect(page.getByTestId('current-project')).toHaveText('my-app');
+    await keepBranch(page);
 
     await page.getByRole('button', { name: 'Change' }).click();
     const dialog = page.getByRole('dialog', { name: 'Change project' });
@@ -221,6 +260,7 @@ test.describe('Project chooser', () => {
     await page.goto('/');
     await page.getByRole('textbox', { name: 'Folder path' }).fill(`${HOME}/code/my-app`);
     await page.getByRole('button', { name: 'Open', exact: true }).click();
+    await keepBranch(page);
 
     await page.getByLabel('Describe the task you want to get done').fill('add OAuth2 login');
     await page.getByRole('button', { name: 'Decompose task' }).click();
@@ -234,6 +274,8 @@ test.describe('Project chooser', () => {
     await expect(page.getByTestId('current-project')).toHaveText('other-app');
     await expect(page.getByText('Proposed agents')).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Review access' })).toHaveCount(0);
+    await expect(page.getByRole('dialog', { name: 'Change project' })).toHaveCount(0);
+    await declineRepo(page);
     await expect(page.getByRole('dialog')).toHaveCount(0);
   });
 
@@ -264,6 +306,7 @@ test.describe('Project chooser', () => {
     await page.getByRole('textbox', { name: 'Folder path' }).fill(`${HOME}/code/my-app`);
     await page.getByRole('button', { name: 'Open', exact: true }).click();
     await expect(page.getByTestId('current-project')).toHaveText('my-app');
+    await keepBranch(page);
 
     await page.getByRole('button', { name: 'Change' }).click();
     const recent = page.getByRole('dialog', { name: 'Change project' }).getByRole('list', { name: 'Recent projects' });

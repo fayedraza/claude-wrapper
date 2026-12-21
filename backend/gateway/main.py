@@ -94,6 +94,7 @@ from engine.errors import (
 from engine.git_state import current_branch
 from engine.mirror import CHECKPOINT_TTL_SECONDS, Mirror
 from engine.models import (
+    TERMINAL_STATUSES,
     PlannedBlueprint,
     ResumePreview,
     ResumeRequest,
@@ -108,12 +109,20 @@ from engine.models import (
 from engine.plan_store import load_plan, load_plan_project, load_resume_note, save_plan
 from engine.recovery import recover_interrupted_runs
 from engine.resume import agents_to_run, plan_resume, preview_resume
-from engine.runs import Launcher, get_run, launch_in_thread, list_all_runs, start_run
+from engine.runs import (
+    Launcher,
+    get_run,
+    launch_in_thread,
+    list_all_runs,
+    list_runs,
+    start_run,
+)
 from engine.saved_runs import import_if_missing, preview_save, save_run
 from engine.stop import answer_agent, push_agent, stop_agent, stop_run
 from engine.store import STORE_UNAVAILABLE_MESSAGE, redis_call
 from engine.stream import RunSubscription, stream_run
 from gateway.errors import ErrorEnvelope
+from projects import git_ops
 from projects import store as project_store
 from projects.browse import (
     FolderListing,
@@ -123,6 +132,7 @@ from projects.browse import (
     list_folders,
     needs_confirm,
 )
+from projects.git_ops import BranchList, CloneView, GitError, GitUnavailableError
 from projects.store import ProjectStoreError
 
 
@@ -137,6 +147,17 @@ async def lifespan(app_: FastAPI) -> AsyncIterator[None]:
             logger.warning("Marked %d run(s) interrupted by a backend restart: %s", len(settled), ", ".join(settled))
     except Exception as exc:  # noqa: BLE001 -- startup must not depend on Redis
         logger.warning("Could not check for interrupted runs at startup: %s", exc)
+    try:
+        cleaned = git_ops.clean_up_after_restart()
+        if cleaned:
+            logger.warning("Removed %d unfinished clone(s) left by a restart: %s", len(cleaned), ", ".join(cleaned))
+    except Exception as exc:  # noqa: BLE001 -- startup must not depend on it
+        logger.warning("Could not clean up unfinished clones at startup: %s", exc)
+    if git_ops.allow_file_urls():
+        logger.warning(
+            "Test mode: %s=1, so file:// clone URLs are allowed. Never set it outside tests.",
+            git_ops.TEST_FILE_URLS_ENV,
+        )
     yield
     close_checkpointer()
 
@@ -181,6 +202,31 @@ class BroadFolderError(Exception):
 
 class RunProjectUnknownError(Exception):
     pass
+
+
+class RunExecutingError(Exception):
+    """A branch change or `git init` while a run may be using the project:
+    409 with a confirm. `code` is `project.run_executing`, or
+    `project.run_unknown` when runs can't be checked."""
+
+    def __init__(self, message: str, code: str = "project.run_executing") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+RUN_EXECUTING_WARNINGS = {
+    "switch": "A run is using this project. Agents that haven't started yet will read files from the new branch. "
+    "Switch anyway?",
+    "create": "A run is using this project. Agents that haven't started yet will read files from the new branch. "
+    "Create the branch anyway?",
+    "init": "A run is using this project. Agents that haven't started yet will see the new git repo. "
+    "Create it anyway?",
+}
+RUN_UNKNOWN_WARNINGS = {
+    "switch": "Can't check for running runs. Switch anyway?",
+    "create": "Can't check for running runs. Create the branch anyway?",
+    "init": "Can't check for running runs. Create the git repo anyway?",
+}
 
 
 RUN_PROJECT_UNKNOWN_MESSAGE = "This run is from before projects were recorded, so it can't be resumed or saved."
@@ -362,6 +408,20 @@ async def handle_run_project_unknown(request: Request, exc: RunProjectUnknownErr
         status_code=409,
         content=ErrorEnvelope(error_code="runs.project_unknown", message=str(exc)).model_dump(),
     )
+
+
+@app.exception_handler(RunExecutingError)
+async def handle_run_executing(request: Request, exc: RunExecutingError) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content=ErrorEnvelope(error_code=exc.code, message=str(exc)).model_dump(),
+    )
+
+
+@app.exception_handler(GitError)
+async def handle_git_error(request: Request, exc: GitError) -> JSONResponse:
+    code = "project.git_unavailable" if isinstance(exc, GitUnavailableError) else "project.git_failed"
+    return JSONResponse(status_code=400, content=ErrorEnvelope(error_code=code, message=str(exc)).model_dump())
 
 
 @app.exception_handler(ProjectPathError)
@@ -899,6 +959,9 @@ class ProjectInfo(BaseModel):
     name: str
     # The current Git branch, read-only; None when it isn't a Git repository.
     branch: str | None = None
+    # Story 1.5b: the top of the git repo it is in (a parent's when it is a
+    # subfolder); None when it isn't in one.
+    repo_root: str | None = None
 
 
 class CurrentProject(BaseModel):
@@ -909,6 +972,15 @@ class CurrentProject(BaseModel):
     problem: str | None = None
     # The folder the app was started from, offered when it could be the project.
     suggestion: str | None = None
+    # Story 1.5b test mode: file:// clone URLs are allowed (a banner says so).
+    allow_file_urls: bool = False
+    # Story 1.5b: a new folder was made and opened, but `git init` failed.
+    git_error: str | None = None
+    # Story 1.5b: something to tell about a new folder, e.g. no new repo
+    # because it is already in one.
+    notice: str | None = None
+    # Story 1.5b: whether git can be run at all.
+    git_available: bool = True
 
 
 class RecentProject(BaseModel):
@@ -932,10 +1004,45 @@ class ChooseProjectRequest(BaseModel):
 class CreateProjectRequest(BaseModel):
     parent: str = Field(max_length=4096)
     name: str = Field(max_length=255)
+    # Story 1.5b: also `git init` the new folder (no commit).
+    init: bool = False
+
+
+class CloneRequest(BaseModel):
+    url: str = Field(max_length=4096)
+    parent: str = Field(max_length=4096)
+    name: str = Field(max_length=255)
+    # Needed when the cloned folder itself is broad (home, `/`, above home
+    # or holding the app); a broad parent such as home is fine.
+    confirm_broad: bool = False
+
+
+class InitRequest(BaseModel):
+    # Needed while a run of this project may be executing.
+    confirm_running: bool = False
+
+
+class BranchRequest(BaseModel):
+    name: str = Field(max_length=255)
+    # True: a new branch from the current one; False: switch to `name`.
+    create: bool = False
+    # Needed while a run of this project is executing.
+    confirm_running: bool = False
+
+
+class BranchChange(BaseModel):
+    current: CurrentProject
+    branches: BranchList
 
 
 def _project_info(root: Path) -> ProjectInfo:
-    return ProjectInfo(path=str(root), name=root.name or str(root), branch=current_branch(root))
+    top = git_ops.repo_root(root)
+    return ProjectInfo(
+        path=str(root),
+        name=root.name or str(root),
+        branch=current_branch(root),
+        repo_root=None if top is None else str(top),
+    )
 
 
 def _suggestion() -> str | None:
@@ -962,8 +1069,15 @@ def _current_view() -> CurrentProject:
             locked=locked,
             problem=str(exc) if remembered else None,
             suggestion=None if locked else _suggestion(),
+            allow_file_urls=git_ops.allow_file_urls(),
+            git_available=git_ops.git_available(),
         )
-    return CurrentProject(project=_project_info(root), locked=locked)
+    return CurrentProject(
+        project=_project_info(root),
+        locked=locked,
+        allow_file_urls=git_ops.allow_file_urls(),
+        git_available=git_ops.git_available(),
+    )
 
 
 @app.get("/api/projects/current", response_model=CurrentProject)
@@ -991,7 +1105,9 @@ def choose_project(payload: ChooseProjectRequest) -> CurrentProject:
 def create_project(payload: CreateProjectRequest) -> CurrentProject:
     """Story 1.5a: make a new, empty folder and open it as the project.
     Refuses a name that already exists there. If the choice can't be saved,
-    the new folder is removed again."""
+    the new folder is removed again. Story 1.5b: with `init`, also `git init`
+    it (no commit) unless it is inside a repo already; when that fails the
+    folder is kept and opened, and `git_error` says why."""
     _check_unlocked()
     created = create_folder(payload.parent, payload.name)
     try:
@@ -1002,7 +1118,19 @@ def create_project(payload: CreateProjectRequest) -> CurrentProject:
         except OSError:
             pass
         raise
-    return _current_view()
+    git_error = notice = None
+    if payload.init:
+        top = git_ops.repo_root(created)
+        if top is not None:
+            notice = f"No new repo: this folder is already in the git repo at {top}."
+        else:
+            try:
+                git_ops.init_repo(created)
+            except GitError as exc:
+                git_error = f"The folder was created, but no git repo was made: {exc}"
+    view = _current_view()
+    view.git_error, view.notice = git_error, notice
+    return view
 
 
 @app.get("/api/projects/recent", response_model=RecentProjects)
@@ -1028,3 +1156,123 @@ def browse_folders(path: str | None = Query(default=None, max_length=4096), show
     """Story 1.5a: the folders in a folder (home when none is given), at
     most 500, for picking a project. Never lists files."""
     return list_folders(path, show_hidden)
+
+
+# --- Story 1.5b: git actions ----------------------------------------------
+
+
+@app.post("/api/projects/clone", response_model=CloneView)
+def start_clone(payload: CloneRequest) -> CloneView:
+    """Story 1.5b: clone a repo into `parent/name` with the developer's own
+    git setup, in the background; poll its progress. https, ssh and
+    `user@host:path` URLs only. The target must not exist or be empty. The
+    cloned folder gets 1.5a's checks: not in the app's repo, and a broad
+    result needs `confirm_broad`. It never becomes the project by itself:
+    on success the chooser opens it."""
+    _check_unlocked()
+    git_ops.check_clone_url(payload.url)
+    target = git_ops.clone_target(payload.parent, payload.name)
+    warning = needs_confirm(target)
+    if warning is not None and not payload.confirm_broad:
+        raise BroadFolderError(warning)
+    return git_ops.start_clone(payload.url, target).view()
+
+
+class CloneNotFoundError(Exception):
+    pass
+
+
+@app.exception_handler(CloneNotFoundError)
+async def handle_clone_not_found(request: Request, exc: CloneNotFoundError) -> JSONResponse:
+    return JSONResponse(
+        status_code=404,
+        content=ErrorEnvelope(
+            error_code="project.clone_not_found",
+            message="The clone was lost; check the folder and try again.",
+        ).model_dump(),
+    )
+
+
+@app.get("/api/projects/clone/{job_id}", response_model=CloneView)
+def read_clone(job_id: str) -> CloneView:
+    """Story 1.5b: a clone's state and git's latest progress line."""
+    job = git_ops.get_clone(job_id)
+    if job is None:
+        raise CloneNotFoundError()
+    return job.view()
+
+
+@app.delete("/api/projects/clone/{job_id}", response_model=CloneView)
+def cancel_clone(job_id: str) -> CloneView:
+    """Story 1.5b: stop a clone; its partial folder is removed. `cancelling`
+    while the clean-up is still going."""
+    job = git_ops.cancel_clone(job_id)
+    if job is None:
+        raise CloneNotFoundError()
+    return job.view()
+
+
+@app.get("/api/projects/branches", response_model=BranchList)
+def read_branches() -> BranchList:
+    """Story 1.5b: the current project's local branches, then remote ones
+    not yet local, as of the last fetch (the app never fetches)."""
+    return git_ops.list_branches(current_project_root())
+
+
+def _resolved_or_none(path: str) -> Path | None:
+    try:
+        return Path(path).resolve()
+    except (OSError, RuntimeError):
+        return None
+
+
+def _check_no_run(root: Path, redis_client: redis.Redis, action: str) -> None:
+    """RunExecutingError when a run may be using this project's repo: one
+    not finished (or of unknown status) whose folder is in the same repo
+    (not a nested one). When runs can't be read, a confirm too."""
+    top = git_ops.repo_root(root) or root
+    try:
+        runs = list_runs(redis_client)
+    except StoreUnavailableError:
+        raise RunExecutingError(RUN_UNKNOWN_WARNINGS[action], "project.run_unknown") from None
+    for run in runs:
+        if not run.project_root or run.status in TERMINAL_STATUSES:
+            continue
+        path = _resolved_or_none(run.project_root)
+        if path is None or not (path == top or top in path.parents):
+            continue
+        if path != top and path.exists() and (git_ops.repo_root(path) or path) != top:
+            continue  # a nested repo of its own
+        raise RunExecutingError(RUN_EXECUTING_WARNINGS[action])
+
+
+@app.post("/api/projects/branch", response_model=BranchChange)
+def change_branch(payload: BranchRequest, redis_client: redis.Redis = Depends(get_redis)) -> BranchChange:
+    """Story 1.5b: switch to a branch (a remote one gets a local tracking
+    branch) or create one from the current branch. Refused with changes to
+    tracked files; the app never stashes, discards or commits. While a run
+    of this project may be executing, needs `confirm_running`."""
+    _check_unlocked()
+    root = current_project_root()
+    if not payload.confirm_running:
+        _check_no_run(root, redis_client, "create" if payload.create else "switch")
+    if payload.create:
+        git_ops.create_branch(root, payload.name)
+    else:
+        git_ops.switch_branch(root, payload.name)
+    return BranchChange(current=_current_view(), branches=git_ops.list_branches(root))
+
+
+@app.post("/api/projects/init", response_model=CurrentProject)
+def init_project_repo(
+    payload: InitRequest | None = None, redis_client: redis.Redis = Depends(get_redis)
+) -> CurrentProject:
+    """Story 1.5b: `git init` the current project (the developer's default
+    branch, no commit). Refused when it is already in a repo. While a run
+    of this project may be executing, needs `confirm_running`."""
+    _check_unlocked()
+    root = current_project_root()
+    if not (payload and payload.confirm_running):
+        _check_no_run(root, redis_client, "init")
+    git_ops.init_repo(root)
+    return _current_view()

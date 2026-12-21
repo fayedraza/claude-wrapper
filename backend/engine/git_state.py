@@ -32,6 +32,11 @@ def git_state(project_root: Path) -> tuple[str | None, bool | None]:
 
 
 def current_branch(project_root: Path) -> str | None:
-    """The checked-out branch, `HEAD` when detached, or None when the
-    folder isn't a Git repository with a commit. Read-only."""
-    return _git(project_root, "rev-parse", "--abbrev-ref", "HEAD") or None
+    """The checked-out branch (also one with no commit yet, as right after
+    `git init`), `HEAD` when detached, or None when the folder isn't a Git
+    repository. Read-only."""
+    return (
+        _git(project_root, "symbolic-ref", "-q", "--short", "HEAD")
+        or _git(project_root, "rev-parse", "--abbrev-ref", "HEAD")
+        or None
+    )

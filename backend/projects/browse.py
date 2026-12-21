@@ -146,10 +146,8 @@ def list_folders(raw: str | None, show_hidden: bool = False) -> FolderListing:
     )
 
 
-def create_folder(parent_raw: str, name: str) -> Path:
-    """Make a new, empty folder `name` inside `parent_raw`. Never reuses one
-    that already exists."""
-    parent = existing_folder(parent_raw)
+def check_folder_name(name: str) -> str:
+    """A name a new folder can have, stripped, or ProjectPathError."""
     clean = name.strip()
     if not clean:
         raise ProjectPathError("Enter a name for the new folder.")
@@ -161,6 +159,14 @@ def create_folder(parent_raw: str, name: str) -> Path:
         or len(clean.encode()) > 255
     ):
         raise ProjectPathError("That name can't be used for a folder.")
+    return clean
+
+
+def create_folder(parent_raw: str, name: str) -> Path:
+    """Make a new, empty folder `name` inside `parent_raw`. Never reuses one
+    that already exists."""
+    parent = existing_folder(parent_raw)
+    clean = check_folder_name(name)
     target = parent / clean
     if is_app_repo(target):
         raise ProjectPathError("That is inside Claude Wrapper's own folder. Choose another place.")

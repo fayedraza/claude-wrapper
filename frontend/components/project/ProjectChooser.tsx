@@ -12,36 +12,47 @@ import {
   type CurrentProject,
   type RecentProject,
 } from "@/lib/projects-api";
+import CloneForm from "./CloneForm";
 import FolderBrowser from "./FolderBrowser";
+import { INPUT, LABEL, PRIMARY, SECONDARY } from "./styles";
+
+export interface ChosenOptions {
+  /** Show the git step next (branch step, or the offer to make a repo), as after opening or cloning. */
+  gitStep?: boolean;
+  /** It was just cloned: the branch step says which branch was checked out. */
+  cloned?: boolean;
+  /** Something to tell in the header area, e.g. `git init` failed. */
+  notice?: string | null;
+}
 
 interface ProjectChooserProps {
-  onChosen: (current: CurrentProject) => void;
+  /** `gitStep`: show the branch step next, as after opening or cloning. */
+  onChosen: (current: CurrentProject, options?: ChosenOptions) => void;
+  /** Test mode: file:// clone URLs are allowed; a banner says so. */
+  allowFileUrls?: boolean;
   /** Why the remembered project can't be used, if it can't. */
   problem?: string | null;
   /** A folder to offer, e.g. the one the app was started from. */
   suggestion?: string | null;
 }
 
-const LABEL = "mb-space-2 text-label font-bold uppercase tracking-wide text-text2 dark:text-text2-dark";
-const INPUT =
-  "w-full min-w-0 flex-1 rounded-md border-[1.5px] border-black/10 bg-bg px-space-3 py-space-2 font-mono text-small text-text1 focus-visible:border-accent focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 dark:border-white/10 dark:bg-bg-dark dark:text-text1-dark";
-const PRIMARY =
-  "rounded-sm bg-accent px-space-4 py-space-2 text-small font-semibold text-white shadow-[0_2px_8px_rgba(45,156,219,.28)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:opacity-50";
-const SECONDARY =
-  "rounded-sm border border-black/10 bg-surface px-space-4 py-space-2 text-small font-semibold text-text1 hover:bg-bg focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:opacity-50 dark:border-white/10 dark:bg-surface-dark dark:text-text1-dark dark:hover:bg-bg-dark";
-
 /**
  * Choose which project folder the app works on (Story 1.5a): a recent
  * project, an existing folder (pasted path or browser), or a new empty
  * folder. A broad folder (home, `/`, above home) needs a confirm first.
  */
-export default function ProjectChooser({ onChosen, problem, suggestion }: ProjectChooserProps) {
+export default function ProjectChooser({ onChosen, problem, suggestion, allowFileUrls }: ProjectChooserProps) {
   const [recent, setRecent] = useState<RecentProject[] | null>(null);
   const [openPath, setOpenPath] = useState("");
   const [parentPath, setParentPath] = useState("");
   const [newName, setNewName] = useState("");
+  // Story 1.5b: `git init` the new folder too (no commit). On by default.
+  const [initRepo, setInitRepo] = useState(true);
   const [browsing, setBrowsing] = useState<"open" | "parent" | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [working, setWorking] = useState(false);
+  // A clone is running: the other ways to choose wait for it.
+  const [cloning, setCloning] = useState(false);
+  const busy = working || cloning;
   const [error, setError] = useState<string | null>(null);
   // A broad folder waiting on the developer's confirm: its path and warning.
   const [confirm, setConfirm] = useState<{ path: string; warning: string } | null>(null);
@@ -82,13 +93,13 @@ export default function ProjectChooser({ onChosen, problem, suggestion }: Projec
     if (!path.trim() || busy) return;
     // Another folder replaces any confirm still waiting.
     if (!confirmBroad) setConfirm(null);
-    setBusy(true);
+    setWorking(true);
     setError(null);
     try {
       const current = await chooseProject(path.trim(), confirmBroad);
       if (!mountedRef.current) return;
       setConfirm(null);
-      onChosen(current);
+      onChosen(current, { gitStep: true });
     } catch (err) {
       if (!mountedRef.current) return;
       if (err instanceof ProjectError && err.code === NEEDS_CONFIRM) {
@@ -98,22 +109,24 @@ export default function ProjectChooser({ onChosen, problem, suggestion }: Projec
         setError(err instanceof Error ? err.message : "That folder could not be opened.");
       }
     } finally {
-      if (mountedRef.current) setBusy(false);
+      if (mountedRef.current) setWorking(false);
     }
   }
 
   async function create() {
     if (!parentPath.trim() || !newName.trim() || busy) return;
     setConfirm(null);
-    setBusy(true);
+    setWorking(true);
     setError(null);
     try {
-      const current = await createProject(parentPath.trim(), newName.trim());
-      if (mountedRef.current) onChosen(current);
+      const current = await createProject(parentPath.trim(), newName.trim(), initRepo);
+      if (!mountedRef.current) return;
+      // The folder is the project now, whatever `git init` did: say what happened next to the header.
+      onChosen(current, { notice: current.git_error ?? current.notice ?? null });
     } catch (err) {
       if (mountedRef.current) setError(err instanceof Error ? err.message : "The folder could not be created.");
     } finally {
-      if (mountedRef.current) setBusy(false);
+      if (mountedRef.current) setWorking(false);
     }
   }
 
@@ -129,6 +142,15 @@ export default function ProjectChooser({ onChosen, problem, suggestion }: Projec
         </p>
         {problem && <p className="mt-space-2 text-small text-status-failed dark:text-status-failed-dark">{problem}</p>}
       </div>
+
+      {allowFileUrls && (
+        <p
+          role="note"
+          className="rounded-md border border-status-trouble/40 px-space-3 py-space-2 text-small font-semibold text-text1 dark:text-text1-dark"
+        >
+          Test mode: file:// clone URLs are allowed.
+        </p>
+      )}
 
       {error && (
         <p role="alert" className="text-small text-status-failed dark:text-status-failed-dark">
@@ -308,12 +330,37 @@ export default function ProjectChooser({ onChosen, problem, suggestion }: Projec
               placeholder="Folder name, e.g. my-app"
               className={INPUT}
             />
-            <button type="submit" className={PRIMARY} disabled={!parentPath.trim() || !newName.trim() || busy}>
+            <button
+              type="submit"
+              className={PRIMARY}
+              disabled={!parentPath.trim() || !newName.trim() || busy}
+            >
               Create and open
             </button>
           </div>
+          <label className="flex items-start gap-space-2 text-small text-text1 dark:text-text1-dark">
+            <input
+              type="checkbox"
+              checked={initRepo}
+              onChange={(event) => setInitRepo(event.target.checked)}
+              className="mt-[3px]"
+              aria-describedby="project-new-init-note"
+            />
+            <span>
+              Create a git repo
+              <span id="project-new-init-note" className="block text-text2 dark:text-text2-dark">
+                Creates a git repo in the new folder (no commit). Uncheck to skip.
+              </span>
+            </span>
+          </label>
         </form>
       </div>
+
+      <CloneForm
+        onCloned={(current) => onChosen(current, { gitStep: true, cloned: true })}
+        onRunningChange={setCloning}
+        disabled={working}
+      />
     </section>
   );
 }

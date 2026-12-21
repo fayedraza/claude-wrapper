@@ -5,7 +5,8 @@ import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 
 import PermissionManagerDrawer from "@/components/permission-manager/PermissionManagerDrawer";
 import PreflightChecklist from "@/components/preflight/PreflightChecklist";
-import ProjectChooser from "@/components/project/ProjectChooser";
+import BranchStep from "@/components/project/BranchStep";
+import ProjectChooser, { type ChosenOptions } from "@/components/project/ProjectChooser";
 import ProjectChooserDrawer from "@/components/project/ProjectChooserDrawer";
 import SettingsDrawer from "@/components/settings/SettingsDrawer";
 import RunsDrawer from "@/components/run/RunsDrawer";
@@ -85,6 +86,11 @@ function HomeContent() {
 
   const [projectState, setProjectState] = useState<ProjectState>({ phase: "loading" });
   const [chooserOpen, setChooserOpen] = useState(false);
+  // Story 1.5b: the branch step (or, outside a git repo, the offer to make
+  // one); `cloned` when it follows a clone.
+  const [branchStep, setBranchStep] = useState<{ cloned: boolean } | null>(null);
+  // Story 1.5b: a line under the header, e.g. which branch agents will use.
+  const [projectNotice, setProjectNotice] = useState<string | null>(null);
   const [projectAttempt, setProjectAttempt] = useState(0);
   useEffect(() => {
     const controller = new AbortController();
@@ -114,22 +120,39 @@ function HomeContent() {
   // be planned and the drawers stay shut.
   const noProject = project === null;
   const closeChooser = useCallback(() => setChooserOpen(false), []);
+  const closeBranchStep = useCallback((branch?: string | null) => {
+    setBranchStep(null);
+    if (branch) setProjectNotice(`Agents will use ${branch}.`);
+  }, []);
+  const allowFileUrls = projectState.phase === "loaded" && Boolean(projectState.current.allow_file_urls);
 
   // A plan belongs to the project it was made in, so a switch drops it,
   // with any open review and the run on show. A run already going is
-  // untouched: it keeps its own project.
-  function handleProjectChosen(current: CurrentProject) {
+  // untouched: it keeps its own project. Story 1.5b: after opening or
+  // cloning a git repo, the branch step follows.
+  function handleProjectChosen(current: CurrentProject, options: ChosenOptions = {}) {
     decomposeAbortRef.current?.abort();
     inFlightIntentRef.current = null;
     setDecomposeState({ phase: "idle" });
     closeOverlays();
     if (openRunId !== null) window.history.pushState(null, "", "/");
     setProjectState({ phase: "loaded", current });
+    setProjectNotice(options.notice ?? null);
+    const opened = current.project;
+    // A git repo gets the branch step; a folder outside any repo the offer to make one.
+    if (
+      options.gitStep &&
+      opened &&
+      (opened.repo_root || (opened.repo_root === null && current.git_available !== false))
+    ) {
+      setBranchStep({ cloned: Boolean(options.cloned) });
+    }
   }
 
   // One overlay at a time: each has its own Escape/Tab listener.
   function closeOverlays() {
     setChooserOpen(false);
+    setBranchStep(null);
     setSettingsOpen(false);
     setPermissionsOpen(false);
     setRunsOpen(false);
@@ -213,14 +236,39 @@ function HomeContent() {
             >
               {project.name}
             </span>
-            {project.branch && (
-              <span
-                title="Current Git branch"
+            {(project.branch || project.repo_root) && (
+              <button
+                type="button"
+                title={
+                  project.repo_root && project.repo_root !== project.path
+                    ? `Current Git branch of ${project.repo_root}. Choose a branch`
+                    : "Current Git branch. Choose a branch"
+                }
                 data-testid="current-branch"
-                className="truncate rounded-full border border-black/10 px-space-2 font-mono text-small text-text2 dark:border-white/10 dark:text-text2-dark"
+                onClick={() => {
+                  closeOverlays();
+                  setBranchStep({ cloned: false });
+                }}
+                className="truncate rounded-full border border-black/10 px-space-2 font-mono text-small text-text2 hover:bg-surface focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 dark:border-white/10 dark:text-text2-dark dark:hover:bg-surface-dark"
               >
-                {project.branch === "HEAD" ? "detached HEAD" : project.branch}
-              </span>
+                {!project.branch ? "No branch" : project.branch === "HEAD" ? "No branch (detached)" : project.branch}
+              </button>
+            )}
+            {!project.branch &&
+              project.repo_root === null &&
+              projectState.phase === "loaded" &&
+              projectState.current.git_available !== false && (
+              <button
+                type="button"
+                data-testid="create-repo"
+                onClick={() => {
+                  closeOverlays();
+                  setBranchStep({ cloned: false });
+                }}
+                className="truncate rounded-full border border-dashed border-black/20 px-space-2 text-small text-text2 hover:bg-surface focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 dark:border-white/20 dark:text-text2-dark dark:hover:bg-surface-dark"
+              >
+                Create a git repo here
+              </button>
             )}
             <button
               type="button"
@@ -272,6 +320,23 @@ function HomeContent() {
           </button>
         </div>
       </header>
+      {project && projectNotice && (
+        <div
+          role="status"
+          data-testid="project-notice"
+          className="flex items-center gap-space-2 border-b border-black/5 px-space-5 py-space-2 text-small text-text2 dark:border-white/10 dark:text-text2-dark"
+        >
+          <span className="min-w-0 flex-1">{projectNotice}</span>
+          <button
+            type="button"
+            aria-label="Dismiss"
+            onClick={() => setProjectNotice(null)}
+            className="rounded-sm px-space-2 text-text2 hover:bg-surface focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent dark:text-text2-dark dark:hover:bg-surface-dark"
+          >
+            &times;
+          </button>
+        </div>
+      )}
 
       <main
         className={`mx-auto flex w-full flex-1 flex-col px-space-5 py-space-6 ${
@@ -299,6 +364,7 @@ function HomeContent() {
             onChosen={handleProjectChosen}
             problem={projectState.current.problem}
             suggestion={projectState.current.suggestion}
+            allowFileUrls={allowFileUrls}
           />
         )}
         {!noProject && (
@@ -422,6 +488,15 @@ function HomeContent() {
           onChosen={handleProjectChosen}
           problem={projectState.phase === "loaded" ? projectState.current.problem : null}
           suggestion={projectState.phase === "loaded" ? projectState.current.suggestion : null}
+          allowFileUrls={allowFileUrls}
+        />
+      )}
+      {branchStep && project && (
+        <BranchStep
+          project={project}
+          cloned={branchStep.cloned}
+          onClose={closeBranchStep}
+          onChanged={(current) => setProjectState({ phase: "loaded", current })}
         />
       )}
       <SettingsDrawer open={settingsOpen} onClose={() => setSettingsOpen(false)} />
