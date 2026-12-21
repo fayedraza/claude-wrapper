@@ -79,6 +79,9 @@ from brain.settings_router.models import (
 )
 from brain.settings_router.router import SettingsPathError, classify_request
 from brain.settings_router.summary import get_current_configuration
+from dynamic_tools.discovery import clean_text, discover_servers, known_servers
+from dynamic_tools.models import ConfiguredServer
+from dynamic_tools.scrub import scrub_known
 from engine.agent_call import AgentClientFactory
 from engine.errors import (
     AgentNotInTroubleError,
@@ -637,6 +640,20 @@ def propose_settings(
         raise anthropic.AnthropicError(message) from exc
 
 
+def _servers_for_planning(project_root: Path) -> list[ConfiguredServer]:
+    """The project's MCP servers for the planner. Any failure to read or
+    start them means planning without servers, with a scrubbed warning,
+    never a 500."""
+    try:
+        return discover_servers(project_root)
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:  # noqa: BLE001 -- planning must not depend on MCP servers
+        detail = scrub_known(clean_text(str(exc)))[:200]
+        logger.warning("Planning without MCP servers: couldn't list them (%s: %s)", type(exc).__name__, detail)
+        return []
+
+
 @app.post("/api/meta-planner/decompose", response_model=PlannedBlueprint)
 def decompose(
     payload: DecomposeRequest,
@@ -649,16 +666,26 @@ def decompose(
     (main orchestrator + subagents). Story 3.1b: the blueprint is stored
     server-side (24 h) and returned with its `plan_id`.
 
-    No `.claude/` write and nothing executes. The project root is
+    No `.claude/` write and no agent runs. The project root is
     `claude_dir`'s parent -- the same repo root `get_claude_dir()` resolves
     relative to.
+
+    Story 4.1a: planning does start the project's approved configured MCP
+    servers (only those Claude Code would start, and the policy allows)
+    just to list their tools, then stops them, and gives the planner their
+    names and tools -- never their configuration. If that fails, planning
+    goes on without servers.
     """
     project_root = claude_dir.parent.resolve()
     # Check the plan store first, so a down Redis costs no Claude call.
     with redis_call():
         redis_client.ping()
+    # A blank intent is rejected before any server is started.
+    if not payload.intent.strip():
+        raise MetaPlannerValidationError("intent must not be blank")
+    mcp_servers = _servers_for_planning(project_root)
     try:
-        blueprint = decompose_task(payload.intent, project_root, client, model=model.model)
+        blueprint = decompose_task(payload.intent, project_root, client, model=model.model, mcp_servers=mcp_servers)
     except MetaPlannerLLMError as exc:
         message = model_rejection_message(exc.__cause__, model) if exc.__cause__ else None
         if message is None:
@@ -688,7 +715,13 @@ def preflight_checklist(
     project is current now."""
     plan = load_plan(redis_client, payload.plan_id)
     project_root = _plan_project(redis_client, payload.plan_id)
-    return build_checklist(agents_to_run(plan, load_resume_note(redis_client, payload.plan_id)), project_root / ".claude")
+    # Story 4.1a: servers from config and the discovery cache only --
+    # building the checklist never starts one.
+    return build_checklist(
+        agents_to_run(plan, load_resume_note(redis_client, payload.plan_id)),
+        project_root / ".claude",
+        known_servers(project_root),
+    )
 
 
 @app.post("/api/runs", response_model=StartRunResponse)

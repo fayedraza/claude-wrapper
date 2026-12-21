@@ -8,7 +8,18 @@
  */
 
 import { apiFetch, LLM_TIMEOUT_MS } from "@/lib/api-fetch";
+import type { ServerScope, ServerTool } from "@/lib/preflight-api";
 import { readErrorMessage } from "@/lib/settings-api";
+
+/** Story 4.1a: the configured server an `mcp` node uses -- never its
+ * configuration. Always server-filled. */
+export interface ServerSummary {
+  name: string;
+  scope: ServerScope;
+  tools: ServerTool[];
+  tools_truncated?: boolean;
+  uses_credentials: boolean;
+}
 
 /** A subtopic node in an agent's context graph (Story 2.2). Execution/
  * telemetry fields (`status`, `telemetry`, `live_stream`, `checkpoint_ref`)
@@ -28,6 +39,9 @@ export interface ContextGraphNode {
    * (vs. merely supplementary). Used as-is -- unlike `flight_path` below,
    * never overwritten server-side. */
   required: boolean;
+  /** Story 4.1a: set on `mcp` nodes from the developer's own servers;
+   * missing on plans made before it. */
+  mcp_server?: ServerSummary | null;
   status: string | null;
   telemetry: Record<string, unknown> | null;
   live_stream: Record<string, unknown> | null;

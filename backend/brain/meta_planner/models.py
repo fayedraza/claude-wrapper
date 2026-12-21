@@ -26,6 +26,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from dynamic_tools.models import ServerSummary
+
 
 class Node(BaseModel):
     """One subtopic node in an agent's context graph (Story 2.2).
@@ -54,15 +56,17 @@ class Node(BaseModel):
         description=(
             "Where this node's context comes from. 'codebase_file' only "
             "when the project snapshot shows real source files to cite -- "
-            "never invent a path for a new/empty codebase. 'mcp' is always "
-            "LLM-proposed (no real MCP registry exists yet)."
+            "never invent a path for a new/empty codebase. 'mcp' only for "
+            "an available server listed under 'Your MCP servers', named "
+            "exactly in source_ref."
         )
     )
     source_ref: str | None = Field(
         default=None,
         description=(
             "A concrete reference for this node's source, e.g. a real "
-            "relative file path when source='codebase_file'. May be null "
+            "relative file path when source='codebase_file', or the exact "
+            "name of an available listed MCP server when source='mcp'. May be null "
             "for sources with no single concrete reference."
         ),
     )
@@ -82,6 +86,12 @@ class Node(BaseModel):
             "unlike the computed flight-path/cost fields on AgentSpec, this "
             "value is used as-is, never overwritten server-side."
         ),
+    )
+
+    # Story 4.1a: the configured server an `mcp` node uses -- name, scope
+    # and tools, never its configuration. Always server-filled.
+    mcp_server: ServerSummary | None = Field(
+        default=None, description="Server-filled. Always null from the Meta-Planner."
     )
 
     # Execution/telemetry fields (AD-2): pre-provisioned, always unset by

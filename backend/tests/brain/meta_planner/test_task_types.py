@@ -69,3 +69,13 @@ def test_the_planner_is_told_how_results_are_passed_on() -> None:
     assert "depends_on is the only way results are passed on" in prompt
     assert 'A "test" or "review" agent must depend on every agent whose work it tests or reviews' in prompt
     assert AgentSpec.model_fields["depends_on"].description.startswith("node_ids of other agents")
+
+
+def test_the_schema_says_mcp_nodes_name_a_listed_server() -> None:
+    """Story 4.1a: the Node schema is sent to Claude, so it must say mcp
+    nodes name a listed server, and that the server summary is ours."""
+    node = transform_schema(PlannerOutput)["$defs"]["Node"]["properties"]
+
+    assert "Your MCP servers" in node["source"]["description"]
+    assert "LLM-proposed" not in node["source"]["description"]
+    assert node["mcp_server"]["description"].startswith("Server-filled")

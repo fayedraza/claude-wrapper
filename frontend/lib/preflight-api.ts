@@ -12,6 +12,40 @@ import { readErrorMessage } from "@/lib/settings-api";
 
 export type PreflightItemKind = "file" | "mcp";
 
+/** Story 4.1a: one tool of a configured MCP server. */
+export interface ServerTool {
+  name: string;
+  description: string;
+  /** True unless the tool declares itself read-only. */
+  can_make_changes: boolean;
+}
+
+/** Where a configured MCP server is set up in Claude Code. */
+export type ServerScope = "project" | "local" | "user" | "managed";
+
+/** A configured server's status (backend `dynamic_tools/models.py`). */
+export type ServerStatus =
+  | "available"
+  | "not_approved"
+  | "blocked"
+  | "missing_env"
+  | "invalid_config"
+  | "unsupported"
+  | "failed"
+  | "not_checked";
+
+/** A planned server, re-checked against the config when the checklist is built. */
+export type PlannedServerStatus = "available" | "no_longer_configured" | "no_longer_approved";
+
+/** A configured server the plan doesn't use. */
+export interface OtherServer {
+  name: string;
+  scope: ServerScope;
+  status: ServerStatus;
+  /** Plain words, scrubbed of credentials. */
+  reason: string | null;
+}
+
 /** One file or MCP item an agent needs or could use. Identity is
  * `(agent_id, node_id)`: node ids are only unique within one agent. */
 export interface PreflightItem {
@@ -34,6 +68,22 @@ export interface PreflightItem {
   /** The initial checked state: needed items (unless sensitive, outside the
    * project or unnamed) and items matching a saved grant. */
   pre_approved: boolean;
+  /** Story 4.1a, MCP items from the developer's own configuration only
+   * (null for files and for plans made before it), e.g. "existing: your
+   * server". Never the server's configuration. */
+  /** The explicit marker for an MCP item from the developer's own config. */
+  configured_server?: boolean;
+  source_label?: string | null;
+  scope?: ServerScope | null;
+  status?: PlannedServerStatus | null;
+  tools?: ServerTool[];
+  /** The server had more tools than were listed. */
+  tools_truncated?: boolean;
+  /** The server's configuration has env or headers. */
+  uses_credentials?: boolean;
+  /** A saved grant has this name, but the server comes from the project's
+   * .mcp.json, so the grant doesn't pre-approve it. */
+  grant_name_only?: boolean;
 }
 
 export interface PreflightAgentGroup {
@@ -43,6 +93,8 @@ export interface PreflightAgentGroup {
 
 export interface PreflightChecklist {
   agents: PreflightAgentGroup[];
+  /** Story 4.1a: configured servers the plan doesn't use. */
+  other_servers?: OtherServer[];
 }
 
 export interface PreflightDecision {

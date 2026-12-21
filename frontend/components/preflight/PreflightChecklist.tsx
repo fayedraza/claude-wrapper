@@ -7,6 +7,7 @@ import type { PlannedBlueprint } from "@/lib/meta-planner-api";
 import {
   getPreflightChecklist,
   type PreflightChecklist as PreflightChecklistData,
+  type OtherServer,
   type PreflightItem,
 } from "@/lib/preflight-api";
 import { startRun } from "@/lib/runs-api";
@@ -36,12 +37,99 @@ function itemKey(item: Pick<PreflightItem, "agent_id" | "node_id">): string {
   return `${item.agent_id}\u0000${item.node_id}`;
 }
 
+/** Story 4.1a: an MCP item from the developer's own configuration. */
+function isConfiguredServer(item: PreflightItem): boolean {
+  return item.kind === "mcp" && item.configured_server === true;
+}
+
+const CREDENTIALS_NOTE =
+  "This server uses credentials from your configuration; they're never sent to Claude or shown.";
+const GRANT_NAME_ONLY_NOTE = "Matches a saved permission's name, but it comes from this project's .mcp.json.";
+
 function itemNote(item: PreflightItem): string {
+  if (isConfiguredServer(item)) {
+    return item.saved_grant ? "Agents can't call tools yet. Matches a saved grant." : "Agents can't call tools yet.";
+  }
   if (item.unnamed) return "Read-only MCP access. The plan did not name this server.";
   if (item.kind === "mcp") {
     return item.saved_grant ? "Read-only MCP access. Matches a saved grant." : "Read-only MCP access.";
   }
   return item.saved_grant ? "Read access only. Matches a saved grant." : "Read access only.";
+}
+
+/** A planned server that changed since planning (with the trouble-colour
+ * flag, never colour alone). */
+function serverStatusNote(item: PreflightItem): string | null {
+  if (!isConfiguredServer(item)) return null;
+  if (item.status === "no_longer_configured") {
+    return "No longer configured — this server isn't in your Claude Code configuration any more.";
+  }
+  if (item.status === "no_longer_approved") {
+    return "No longer approved — Claude Code or your organisation's policy no longer allows this server.";
+  }
+  return null;
+}
+
+/** The expandable tool list of a configured server, each tool flagged in
+ * text when it can make changes. Outside the row's label, so opening it
+ * never toggles the checkbox. */
+function ServerTools({ item }: { item: PreflightItem }) {
+  const tools = item.tools ?? [];
+  const changing = tools.filter((tool) => tool.can_make_changes).length;
+  const incomplete = item.tools_truncated ? " (the server has more tools than were listed)" : "";
+  if (tools.length === 0) {
+    return (
+      <p className="pb-space-2 pl-[38px] text-label text-text2 dark:text-text2-dark">
+        This server lists no tools.{incomplete}
+      </p>
+    );
+  }
+  return (
+    <details className="pb-space-2 pl-[38px] text-label text-text2 dark:text-text2-dark">
+      <summary className="cursor-pointer rounded-sm font-semibold text-text1 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 dark:text-text1-dark">
+        {tools.length} tool{tools.length === 1 ? "" : "s"}
+        {changing > 0 ? `, ${changing} can make changes` : ", all read-only"}
+        {incomplete}
+      </summary>
+      <ul aria-label={`Tools of ${item.target}`} className="mt-space-1 flex flex-col gap-[3px]">
+        {tools.map((tool, index) => (
+          <li key={`${tool.name}\u0000${index}`} className="flex flex-wrap items-baseline gap-space-2">
+            <span className="font-mono text-[12px] text-text1 dark:text-text1-dark">{tool.name}</span>
+            {tool.can_make_changes && (
+              <span className="rounded-full border border-status-trouble px-space-2 py-[1px] text-[11px] font-semibold text-text1 dark:border-status-trouble-dark dark:text-text1-dark">
+                can make changes
+              </span>
+            )}
+            {tool.description && <span className="min-w-0 basis-full">{tool.description}</span>}
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
+/** Story 4.1a: configured servers the plan doesn't use, each with its
+ * status in words. */
+function OtherServers({ servers }: { servers: OtherServer[] }) {
+  return (
+    <section aria-labelledby="preflight-other-servers" className="border-t border-black/5 py-space-4 dark:border-white/10">
+      <h3 id="preflight-other-servers" className="text-small font-bold text-text1 dark:text-text1-dark">
+        Your other MCP servers
+      </h3>
+      <p className="mt-[2px] text-label text-text2 dark:text-text2-dark">Configured, but not used by this plan.</p>
+      <ul className="mt-space-2 flex flex-col gap-[3px]">
+        {servers.map((server, index) => (
+          <li key={`${server.name}\u0000${index}`} className="flex flex-wrap items-baseline gap-space-2 text-label">
+            <span className="font-mono text-[12px] font-semibold text-text1 dark:text-text1-dark">{server.name}</span>
+            <span className="text-text2 dark:text-text2-dark">({server.scope} scope)</span>
+            <span className="text-text2 dark:text-text2-dark">
+              {server.reason ?? (server.status === "available" ? "Available" : server.status)}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
 }
 
 /** The text that goes with the trouble-colour flag (never colour alone). */
@@ -162,6 +250,7 @@ export default function PreflightChecklist({
   }, [blueprint.plan_id, loadAttempt]);
 
   const groups = checklistState.phase === "loaded" ? checklistState.checklist.agents : [];
+  const otherServers = checklistState.phase === "loaded" ? (checklistState.checklist.other_servers ?? []) : [];
   const allItems = groups.flatMap((group) => group.items);
   const approvedCount = allItems.filter((item) => approved.has(itemKey(item))).length;
   const agentsById = new Map(blueprint.agents.map((agent) => [agent.node_id, agent]));
@@ -310,53 +399,77 @@ export default function PreflightChecklist({
                     {group.items.map((item) => {
                       const key = itemKey(item);
                       const checked = approved.has(key);
+                      const configured = isConfiguredServer(item);
                       return (
-                        <label
-                          key={key}
-                          className="flex cursor-pointer items-start gap-space-3 rounded-md px-space-2 py-space-2 hover:bg-bg dark:hover:bg-bg-dark"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={(event) => toggle(item, event.target.checked)}
-                            className="mt-[2px] h-[18px] w-[18px] flex-shrink-0 cursor-pointer rounded-sm accent-accent focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                          />
-                          <span className="min-w-0 flex-1">
-                            <span className="flex flex-wrap items-center gap-space-2">
-                              <span
-                                className={
-                                  item.unnamed
-                                    ? "text-[13px] font-semibold italic text-text2 dark:text-text2-dark"
-                                    : "break-all font-mono text-[13px] font-semibold text-text1 dark:text-text1-dark"
-                                }
-                              >
-                                {item.target}
+                        <div key={key}>
+                          <label
+                            className="flex cursor-pointer items-start gap-space-3 rounded-md px-space-2 py-space-2 hover:bg-bg dark:hover:bg-bg-dark"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(event) => toggle(item, event.target.checked)}
+                              className="mt-[2px] h-[18px] w-[18px] flex-shrink-0 cursor-pointer rounded-sm accent-accent focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                            />
+                            <span className="min-w-0 flex-1">
+                              <span className="flex flex-wrap items-center gap-space-2">
+                                <span
+                                  className={
+                                    item.unnamed
+                                      ? "text-[13px] font-semibold italic text-text2 dark:text-text2-dark"
+                                      : "break-all font-mono text-[13px] font-semibold text-text1 dark:text-text1-dark"
+                                  }
+                                >
+                                  {item.target}
+                                </span>
+                                <span
+                                  className={
+                                    item.kind === "mcp"
+                                      ? "rounded-full bg-status-completed/15 px-space-2 py-[2px] text-[10px] font-bold uppercase tracking-wide text-[#1F7A45] dark:text-status-completed-dark"
+                                      : "rounded-full bg-accent/12 px-space-2 py-[2px] text-[10px] font-bold uppercase tracking-wide text-[#1D6FA0] dark:text-status-executing-dark"
+                                  }
+                                >
+                                  {item.kind === "mcp" ? "mcp server" : "read"}
+                                </span>
+                                {configured && (
+                                  <span className="text-label text-text2 dark:text-text2-dark">
+                                    {item.source_label}
+                                    {item.scope ? ` (${item.scope} scope)` : ""}
+                                  </span>
+                                )}
+                                {!item.required && (
+                                  <span className="rounded-full border border-black/15 px-space-2 py-[1px] text-label text-text2 dark:border-white/15 dark:text-text2-dark">
+                                    optional
+                                  </span>
+                                )}
                               </span>
-                              <span
-                                className={
-                                  item.kind === "mcp"
-                                    ? "rounded-full bg-status-completed/15 px-space-2 py-[2px] text-[10px] font-bold uppercase tracking-wide text-[#1F7A45] dark:text-status-completed-dark"
-                                    : "rounded-full bg-accent/12 px-space-2 py-[2px] text-[10px] font-bold uppercase tracking-wide text-[#1D6FA0] dark:text-status-executing-dark"
-                                }
-                              >
-                                {item.kind === "mcp" ? "mcp server" : "read"}
-                              </span>
-                              {!item.required && (
-                                <span className="rounded-full border border-black/15 px-space-2 py-[1px] text-label text-text2 dark:border-white/15 dark:text-text2-dark">
-                                  optional
+                              {sensitiveNote(item) && (
+                                <span className="mt-[3px] block text-label font-semibold text-status-trouble dark:text-status-trouble-dark">
+                                  {sensitiveNote(item)}
                                 </span>
                               )}
-                            </span>
-                            {sensitiveNote(item) && (
-                              <span className="mt-[3px] block text-label font-semibold text-status-trouble dark:text-status-trouble-dark">
-                                {sensitiveNote(item)}
+                              {serverStatusNote(item) && (
+                                <span className="mt-[3px] block text-label font-semibold text-status-trouble dark:text-status-trouble-dark">
+                                  {serverStatusNote(item)}
+                                </span>
+                              )}
+                              {configured && item.grant_name_only && (
+                                <span className="mt-[3px] block text-label text-text2 dark:text-text2-dark">
+                                  {GRANT_NAME_ONLY_NOTE}
+                                </span>
+                              )}
+                              {configured && item.uses_credentials && (
+                                <span className="mt-[3px] block text-label text-text2 dark:text-text2-dark">
+                                  {CREDENTIALS_NOTE}
+                                </span>
+                              )}
+                              <span className="mt-[3px] block text-label text-text2 dark:text-text2-dark">
+                                {itemNote(item)}
                               </span>
-                            )}
-                            <span className="mt-[3px] block text-label text-text2 dark:text-text2-dark">
-                              {itemNote(item)}
                             </span>
-                          </span>
-                        </label>
+                          </label>
+                          {configured && <ServerTools item={item} />}
+                        </div>
                       );
                     })}
                   </div>
@@ -364,6 +477,8 @@ export default function PreflightChecklist({
               </section>
             );
           })}
+
+          {otherServers.length > 0 && <OtherServers servers={otherServers} />}
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-space-3 border-t border-black/5 bg-bg px-space-5 py-space-4 dark:border-white/10 dark:bg-bg-dark">
