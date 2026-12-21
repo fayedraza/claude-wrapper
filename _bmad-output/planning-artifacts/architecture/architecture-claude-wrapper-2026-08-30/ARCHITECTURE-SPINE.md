@@ -4,11 +4,11 @@ type: architecture-spine
 purpose: build-substrate
 altitude: feature
 paradigm: 'orchestrator-worker (supervisor)'
-scope: 'Governs all 9 features / FR-1 through FR-26 from the finalized Claude Wrapper PRD'
+scope: 'Governs all 9 features / FR-1 through FR-32 from the finalized Claude Wrapper PRD'
 status: final
 created: '2026-08-30'
 updated: '2026-08-30'
-binds: [FR-1, FR-2, FR-3, FR-4, FR-5, FR-6, FR-7, FR-8, FR-9, FR-10, FR-11, FR-12, FR-13, FR-14, FR-15, FR-16, FR-17, FR-18, FR-19, FR-20, FR-21, FR-22, FR-23, FR-24, FR-25, FR-26]
+binds: [FR-1, FR-2, FR-3, FR-4, FR-5, FR-6, FR-7, FR-8, FR-9, FR-10, FR-11, FR-12, FR-13, FR-14, FR-15, FR-16, FR-17, FR-18, FR-19, FR-20, FR-21, FR-22, FR-23, FR-24, FR-25, FR-26, FR-27, FR-28, FR-29, FR-30, FR-31, FR-32]
 sources:
   - _bmad-output/planning-artifacts/prds/prd-claude-wrapper-2026-08-30/prd.md
   - _bmad-output/planning-artifacts/prds/prd-claude-wrapper-2026-08-30/addendum.md
@@ -66,9 +66,10 @@ graph TD
 
 ### AD-6 — No OS-level sandboxing beyond Permission Manager grants; process-liveness is in-memory by design [extends PRD §9]
 
-- **Binds:** FR-16, FR-23, FR-24, FR-25
+- **Binds:** FR-16, FR-23, FR-24, FR-25, FR-27, AD-10
 - **Prevents:** an implementer adding (or assuming the need for) OS-level process sandboxing that the PRD explicitly scoped out of v1; and a builder trying to persist process ownership into Redis, which would let a restarted backend mistakenly reassert control over a PID the OS has since reassigned to an unrelated process.
 - **Rule:** spawned FastMCP processes — including synthesized bridges — get no additional OS-level sandboxing. "Isolated" means logically scoped to the requesting agent (a process is only ever accessed by the agent that spawned it), not OS-sandboxed. The Permission Manager's approve/revoke flow (FR-4/5/6) is the entire v1 trust boundary. Process-to-agent ownership is tracked **in-memory only, by design** — this is an explicit, named exception to the "no in-memory-only state" convention below, because a PID is not meaningfully checkpointable. On backend restart, every previously-spawned process is treated as dead; nothing is reasserted or re-adopted — any in-flight agent work is re-verified against its last durable checkpoint (AD-9) and re-spawned from there if still needed, satisfying the process-cleanup guarantee (PRD §8) across a crash, not just a user-initiated Stop & Undo.
+- **Server lifetime and environment (added 2026-12-20):** every MCP server process, existing or custom (AD-10), runs only between its agent's start and its end — it is started with the agent and terminated when the agent completes, fails, is cancelled or is pushed past. Its environment contains only what that server is configured with, never the backend's own environment or another server's credentials. Process ownership stays in memory, and nothing is re-adopted after a restart (unchanged).
 
 ### AD-7 — Flight-path selection is a constrained local search
 
@@ -89,11 +90,17 @@ graph TD
 - **Prevents:** the Engine team building on LangGraph's opaque native checkpointer while the Gateway team assumes flat, directly-addressable per-node keys (or vice versa) — two incompatible Redis data models sharing one store, where either FR-17 Undo replay breaks or the live-status read path has no data source.
 - **Rule:** LangGraph's native Redis checkpointer (`langgraph-checkpoint-redis`) is the **sole source of truth** for replay/undo — full graph state, opaque-serialized per checkpoint, keyed by `thread_id`/checkpoint id. On every write, node-level live fields (`status`, `telemetry`, `live_stream`) are **additionally mirrored** to a flat, directly-addressable key (example shape: `node:<run_id>:<node_id>`) purely for cheap reads. The Gateway reads **only the mirror**, never the checkpoint blob, for WS/SSE streaming (FR-13–FR-15) — it never re-implements LangGraph's deserialization. Persistence mode: AOF with `appendfsync everysec` (not RDB-only, not `always`) — accepts a sub-second data-loss window on an unclean crash as the stated residual risk, in exchange for not serializing every write to disk.
 
+### AD-10 — One MCP source order and one client
+
+- **Binds:** FR-5, FR-13, FR-23, FR-24, FR-27, FR-28, FR-29, AD-6
+- **Prevents:** planning inventing servers that don't exist; existing and custom servers being found, labeled or called through different code paths, so that Pre-Flight, the live canvas, Stop & Undo or a mid-run revoke handles one kind and misses the other.
+- **Rule:** MCP servers come from one source order: the user's Claude Code configuration (the project's `.mcp.json` and the user's user and local configuration), then, if the user has turned it on, the official MCP Registry, then FastMCP (custom). A custom server is built when no existing one supports what the step needs, including when one exists but falls short. All three produce the same server record, with `origin: existing | custom`. All servers are called through one client in `backend/dynamic_tools/`. (Adopted 2026-12-20.)
+
 ### AD-11 — Saved runs are exported snapshots, never a second live store
 
 - **Binds:** FR-31, FR-32, AD-9
 - **Prevents:** live run state split between Redis and files; a run shared from another machine being able to execute code or carry its author's approvals.
-- **Rule:** while a run is active, Redis (AD-9) is the only place its state is read or written. A saved run is written from the mirror in this app's own versioned schema, never as LangGraph checkpoint data, which is tied to its library version and unsafe to load from someone else. Resuming always provisions a new run in Redis with finished agents' results pre-filled, after a fresh Pre-Flight approval. (AD-10 is reserved by the draft Epic 4 change proposal.)
+- **Rule:** while a run is active, Redis (AD-9) is the only place its state is read or written. A saved run is written from the mirror in this app's own versioned schema, never as LangGraph checkpoint data, which is tied to its library version and unsafe to load from someone else. Resuming always provisions a new run in Redis with finished agents' results pre-filled, after a fresh Pre-Flight approval.
 
 ## Consistency Conventions
 
@@ -130,12 +137,12 @@ graph TB
         GW[FastAPI Gateway<br/>HTTP + WebSocket/SSE]
         Brain["The Brain<br/>Settings Router + Meta-Planner<br/>(emits DagBlueprint, AD-8; dependency edges, AD-3)"]
         Engine["The Engine<br/>LangGraph state machine<br/>orchestrator-worker (AD-1), sole node-state writer (AD-8)"]
-        Tools["Dynamic Tools<br/>FastMCP Synthesizer<br/>(FR-23-25)"]
+        Tools["Dynamic Tools<br/>MCP client + FastMCP Synthesizer<br/>(FR-23-25, FR-27-29, AD-10)"]
     end
 
     Redis[(Redis<br/>checkpointer, AD-9)]
     FS[(Local Filesystem<br/>.claude/ + repo files)]
-    MCP[MCP Servers<br/>pre-provided + synthesized]
+    MCP[MCP Servers<br/>existing + custom]
     Telemetry[(Telemetry Collector<br/>separate minimal service, AD-4<br/>opt-in, FR-26)]
 
     UI <-->|WebSocket/SSE<br/>reads Redis mirror only, AD-9| GW
@@ -177,7 +184,7 @@ claude-wrapper/
       orchestrator/            # control tower: dispatch, sequencing (AD-3), HITL interrupts, sole status writer (AD-8)
       workers/                 # subagent execution units (unified Node model, AD-2)
       checkpoint/              # Redis-backed checkpointer + live-field mirror (AD-9)
-    dynamic_tools/             # FR-23-25: FastMCP bridge synthesis + MCP Inspector hookup
+    dynamic_tools/             # FR-23-25, FR-27-29: the one MCP client and server discovery (AD-10), FastMCP synthesis + MCP Inspector hookup
     telemetry/                 # FR-26: opt-in event emission (client side of AD-4's collector)
   telemetry-collector/         # AD-4: separate minimal service, own deploy lifecycle
 ```
@@ -186,14 +193,14 @@ claude-wrapper/
 
 | Capability / Area | Lives in | Governed by |
 | --- | --- | --- |
-| Settings (FR-1–FR-3) | `backend/brain/settings_router/`, `frontend/components/settings/` | State & cross-cutting convention (`.claude/` single source of truth) |
+| Settings (FR-1–FR-3, FR-30) | `backend/brain/settings_router/`, `frontend/components/settings/` | State & cross-cutting convention (`.claude/` single source of truth) |
 | Permission Manager (FR-4–FR-6) | `backend/gateway/`, `frontend/components/permission-manager/` | AD-6 |
 | Subagent Task Management (FR-7–FR-12) | `backend/brain/meta_planner/`, `backend/engine/orchestrator/`, `frontend/components/task-list/` | AD-1, AD-2, AD-3, AD-7, AD-8. Planning latency NFR (PRD §8) owned by `meta_planner/` — the component performing context-graph construction (AD-2) and flight-path search (AD-7) is the one accountable for the latency ceiling. |
 | Execution Engine (FR-13–FR-15) | `frontend/components/canvas/`, `backend/gateway/` (WS/SSE) | AD-2, AD-9, Naming/format conventions, Streaming latency NFR owned jointly by `backend/gateway/` (emit) and `frontend/components/canvas/` (render) — PRD §8 |
 | Human-in-the-Loop & Undo (FR-16–FR-17) | `backend/engine/orchestrator/`, `backend/engine/checkpoint/` | AD-1, AD-5, AD-6, AD-9 |
 | Question Answering (FR-18) | `frontend/components/node-inspector/`, `backend/gateway/` | AD-2 (`live_stream` fields) |
 | Post-Run Audit (FR-19–FR-22) | `frontend/app/` (audit view), `backend/engine/checkpoint/` | AD-2, AD-9, Data/formats convention |
-| Dynamic Tools (FR-23–FR-25) | `backend/dynamic_tools/` | AD-6, AD-8 (closed node graph) |
+| Dynamic Tools (FR-23–FR-25, FR-27–FR-29) | `backend/dynamic_tools/` | AD-6, AD-8 (closed node graph), AD-10 |
 | Usage Telemetry (FR-26) | `backend/telemetry/`, `telemetry-collector/` | AD-4 |
 | Resume & Share Runs (FR-31–FR-32) | `backend/engine/`, `frontend/app/` (run list), `claude-wrapper-output/` in the user's project | AD-9, AD-11 |
 

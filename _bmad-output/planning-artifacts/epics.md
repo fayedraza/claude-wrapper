@@ -39,14 +39,18 @@ FR-19: Expected vs. actual metrics summary — post-run comparison of time/token
 FR-20: Flight path replay — post-run view of the actual route taken, token usage highlighted per context node and per agent.
 FR-21: Generated files changelog — post-run changelog of files created/modified/deleted, attributed to contributing agent(s).
 FR-22: Cancelled tokens tracking — tokens from discarded/cancelled work tracked as their own Post-Run Audit line item, never folded into completed-work totals.
-FR-23: On-the-fly MCP bridge synthesis — system identifies a missing external API capability during planning and generates a compliant MCP bridge for it.
+FR-23: On-the-fly MCP bridge synthesis — system identifies during planning an external API capability that neither the user's configured MCP servers nor (if enabled) the public registry provides, or supports well enough for the task, and builds a custom server for it with FastMCP.
 FR-24: Pre-Flight approval for synthesized bridges — a synthesized bridge goes through the same Pre-Flight checklist as a pre-provided MCP server before use.
 FR-25: Generated tool debugging (MCP Inspector) — user can test/debug a synthesized bridge before it executes against a real agent.
 FR-26: Opt-in telemetry collection — user opts in (via Settings) to sharing anonymized run/outcome/delta telemetry that feeds the Success Metrics; off by default, allow-listed fields only.
+FR-27: MCP tool use — an agent can call any tool of the MCP servers approved for it in Pre-Flight during a run; each server is labeled existing or custom.
+FR-28: Configured server discovery — planning uses the MCP servers in the user's Claude Code configuration and never invents servers.
+FR-29: Public server discovery — with the user's opt-in, planning searches the official MCP Registry.
+FR-30: Project selection — the user chooses the project the app works on.
 FR-31: Reopen and resume a run — past runs are listed and can be reopened after a refresh or restart; an unfinished run can continue from its finished agents.
 FR-32: Saved run folders — a run can be saved as readable, findable files in the project, then shared through Git and opened or continued by someone else.
 
-(FR-27 to FR-30 are reserved by the draft Epic 4 change proposal, 2026-12-15.)
+(FR-27 to FR-30, reserved by the unapproved 2026-12-15 draft, were defined by the Sprint Change Proposal of 2026-12-20.)
 
 ### NonFunctional Requirements
 
@@ -83,14 +87,14 @@ UX-DR5: Purposeful, understated motion on node status changes and flight-path ad
 UX-DR6: Information architecture — a primary linear spine (Intent Submission → Task List [planned] → Pre-Flight Permission checklist → [Task List (live) ⇄ DAG Canvas, peer views of the same live run] → Post-Run Audit → Full Flight Path Replay as a drill-down), two interrupt overlays hanging off the live step (Node Inspector for `trouble`, Question-Response for `waiting_input`, both returning to wherever the user was on close), and two persistent global entry points reachable from any state (Settings, Permission Manager's mid-run revoke) — these two are NOT steps in the linear spine.
 UX-DR7: Task-list row component (used in both planned and live Task List states) — agent identity, one-line action summary, status badge, and an action cluster: view-graph (jump to DAG Canvas), stop (always available on any non-terminal agent), and a question badge visible only when that specific agent has an open question. Planned state renders dashed/no-shadow; live state renders solid with a status-tinted rail.
 UX-DR8: Node-inspector-family drawer component — a shared right-docked slide-over shell used for two distinct framings: `trouble` (push-or-cancel decision UI) and `waiting_input` (question card + free-text response + Send, no cancel action). Both states always show a telemetry stat row and the agent's live reasoning ("thinking") trace, independent of whether a question is open.
-UX-DR9: Pre-Flight Permission checklist row component — grouped per agent (not a flat list), each file/MCP item independently checkable (not all-or-nothing), sensitive files flagged distinctly, synthesized (FastMCP-generated) bridges labeled as their own distinct entry from pre-provided servers.
+UX-DR9: Pre-Flight Permission checklist row component — grouped per agent (not a flat list), each file/MCP item independently checkable (not all-or-nothing), sensitive files flagged distinctly; each MCP server shows its source as text, not color alone ("existing: your server", "existing: found online, not installed", "custom: built with FastMCP"), an expandable tool list, a "can make changes" flag on tools not declared read-only, and a credentials note.
 UX-DR10: Proposed-change card component (Settings) — target path, a category chip using exactly one of the real 8 `target_category` backend values (`team_instructions`/`local_instructions`/`settings.json`/`settings.local.json`/`rule`/`skill`/`command`/`agent` — never an invented label, never an MCP grant), an action badge (create/update/revoke), a plain-language summary, and a content preview, gated behind an explicit Approve & Apply / Reject pair — nothing written until approved.
 UX-DR11: Replay context-node annotation component (Full Flight Path Replay) — same visual family as the live DAG Canvas node, explicitly reframed with a persistent "Replay" badge, solid non-pulsing route lines, and a reduced legend scoped to terminal states only; token usage shown per context node and per agent, nested consistently with Post-Run Audit's numbers.
 UX-DR12: DAG Canvas connecting-line semantics — the live canvas's agent-to-agent connector lines render dependency/dispatch order (which agent releases which), NOT the context-node-level flight path (which is only made visually explicit in the Replay screen, UX-DR11). Do not wire the live canvas's lines to context-node/flight-path data.
 UX-DR13: Usage & Privacy settings section — a third section in the Settings drawer (after "Add a rule/preference" and "Currently configured"): a single opt-in toggle (off by default), one line describing exactly what's shared if enabled (run counts, per-agent completion/cancellation outcome, estimated-vs-actual token/time deltas — never file contents, prompts, or reasoning text), and a read-only summary of what's been sent so far once enabled.
 UX-DR14: Voice and tone standard — plain, grounded, factual copy across every surface; no hype language, no exclamation points, no marketing tone or celebratory/apologetic framing of agent outcomes. Warm register comes from color/shape (DESIGN.md), never copy tone.
 
-**Known UX open items (do not invent answers during story-writing — confirm or defer instead):** exact keyboard shortcut vocabulary; responsive/smaller-viewport (tablet/mobile) breakpoint behavior; Settings' "pending / not yet applied" indicator exact hex value; precise motion timing/easing values (UX-DR5); the Permission Manager's mid-run-revoke screen has confirmed behavior (UX-DR6, shares the Pre-Flight checklist row pattern per UX-DR9) but no rendered visual mock.
+**Known UX open items (do not invent answers during story-writing — confirm or defer instead):** exact keyboard shortcut vocabulary; responsive/smaller-viewport (tablet/mobile) breakpoint behavior; Settings' "pending / not yet applied" indicator exact hex value; precise motion timing/easing values (UX-DR5); the Permission Manager's mid-run-revoke screen (Story 4.2) has confirmed behavior (UX-DR6, shares the Pre-Flight checklist row pattern per UX-DR9) but no rendered visual mock; the header project picker (Story 1.5) has no mock either.
 
 ### FR Coverage Map
 
@@ -107,10 +111,14 @@ FR-10: Epic 2 - Token/time cost prediction
 FR-23: Epic 4 - On-the-fly MCP bridge synthesis
 FR-24: Epic 4 - Pre-Flight approval for synthesized bridges
 FR-25: Epic 4 - Generated tool debugging (MCP Inspector)
-FR-5: Epic 3 - Mid-run permission revoke with immediate cutoff (jointly owned with Epic 1 — see Epic 1's Story 1.4, which covers the base grant-state change; Epic 3 covers the live-agent cutoff mechanics specifically)
+FR-27: Epic 4 - MCP tool use
+FR-28: Epic 4 - Configured server discovery
+FR-29: Epic 4 - Public server discovery
+FR-30: Epic 1 - Project selection (added 2026-12-20, Story 1.5)
+FR-5: Epic 1 (no agent using it) + Epic 4 (mid-run cutoff) - Mid-run permission revoke with immediate cutoff (Epic 1's Story 1.4 covers the base grant-state change; Epic 4's Story 4.2 covers the live-agent cutoff mechanics specifically — moved from Epic 3, where it was Story 3.9, on 2026-12-20, because agents hold no live MCP access until Story 4.1)
 FR-11: Epic 3 - Control-tower sequencing
 FR-12: Epic 3 - Task list & summaries display
-FR-13: Epic 3 - Live DAG rendering
+FR-13: Epic 3 (live DAG) + Epic 4 (MCP servers in use) - Live DAG rendering (the "MCP servers in use" part moved to Story 4.1 on 2026-12-20)
 FR-14: Epic 3 - Real-time flight path tracking
 FR-15: Epic 3 - Real-time token/time telemetry
 FR-16: Epic 3 - Stop & Undo
@@ -129,7 +137,7 @@ UX-DR1 (color theme), UX-DR2 (font/monospace rule), UX-DR3 (shape/elevation), UX
 UX-DR6 (information architecture) — **Global structural constraint**, realized by the epic/story sequence itself: Settings + Permission Manager as persistent globals (Epic 1), the linear spine Pre-Flight → Live Run → Post-Run Audit → Replay (Epics 3 → 5).
 UX-DR7 (task-list row): Story 3.2
 UX-DR8 (node-inspector-family drawer, both framings): Stories 3.7, 3.8
-UX-DR9 (Pre-Flight checklist row): Stories 3.1, 4.2
+UX-DR9 (Pre-Flight checklist row): Stories 3.1, 4.1, 4.2 (mid-run revoke reuses the row pattern), 4.3, 4.5
 UX-DR10 (proposed-change card): Story 1.2
 UX-DR11 (Replay context-node annotation): Story 5.2
 UX-DR12 (DAG Canvas connecting-line semantics): Story 3.3
@@ -142,11 +150,11 @@ UX-DR13 (Usage & Privacy settings section): **Deferred to v2, alongside FR-26** 
 - *NFR ownership is made explicit per epic below so none of the 6 cross-cutting NFRs silently fall through story-writing.*
 - *The live-run epic stays merged (live visibility + live control as one epic) — confirmed deliberately, not just inherited from the UX's navigation grouping.*
 - *That epic also absorbed Pre-Flight approval (FR-4) from Epic 2 during Epic 2 story-writing, 2026-09-07 — approval and execution kickoff are now one continuous flow within it, with no dead-end between them. Epic 2 remains the critical-path epic above: it's now a pure planning/estimate preview, but every downstream epic still depends entirely on its DAG blueprint, context graphs, and flight paths.*
-- ***Epics 3 and 4 swapped, 2026-09-07*** *(during Epic 3 story-writing): Dynamic Tool Synthesis moved from 3rd to 4th, and Approve & Run a Task moved from 4th to 3rd. Reason: 2 of Dynamic Tool Synthesis's 3 FRs (FR-24, FR-25) turned out to depend on Approve & Run's Pre-Flight checklist UI and process-spawning capability — so Dynamic Tool Synthesis can no longer ship before that epic exists. Only FR-23 (bridge synthesis itself) is independent.*
+- ***Epics 3 and 4 swapped, 2026-09-07*** *(during Epic 3 story-writing): Dynamic Tool Synthesis moved from 3rd to 4th, and Approve & Run a Task moved from 4th to 3rd. Reason: Dynamic Tool Synthesis (renamed MCP Tools: Use, Find, Build on 2026-12-20) depends on Approve & Run's Pre-Flight checklist UI, where every MCP server, existing or custom, is approved — so it can no longer ship before that epic exists. (Updated 2026-12-20: the original second reason, FastMCP process spawning, no longer applies — that capability now belongs to Epic 4's own Story 4.1.)*
 
 ### Epic 1: Project Configuration, Settings & Permissions
 Configure `.claude/` via natural language, review current configuration, and manage standing file/MCP permission grants — all without ever running an agent. Fully standalone; the first surface any user touches.
-**FRs covered:** FR-1, FR-2, FR-3, FR-6 (FR-5 jointly with Epic 3 — see FR Coverage Map; FR-26 deferred to v2 — see Additional Requirements note)
+**FRs covered:** FR-1, FR-2, FR-3, FR-6, FR-30 (FR-5 jointly with Epic 4 — see FR Coverage Map; FR-26 deferred to v2 — see Additional Requirements note)
 **NFRs owned:** none directly (NFR-6 security boundary is jointly owned with Epic 3/4 — see those epics).
 
 ### Epic 2: Plan a Task
@@ -156,15 +164,15 @@ Submit a plain-language intent and watch the Meta-Planner decompose it into agen
 **Resolved during story-writing (2026-09-07):** the former "Approve & Run dead-end" open item no longer applies — Pre-Flight approval and execution kickoff both live in Epic 3 now, so there's no gap between approving and something visibly happening.
 
 ### Epic 3: Approve & Run a Task
-Approve or reject file/MCP access per item on the planned run (Epic 2's output), then watch it actually execute — DAG canvas, live flight path, live telemetry, task list — plus full intervention: stop any agent, push-or-cancel one in trouble, answer a blocking question, revoke access mid-run. Pre-Flight approval and live execution are one epic because approving now leads directly into something visibly happening, with no dead-end. Sequenced ahead of Dynamic Tool Synthesis because 2 of that epic's 3 FRs depend on capabilities this epic builds (see Epic 4's cross-epic dependency note).
-**FRs covered:** FR-4, FR-5, FR-11, FR-12, FR-13, FR-14, FR-15, FR-16, FR-17, FR-18, FR-31, FR-32
-**NFRs owned:** NFR-1 (streaming latency); NFR-2 (checkpoint durability); NFR-3 (process cleanup guarantee, including the crash/restart case); NFR-5 (cost visibility); NFR-6 (security boundary, jointly with Epic 1/4 — Pre-Flight is now the primary enforcement point). Also builds the shared FastMCP process-spawning/lifecycle capability that Epic 4's FR-25 depends on, and the Pre-Flight checklist UI that Epic 4's FR-24 depends on.
+Approve or reject file/MCP access per item on the planned run (Epic 2's output), then watch it actually execute — DAG canvas, live flight path, live telemetry, task list — plus full intervention: stop any agent, push-or-cancel one in trouble, answer a blocking question. Pre-Flight approval and live execution are one epic because approving now leads directly into something visibly happening, with no dead-end. Sequenced ahead of MCP Tools: Use, Find, Build because every MCP server that epic adds is approved in this epic's Pre-Flight checklist (see Epic 4's cross-epic dependency note). Agents in this epic call no tools, so mid-run revoke (FR-5, Story 3.9), MCP process spawning and cleanup (NFR-3) and "MCP servers in use" (FR-13) moved to Epic 4 on 2026-12-20.
+**FRs covered:** FR-4, FR-11, FR-12, FR-13 (live DAG of agents; "MCP servers in use" is Epic 4's Story 4.1), FR-14, FR-15, FR-16, FR-17, FR-18, FR-31, FR-32
+**NFRs owned:** NFR-1 (streaming latency); NFR-2 (checkpoint durability); NFR-5 (cost visibility); NFR-6 (security boundary, jointly with Epic 1/4 — Pre-Flight is now the primary enforcement point). Also builds the Pre-Flight checklist UI that Epic 4 depends on.
 
-### Epic 4: Dynamic Tool Synthesis
-When a task needs an external API with no existing MCP server, the system generates a new bridge on the fly during planning — gated through the same Pre-Flight approval as everything else (Epic 3), with debugging support before it ever touches a real agent.
-**FRs covered:** FR-23, FR-24, FR-25
-**Cross-epic dependency:** FR-23 depends only on Epic 2 (Meta-Planner) and is fully independent. **FR-24 and FR-25 both depend on Epic 3** — FR-24 needs Epic 3's Pre-Flight checklist UI to exist (a synthesized bridge is just another item in that same checklist), and FR-25 (MCP Inspector debugging, `uv run mcp dev server.py`) needs the same FastMCP process-spawning/lifecycle capability (AD-6) that Epic 3 builds for real agent execution. This is why this epic was moved to sequence after Epic 3, 2026-09-07.
-**NFRs owned:** NFR-6 (security boundary, jointly with Epic 1/3 — synthesized bridges get the same trust boundary as pre-provided servers, no exception).
+### Epic 4: MCP Tools: Use, Find, Build
+Agents call the MCP servers the developer approves in Pre-Flight. Planning uses servers that already exist (the developer's own Claude Code servers, then, if enabled, the public MCP Registry). When an API has no server, or the existing ones don't support what the task needs, it builds a custom one with FastMCP. Every server, existing or custom, goes through the same Pre-Flight approval and is labeled as one or the other. Revoking access mid-run cuts off agents using it. (Renamed from Dynamic Tool Synthesis and grown from 3 to 6 stories, 2026-12-20.)
+**FRs covered:** FR-5 (mid-run cutoff), FR-13 (MCP servers in use), FR-23, FR-24, FR-25, FR-27, FR-28, FR-29
+**Cross-epic dependency:** **Every story here depends on Epic 3's Pre-Flight checklist UI** — each server, existing or custom, is just another item in that same checklist — and planning depends on Epic 2 (Meta-Planner). Story 4.2's cutoff reuses Epic 3's Stop & Undo abort path (Story 3.6). The MCP process spawning and lifecycle (AD-6, AD-10), once planned for Epic 3, is built by Story 4.1 and reused by 4.2–4.6, including FR-25's MCP Inspector debugging (`uv run mcp dev server.py`). This epic was moved to sequence after Epic 3, 2026-09-07.
+**NFRs owned:** NFR-3 (process cleanup guarantee, including the crash/restart case — moved from Epic 3, 2026-12-20); NFR-6 (security boundary, jointly with Epic 1/3 — every server, existing or custom, gets the same trust boundary, no exception).
 
 ### Epic 5: Post-Run Audit & Results
 After a run completes: expected-vs-actual metrics, the full flight path replay, a changelog of files touched, and cancelled-token accounting kept structurally separate from completed work.
@@ -175,7 +183,7 @@ After a run completes: expected-vs-actual metrics, the full flight path replay, 
 ## Epic 1: Project Configuration, Settings & Permissions
 
 Initialize the project, then configure `.claude/` via natural language, review current configuration, and manage standing file/MCP permission grants — all without ever running an agent. Fully standalone; the first surface any user touches.
-**FRs covered:** FR-1, FR-2, FR-3, FR-6 (FR-5 jointly with Epic 3; FR-26 deferred to v2)
+**FRs covered:** FR-1, FR-2, FR-3, FR-6, FR-30 (FR-5 jointly with Epic 4; FR-26 deferred to v2)
 
 ### Story 1.1: Initialize project structure
 
@@ -234,9 +242,24 @@ So that I can review and tidy up access without needing an active task.
 **And** I can revoke any existing grant, which updates the standing grant state immediately and applies to all future runs
 **And** if no agent is currently using the revoked resource, no further action is needed — the grant is simply gone
 
-**Out of scope for this story (Epic 3 dependency):** interrupting an agent that is *actively mid-stream using* the just-revoked resource. Until Epic 3's live-run infrastructure exists, revoking a grant while it's in active use updates the stored state but does not abort the in-progress agent — it will keep running on that resource until it finishes. True "immediate cutoff" (abort stream, terminate spawned process, same path as Stop & Undo) is Epic 3's FR-5 story, which extends this one.
+**Out of scope for this story (Epic 4 dependency):** interrupting an agent that is *actively mid-stream using* the just-revoked resource. Until Epic 4's Story 4.2 exists, revoking a grant while it's in active use updates the stored state but does not abort the in-progress agent — it will keep running on that resource until it finishes. True "immediate cutoff" (abort stream, terminate spawned process, same path as Stop & Undo) is Epic 4's Story 4.2, which extends this one.
 
-**Epic 1 Summary:** 4 stories, FR-1/FR-2/FR-3/FR-6 covered, plus the base half of FR-5 (full mid-run cutoff completes in Epic 3) and the foundational project-initialization story (Story 1.1, no FR — carries the Architecture spine's greenfield setup requirement). No forward dependencies. FR-26 (opt-in telemetry) deferred to v2 — no story written for it in v1.
+### Story 1.5: Choose which project to work on
+
+As a developer,
+I want to pick the project folder in the app,
+So that plans and permissions apply to my project and not to the wrapper itself.
+
+**Acceptance Criteria:**
+
+**Given** the app is open
+**When** I choose a folder
+**Then** planning, Settings, permissions and runs all use that folder and its `.claude/`
+**And** the current project is always visible in the header, and my choice is remembered after a restart
+**And** a folder that does not exist or cannot be read is refused with a clear message
+**And** switching projects does not affect a run already in progress
+
+**Epic 1 Summary:** 5 stories, FR-1/FR-2/FR-3/FR-6/FR-30 covered, plus the base half of FR-5 (full mid-run cutoff completes in Epic 4's Story 4.2) and the foundational project-initialization story (Story 1.1, no FR — carries the Architecture spine's greenfield setup requirement). No forward dependencies. Story 1.5 was added 2026-12-20; it is independent and can be built at any point. FR-26 (opt-in telemetry) deferred to v2 — no story written for it in v1.
 
 ## Epic 2: Plan a Task
 
@@ -286,8 +309,8 @@ So that I can judge efficiency before approving anything.
 
 ## Epic 3: Approve & Run a Task
 
-Approve or reject file/MCP access per item on the planned run, then watch it actually execute — DAG canvas, live flight path, live telemetry, task list — plus full intervention: stop any agent, push-or-cancel one in trouble, answer a blocking question, revoke access mid-run.
-**FRs covered:** FR-4, FR-5, FR-11, FR-12, FR-13, FR-14, FR-15, FR-16, FR-17, FR-18, FR-31, FR-32
+Approve or reject file/MCP access per item on the planned run, then watch it actually execute — DAG canvas, live flight path, live telemetry, task list — plus full intervention: stop any agent, push-or-cancel one in trouble, answer a blocking question.
+**FRs covered:** FR-4, FR-11, FR-12, FR-13 (live DAG of agents; "MCP servers in use" moved to Story 4.1), FR-14, FR-15, FR-16, FR-17, FR-18, FR-31, FR-32
 
 ### Story 3.1: Approve Pre-Flight permissions and start a run
 
@@ -329,7 +352,7 @@ So that I can visually track the whole run at once.
 **Given** a run is in progress
 **When** I open the DAG Canvas
 **Then** agents appear as nodes connected by dependency/dispatch order (which agent releases which) — not context-node-level flight path (UX-DR12)
-**And** each agent node shows context gained so far, files used, and MCP servers in use, with synthesized (FastMCP-generated) bridges labeled distinctly from pre-provided servers
+**And** each agent node shows context gained so far, files used, and the MCP servers the plan named (servers in use, labeled existing or custom, arrive with Story 4.1)
 **And** this view updates within NFR-1's sub-second latency
 
 ### Story 3.4: Track flight path live within an agent
@@ -368,9 +391,9 @@ So that I can cut my losses the moment something looks wrong.
 
 **Given** an agent is executing
 **When** I press Stop on that agent
-**Then** its in-flight stream is aborted immediately, any spawned processes it owns are terminated, and its state rolls back to its last pre-interrupt checkpoint
+**Then** its in-flight stream is aborted immediately and its state rolls back to its last pre-interrupt checkpoint; once agents run MCP servers (Story 4.1), those processes are terminated the same way
 **And** tokens already spent on the aborted work are tracked separately as cancelled tokens (FR-22, Epic 5), never folded into completed-work totals
-**And** checkpoint durability holds even across a backend crash/restart (NFR-2, Redis AOF), and every spawned process is confirmed terminated or re-verified on restart, never left orphaned (NFR-3)
+**And** checkpoint durability holds even across a backend crash/restart (NFR-2, Redis AOF); leaving no MCP server process orphaned across a restart (NFR-3) moved to Story 4.1 with the processes themselves
 
 ### Story 3.7: Get notified of trouble, push or cancel
 
@@ -400,19 +423,7 @@ So that I stay unblocked and stay informed.
 **And** submitting my response unblocks the agent to continue
 **And** I can open any agent's live reasoning ("thinking") trace at any time, independent of whether that agent currently has an open question
 
-### Story 3.9: Revoke a permission mid-run with immediate cutoff
-
-As a developer,
-I want revoking a grant to immediately cut off every agent using it, not just stop future use,
-So that access control actually means something during a live run.
-
-**Acceptance Criteria:**
-
-**Given** Story 1.4's standing grant view, now with a run active
-**When** I revoke a grant that one or more agents are actively using
-**Then** every agent currently using that resource is cut off immediately — same abort/cleanup path as Stop & Undo (Story 3.6)
-**And** this extends Story 1.4, which already handles revoking a grant with no agent using it
-**And** revoking one shared grant cuts off every agent using it, not just one instance of the grant
+*Story 3.9 (Revoke a permission mid-run with immediate cutoff): moved to Epic 4 as Story 4.2 (2026-12-20).*
 
 ### Story 3.10: Reopen and resume a run
 
@@ -479,26 +490,87 @@ claude-wrapper-output/
 **And** `run.json` is treated as untrusted input: it is checked against a schema, never executed, and contains no LangGraph checkpoint data
 **And** an invalid file, or one from a newer version of the app, is refused with a clear message and does not hide the other runs
 
-**Epic 3 Summary:** 11 stories, all 12 FRs (FR-4, FR-5, FR-11 through FR-18, FR-31, FR-32) covered, no forward dependencies. Stories 3.10 and 3.11 were added 2026-12-15 at the user's request; they need only Stories 3.1, 3.2 and 3.6, and 3.11 builds on 3.10. Redis stays the live copy while a run is active; a saved run is a snapshot of it in plain files.
+**Epic 3 Summary:** 10 stories (3.9 moved to Epic 4), complete. All 11 FRs (FR-4, FR-11 through FR-18, FR-31, FR-32) covered, no forward dependencies. On 2026-12-20, FR-5's mid-run cutoff (Story 3.9), FR-13's "MCP servers in use", NFR-3 and MCP process spawning moved to Epic 4, because agents in this epic call no tools. Stories 3.10 and 3.11 were added 2026-12-15 at the user's request; they need only Stories 3.1, 3.2 and 3.6, and 3.11 builds on 3.10. Redis stays the live copy while a run is active; a saved run is a snapshot of it in plain files.
 
-## Epic 4: Dynamic Tool Synthesis
+## Epic 4: MCP Tools: Use, Find, Build
 
-When a task needs an external API with no existing MCP server, the system generates a new bridge on the fly during planning — gated through the same Pre-Flight approval as everything else (Epic 3), with debugging support before it ever touches a real agent.
-**FRs covered:** FR-23, FR-24, FR-25
+Agents call the MCP servers the developer approves in Pre-Flight. Planning uses servers that already exist (the developer's own Claude Code servers, then, if enabled, the public MCP Registry). When an API has no server, or the existing ones don't support what the task needs, it builds a custom one with FastMCP. Every server, existing or custom, goes through the same Pre-Flight approval and is labeled as one or the other. Revoking access mid-run cuts off agents using it.
+**FRs covered:** FR-5 (mid-run cutoff), FR-13 (MCP servers in use), FR-23, FR-24, FR-25, FR-27, FR-28, FR-29
 
-### Story 4.1: Synthesize an MCP bridge for a missing capability
+### Story 4.1: Agents use the MCP servers I approve
 
 As a developer,
-I want the system to generate a working MCP bridge when my task needs an external API with no existing server,
+I want agents to call the tools of the MCP servers I approve in Pre-Flight,
+So that my existing tools work in a run.
+
+**Acceptance Criteria:**
+
+**Given** servers in the project's `.mcp.json` or my user or local Claude Code configuration
+**When** a plan is made
+**Then** the Meta-Planner is given that list and proposes only servers on it, never invented ones
+**And** Pre-Flight labels each one "existing: your server" and lists its tools; tools not declared read-only are flagged "can make changes"
+
+**Given** I approve a server
+**When** its agent runs
+**Then** the agent can call any tool of that server (approved in Pre-Flight), and only that agent can
+**And** each tool call is shown live on the agent and recorded with its outcome; the number of calls per agent is limited
+**And** server processes start with their agent and are stopped when it finishes, fails, is cancelled, or is pushed past; none are left after a backend restart (NFR-3, moved from Epic 3 / Story 3.6)
+**And** the live canvas shows the MCP servers each agent is actually using, labeled existing or custom (FR-13, moved from Story 3.3)
+**And** a server that fails to start is reported on that agent, which continues without it
+**And** credentials from my configuration are never sent to Claude, logged, or shown in the UI
+
+### Story 4.2: Revoke a permission mid-run with immediate cutoff
+
+*Moved from Epic 3, where it was Story 3.9 (2026-12-20).*
+
+As a developer,
+I want revoking a grant to immediately cut off every agent using it, not just stop future use,
+So that access control actually means something during a live run.
+
+**Acceptance Criteria:**
+
+**Given** Story 1.4's standing grant view, now with a run active and agents holding live MCP tool access (4.1)
+**When** I revoke a grant that one or more agents are actively using
+**Then** every agent currently using that resource is cut off immediately — same abort/cleanup path as Stop & Undo (Story 3.6), including stopping the agent's MCP server processes (4.1)
+**And** this extends Story 1.4, which already handles revoking a grant with no agent using it
+**And** revoking one shared grant cuts off every agent using it, not just one instance of the grant
+
+### Story 4.3: Find a public MCP server for a missing capability
+
+As a developer,
+I want the system to look for a public MCP server when I have none that fits,
+So that I can use an existing one instead of building it.
+
+**Acceptance Criteria:**
+
+**Given** a plan needs a capability none of my servers has
+**When** I have turned on registry search
+**Then** the official MCP Registry is searched and the latest version of each match is offered
+**And** registry search is off until I turn it on; only short capability keywords are sent, never my intent text, file names or code
+**And** matches appear in Pre-Flight labeled "existing: found online, not installed", always unticked; each shows its publisher, source repository, how it runs (hosted or installed locally) and the credentials it needs
+
+**Given** I approve one
+**When** the run starts
+**Then** it is connected or installed at the exact version shown, for this run only; keeping it requires a separate action that adds it to my configuration
+**And** a server with missing credentials cannot be approved until I provide them
+**And** if the registry is unreachable, planning continues without it and says so
+**And** revoking an approved public server mid-run cuts off every agent using it, the same way as Story 4.2
+
+### Story 4.4: Build a custom MCP server with FastMCP
+
+As a developer,
+I want the system to build a working custom MCP server when my task needs an external API that no existing server supports,
 So that I don't have to hand-write one myself.
 
 **Acceptance Criteria:**
 
-**Given** the Meta-Planner identifies a task step needing external API access with no matching MCP server
+**Given** a task step needs external API access, and neither my configured servers (4.1) nor the registry, if enabled (4.3), has a server that supports what the step needs (no server at all, or one missing the needed tools or behavior) that I accept
 **When** planning runs (Epic 2)
-**Then** a compliant MCP bridge is generated wrapping that API
+**Then** a custom MCP server is built with FastMCP, wrapping that API
+**And** when an existing server falls short, Pre-Flight says why it was passed over (e.g. "your github server has no tool to list workflow runs") next to the custom one, so I can choose either
+**And** revoking a custom server mid-run cuts off every agent using it, the same way as Story 4.2
 
-### Story 4.2: Approve a synthesized bridge through Pre-Flight
+### Story 4.5: Approve a synthesized bridge through Pre-Flight
 
 As a developer,
 I want a synthesized bridge to go through the exact same approval gate as any other MCP server,
@@ -506,12 +578,12 @@ So that the system doesn't get a free pass just because it generated the tool it
 
 **Acceptance Criteria:**
 
-**Given** a synthesized bridge exists (Story 4.1)
+**Given** a synthesized bridge exists (Story 4.4)
 **When** Epic 3's Pre-Flight checklist (UX-DR9) renders
-**Then** the bridge appears as its own item, labeled distinctly from pre-provided servers
+**Then** the bridge appears as its own item, labeled "custom: built with FastMCP", next to "existing: your server" and "existing: found online"
 **And** it is approved or rejected the same way as any other item — no special treatment
 
-### Story 4.3: Debug a synthesized bridge before it runs
+### Story 4.6: Debug a synthesized bridge before it runs
 
 As a developer,
 I want to test a generated bridge against the MCP Inspector before any real agent touches it,
@@ -519,12 +591,12 @@ So that I catch a bad synthesis before it wastes a run.
 
 **Acceptance Criteria:**
 
-**Given** a synthesized bridge exists (Story 4.1)
+**Given** a synthesized bridge exists (Story 4.4)
 **When** I run `uv run mcp dev server.py` against it
 **Then** I can inspect and call its tools directly and confirm it behaves correctly
-**And** this happens before Pre-Flight approval (Story 4.2), catching a bad synthesis before it's ever offered for approval
+**And** this happens before Pre-Flight approval (Story 4.5), catching a bad synthesis before it's ever offered for approval
 
-**Epic 4 Summary:** 3 stories, all 3 FRs (FR-23, FR-24, FR-25) covered. Story 4.1 is standalone (needs only Epic 2); Stories 4.2 and 4.3 both depend on Epic 3 capabilities (Pre-Flight checklist UI, FastMCP process-spawning) that exist by the time this epic is reached.
+**Epic 4 Summary:** 6 stories, all 8 FRs (FR-5's mid-run cutoff, FR-13's "MCP servers in use", FR-23, FR-24, FR-25, FR-27, FR-28, FR-29) covered, plus NFR-3. Build in order: 4.1 (use the servers you have), 4.2 (revoke mid-run, meaningful once agents hold tool access), 4.3 (find public servers), then 4.4–4.6 (build custom ones). Story 4.1 builds the MCP process spawning and lifecycle (AD-6, AD-10) — originally planned for Epic 3 — that every later story reuses; every server goes through its one client, so 4.2's cutoff covers servers added in 4.3–4.6 too. All stories depend on Epic 3's Pre-Flight checklist UI, which exists by the time this epic is reached. No forward dependencies. Changed 2026-12-20: 4.1 and 4.3 added, 4.2 moved from Epic 3 (was 3.9), and the former 4.1–4.3 renumbered 4.4–4.6.
 
 ## Epic 5: Post-Run Audit & Results
 
