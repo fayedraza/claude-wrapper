@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { type MouseEvent, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { answerAgent, cancelAgent, pushAgent, stopWaitingAgent, type RunAgentView } from "@/lib/runs-api";
@@ -187,10 +187,21 @@ export default function AgentDrawer({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [onClose]);
 
+  // Pressing Push or Send keeps focus in the field: on some systems the
+  // first click otherwise only takes focus away (committing a highlighted
+  // correction or prediction) and never reaches the button.
+  const keepFieldFocus = (event: MouseEvent) => {
+    if (document.activeElement === fieldRef.current) event.preventDefault();
+  };
+
   // Once saved, the drawer goes without waiting for the live update.
   const decide = (decision: Decision) => {
     if (pending) return;
-    if (decision === "answer" && !draft.trim()) {
+    // The field as it is now: a word still being composed or corrected by the
+    // system (shown highlighted) may not have reached `draft` yet.
+    const text = fieldRef.current?.value ?? draft;
+    if (text !== draft) onDraftChange(text);
+    if (decision === "answer" && !text.trim()) {
       setError(EMPTY_ANSWER_MESSAGE);
       fieldRef.current?.focus();
       return;
@@ -199,9 +210,9 @@ export default function AgentDrawer({
     setError(null);
     const sentFor = pauseKey;
     const request = {
-      push: () => pushAgent(runId, agent.agent_id, draft),
+      push: () => pushAgent(runId, agent.agent_id, text),
       cancel: () => cancelAgent(runId, agent.agent_id),
-      answer: () => answerAgent(runId, agent.agent_id, draft),
+      answer: () => answerAgent(runId, agent.agent_id, text),
       // Only while it is still waiting: never a resumed agent.
       stop: () => stopWaitingAgent(runId, agent.agent_id),
     }[decision]();
@@ -358,6 +369,12 @@ export default function AgentDrawer({
                   ref={fieldRef}
                   id={`${id}-guidance`}
                   value={draft}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && !event.nativeEvent.isComposing) {
+                      event.preventDefault();
+                      decide("push");
+                    }
+                  }}
                   onChange={(event) => onDraftChange(event.target.value)}
                   maxLength={10000}
                   rows={3}
@@ -367,6 +384,7 @@ export default function AgentDrawer({
                 <button
                   type="button"
                   aria-disabled={pending !== null}
+                  onMouseDown={keepFieldFocus}
                   onClick={() => decide("push")}
                   className={`mb-[10px] ${MAIN_BUTTON}`}
                 >
@@ -438,7 +456,7 @@ export default function AgentDrawer({
               <section aria-label="Reply" className="border-t border-[#F1ECE0] pt-[18px] dark:border-white/10">
                 <p id={`${id}-hint`} className="mb-space-3 text-[13px] leading-relaxed text-text2 dark:text-text2-dark">
                   Answer the way you would in a terminal session. A short instruction is enough. The agent resumes as
-                  soon as you send it.
+                  soon as you send it. Press Cmd+Enter (Ctrl+Enter) to send.
                 </p>
                 <label
                   htmlFor={`${id}-answer`}
@@ -453,6 +471,12 @@ export default function AgentDrawer({
                   ref={fieldRef}
                   id={`${id}-answer`}
                   value={draft}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && !event.nativeEvent.isComposing) {
+                      event.preventDefault();
+                      decide("answer");
+                    }
+                  }}
                   onChange={(event) => {
                     onDraftChange(event.target.value);
                     if (error === EMPTY_ANSWER_MESSAGE) setError(null);
@@ -464,7 +488,14 @@ export default function AgentDrawer({
                   placeholder="e.g. Use an HttpOnly cookie, no rotation policy for now."
                   className={`mb-space-3 min-h-[84px] ${FIELD}`}
                 />
-                <button type="button" aria-disabled={pending !== null} onClick={() => decide("answer")} className={MAIN_BUTTON}>
+                <button
+                  type="button"
+                  aria-disabled={pending !== null}
+                  aria-keyshortcuts="Meta+Enter Control+Enter"
+                  onMouseDown={keepFieldFocus}
+                  onClick={() => decide("answer")}
+                  className={MAIN_BUTTON}
+                >
                   {pending === "answer" ? "Sending…" : "Send"}
                 </button>
                 {errorLine}

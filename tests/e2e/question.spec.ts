@@ -84,6 +84,58 @@ test.describe('Questions: answer or stop', () => {
     await expect(question).toBeFocused();
   });
 
+  test('[P0] Cmd/Ctrl+Enter in the answer field sends it', async ({ page }) => {
+    await startRun(page, view({ main: 'executing' }, 'executing')).then((live) => live.send(asking()));
+    const bodies: unknown[] = [];
+    await page.route('**/api/runs/run-1/agents/main/answer', (route: Route) => {
+      bodies.push(route.request().postDataJSON());
+      return route.fulfill(json({}));
+    });
+    const field = drawer(page).getByLabel('Your answer');
+    await field.fill('HttpOnly cookie');
+    await field.press('Control+Enter');
+    await expect(drawer(page)).toHaveCount(0);
+    expect(bodies).toEqual([{ answer: 'HttpOnly cookie' }]);
+  });
+
+  test('[P0] one press of Send works while the answer field still has focus', async ({ page }) => {
+    await startRun(page, view({ main: 'executing' }, 'executing')).then((live) => live.send(asking()));
+    const bodies: unknown[] = [];
+    await page.route('**/api/runs/run-1/agents/main/answer', (route: Route) => {
+      bodies.push(route.request().postDataJSON());
+      return route.fulfill(json({}));
+    });
+    const field = drawer(page).getByLabel('Your answer');
+    await field.click();
+    await page.keyboard.type('Use a cookie');
+    await expect(field).toBeFocused();
+    const send = drawer(page).getByRole('button', { name: 'Send' });
+    const box = await send.boundingBox();
+    await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2);
+    await page.mouse.down();
+    // Pressing Send leaves focus in the field, so nothing moves under the press.
+    await expect(field).toBeFocused();
+    await page.mouse.up();
+    await expect(drawer(page)).toHaveCount(0);
+    expect(bodies).toEqual([{ answer: 'Use a cookie' }]);
+  });
+
+  test('[P1] Send uses the text in the field even if the last edit has not reached the page yet', async ({ page }) => {
+    await startRun(page, view({ main: 'executing' }, 'executing')).then((live) => live.send(asking()));
+    const bodies: unknown[] = [];
+    await page.route('**/api/runs/run-1/agents/main/answer', (route: Route) => {
+      bodies.push(route.request().postDataJSON());
+      return route.fulfill(json({}));
+    });
+    const field = drawer(page).getByLabel('Your answer');
+    await field.fill('cookie');
+    // As a system text correction can: change the field without an input event.
+    await field.evaluate((el: HTMLTextAreaElement) => { el.value = 'HttpOnly cookie'; });
+    await drawer(page).getByRole('button', { name: 'Send' }).click();
+    await expect(drawer(page)).toHaveCount(0);
+    expect(bodies).toEqual([{ answer: 'HttpOnly cookie' }]);
+  });
+
   test('[P0] an answer is sent and the drawer goes as it resumes', async ({ page }) => {
     const live = await startRun(page, view({ main: 'executing' }, 'executing'));
     const bodies: unknown[] = [];
