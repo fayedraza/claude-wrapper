@@ -195,7 +195,7 @@ def _stop(
     had that status (a cancel or stop that lost to a push or answer)."""
     now = utc_now()
     changes = {
-        a: {"status": "cancelled", "error": m, "finished_at": now, "kept_text": "", "question": ""}
+        a: {"status": "cancelled", "error": m, "finished_at": now, "kept_text": "", "question": "", "question_context": ""}
         for a, m in messages.items()
     }
     written = mirror.transitions(run.run_id, changes, only_if_open=only_if_open, only_if_status=only_if_status)
@@ -208,7 +208,7 @@ def _stop(
     except StoreUnavailableError:
         # The stop is saved, so don't report it as failed.
         latest = run.model_copy(
-            update={"agents": [a.model_copy(update={k: v for k, v in changes[a.agent_id].items() if k not in ("kept_text", "question")}) if a.agent_id in written else a for a in run.agents]}
+            update={"agents": [a.model_copy(update={k: v for k, v in changes[a.agent_id].items() if k not in ("kept_text", "question", "question_context")}) if a.agent_id in written else a for a in run.agents]}
         )
     # Includes agents that were cancelled already: pressing Stop again must
     # still close a call that an earlier, interrupted stop left open.
@@ -297,7 +297,7 @@ def _resume(
         raise error(gone if current == status else not_paused)
     written = mirror.transitions(
         run_id,
-        {agent_id: {"status": "executing", field: ""}},
+        {agent_id: {"status": "executing", field: "", **({"question_context": ""} if field == "question" else {})}},
         only_if_open=agent_id,
         only_if_status=status,
     )

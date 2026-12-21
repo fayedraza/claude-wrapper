@@ -50,6 +50,9 @@ export interface RunAgentView {
   /** The question it is waiting on an answer to (Story 3.8), while
    * `waiting_input`. Null otherwise. */
   question?: string | null;
+  /** What the agent wrote just before asking, shown above the question
+   * (Story 3.8), while `waiting_input`. */
+  question_context?: string | null;
   /** Claude's newest summarized thinking, about 4,000 characters at most. */
   thinking?: string | null;
   /** False when the model can't show its thinking (Claude 4.5 and older). */

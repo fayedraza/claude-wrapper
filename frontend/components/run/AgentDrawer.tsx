@@ -399,6 +399,20 @@ export default function AgentDrawer({
                 <h3 id={`${id}-question-label`} className={SECTION_LABEL}>
                   Question
                 </h3>
+                <div data-testid="question-context" className="mb-space-3">
+                  <p className="mb-[4px] text-[11px] font-bold uppercase tracking-wide text-text2 dark:text-text2-dark">
+                    Context
+                  </p>
+                  {agent.question_context ? (
+                    <p className="whitespace-pre-wrap break-words text-[13.5px] leading-relaxed text-text1 dark:text-text1-dark">
+                      {agent.question_context}
+                    </p>
+                  ) : (
+                    <p className="text-[13px] text-text2 dark:text-text2-dark">
+                      The agent didn&apos;t write any context before asking. Its reasoning above may help.
+                    </p>
+                  )}
+                </div>
                 <div
                   data-testid="question-card"
                   className="rounded-[16px] border-[1.5px] border-status-waiting-input/45 bg-[#FFFBF3] px-[18px] py-space-4 dark:border-status-waiting-input-dark/45 dark:bg-bg-dark"

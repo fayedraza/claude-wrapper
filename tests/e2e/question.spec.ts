@@ -15,11 +15,13 @@ const SKIP_NETWORK_MONITORING = { annotation: [{ type: 'skipNetworkMonitoring' }
 
 const THOUGHT = 'Cookie or header is the developer\'s call; the code allows both.';
 const QUESTION = 'Should refresh tokens go in an HttpOnly cookie or a header?';
+const CONTEXT = 'Building login for the shop. A cookie is safer from scripts; a header is simpler for the mobile app.';
 
 function asking(agentId = 'main', more: Record<string, unknown> = {}) {
   return view({ main: 'executing', [agentId]: 'waiting_input' }, 'executing', {
     [agentId]: {
       question: QUESTION,
+      question_context: CONTEXT,
       thinking: THOUGHT,
       thinking_available: true,
       input_tokens: 1200,
@@ -42,6 +44,7 @@ test.describe('Questions: answer or stop', () => {
     await expect(dialog.getByText('waiting on your input')).toBeVisible();
     await expect(dialog.getByTestId('question-card')).toContainText('Blocked until you answer');
     await expect(dialog.getByTestId('question-text')).toHaveText(QUESTION);
+    await expect(dialog.getByTestId('question-context')).toContainText(CONTEXT);
     await expect(dialog.getByTestId('trouble-stats')).toContainText('at least 1,234');
     await expect(dialog.getByTestId('trouble-stats')).toContainText('2m 5s');
     await expect(dialog.getByTestId('trouble-reasoning')).toContainText(THOUGHT);
@@ -325,6 +328,13 @@ test.describe('Questions: answer or stop', () => {
     await expect(row(page, 'docs-worker').getByTestId('agent-summary')).toHaveText(`Blocked on a decision: ${QUESTION}`);
     await page.getByRole('button', { name: 'Answer the question from docs-worker' }).click();
     await expect(page.getByRole('dialog', { name: 'docs-worker' })).toHaveAttribute('data-framing', 'question');
+  });
+
+  test('[P1] with no context written, the drawer says so and points to the reasoning', async ({ page }) => {
+    const live = await startRun(page, view({ main: 'executing' }, 'executing'), { clockTime: '2026-12-15T10:02:05Z' });
+    await live.send(asking('main', { question_context: null }));
+    const dialog = page.getByRole('dialog', { name: 'main' });
+    await expect(dialog.getByTestId('question-context')).toContainText("The agent didn't write any context before asking.");
   });
 });
 

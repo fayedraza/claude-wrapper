@@ -211,6 +211,8 @@ def test_a_question_closes_the_stream_and_waits(fake_redis, claude, asking) -> N
     assert (a.status, a.question, a.result, a.error) == ("waiting_input", "cookie or header?", None, None)
     # The question framing never mixes with trouble's.
     assert (a.trouble_reason, a.trouble_kind) == (None, None)
+    # What it wrote before asking comes with the question.
+    assert a.question_context == "Reading the session code."
     assert a.thinking == THOUGHT and a.thinking_available is True
     # Live tokens show while it waits.
     assert a.input_tokens == 500 and a.tokens_estimated is True
@@ -251,7 +253,8 @@ def test_an_answer_continues_and_the_result_has_both_parts(fake_redis, claude, a
 
     view = answer_agent(fake_redis, asking, "a", "HttpOnly cookie")
     a = {a.agent_id: a for a in view.agents}["a"]
-    assert (a.status, a.question) == ("executing", None)
+    assert (a.status, a.question, a.question_context) == ("executing", None, None)
+    assert Mirror(fake_redis).read_node(asking, "a").get("question_context", "") == ""
     _until(_finished(fake_redis, asking))
 
     agents = _agents(fake_redis, asking)
@@ -579,3 +582,35 @@ def test_the_stop_on_a_question_endpoint_stops_a_waiting_agent(fake_redis, claud
     _until(_finished(fake_redis, asking))
     agents = _agents(fake_redis, asking)
     assert (agents["a"].status, agents["b"].status) == ("cancelled", "cancelled")
+
+
+# --- context shown with the question -------------------------------------------
+
+
+def test_the_context_is_the_last_paragraph_before_the_question() -> None:
+    text = "Set up the routes.\n\n" + "Sessions can live in a cookie or a header. " * 10
+    assert agent_call.question_context(text) == ("Sessions can live in a cookie or a header. " * 10).strip()
+
+
+def test_a_short_last_paragraph_brings_the_one_before() -> None:
+    assert agent_call.question_context("Working on auth for the shop.\n\nCookie or header?") == (
+        "Working on auth for the shop.\n\nCookie or header?"
+    )
+
+
+def test_a_long_last_paragraph_keeps_its_end() -> None:
+    context = agent_call.question_context("x" * 5_000 + " the choice is yours.")
+    assert len(context) <= agent_call.MAX_CONTEXT_CHARS
+    assert context.startswith("…") and context.endswith("the choice is yours.")
+
+
+def test_no_text_means_no_context() -> None:
+    assert agent_call.question_context("") == "" and agent_call.question_context("\n\n") == ""
+
+
+def test_the_prompt_asks_for_context_before_the_question() -> None:
+    prompt = " ".join(agent_call.SYSTEM_PROMPT.split())
+    part = prompt[prompt.index("preference or a choice") : prompt.index("`@@question:")]
+    assert "short paragraph of context" in part
+    assert "the options with a one-line trade-off each" in part
+    assert "your recommendation" in part

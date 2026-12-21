@@ -155,6 +155,9 @@ class RunAgentView(BaseModel):
     # The question it is waiting on an answer to (Story 3.8), while
     # `waiting_input`. None otherwise. Never saved in run files.
     question: str | None = None
+    # What the agent wrote just before asking, shown with the question, while
+    # `waiting_input`. None otherwise. Never saved in run files.
+    question_context: str | None = None
     # Claude's newest summarized thinking, at most about 4,000 characters
     # (Story 3.7). Never saved in run files.
     thinking: str | None = None

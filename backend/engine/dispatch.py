@@ -54,6 +54,7 @@ from .agent_call import (
     AgentStopped,
     AgentPause,
     AgentQuestion,
+    question_context,
     AgentTrouble,
     Reply,
     Turn,
@@ -327,6 +328,7 @@ def build_graph(
                     return stopped(**totals(exc.input_tokens, exc.output_tokens))
                 except AgentQuestion as exc:
                     question = exc.question
+                    context = question_context(exc.text)
                     sums = paused(exc)
                 except AgentTrouble as exc:
                     question = None
@@ -370,7 +372,7 @@ def build_graph(
                         finished_at=utc_now(),
                         **({"thinking_available": False} if not outcome.thinking_available else {}),
                         # The kept text is part of the result now.
-                        **({"kept_text": "", "question": ""} if kept else {}),
+                        **({"kept_text": "", "question": "", "question_context": ""} if kept else {}),
                     ):
                         return {"statuses": {agent_id: "completed"}, "results": {agent_id: text}}
                     return stopped(**sums)
@@ -381,9 +383,9 @@ def build_graph(
                 live.update(sums)
                 stop.expect_decision()
                 pause: dict[str, Any] = (
-                    {"status": "waiting_input", "question": question, "trouble_reason": "", "trouble_kind": ""}
+                    {"status": "waiting_input", "question": question, "question_context": context, "trouble_reason": "", "trouble_kind": ""}
                     if question is not None
-                    else {"status": "trouble", "trouble_reason": trouble[0], "trouble_kind": trouble[1], "question": ""}
+                    else {"status": "trouble", "trouble_reason": trouble[0], "trouble_kind": trouble[1], "question": "", "question_context": ""}
                 )
                 fields = {
                     **pause,
@@ -425,7 +427,7 @@ def build_graph(
                 error=message,
                 finished_at=utc_now(),
                 tokens_estimated=estimated or None,
-                **({"kept_text": "", "question": ""} if kept else {}),
+                **({"kept_text": "", "question": "", "question_context": ""} if kept else {}),
                 **spent,
             ):
                 return {"statuses": {agent_id: "failed"}}

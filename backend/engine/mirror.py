@@ -485,7 +485,7 @@ class Mirror:
                             return current
                         new_status = "cancelled" if current is None else "failed"
                         now = utc_now()
-                        fields = {"status": new_status, "error": message, "finished_at": now, "kept_text": "", "question": ""}
+                        fields = {"status": new_status, "error": message, "finished_at": now, "kept_text": "", "question": "", "question_context": ""}
                         fields.update(paused_fields(pipe.hget(key, "pauses"), fields, now))
                         pipe.multi()
                         pipe.hset(key, mapping=_encode(fields))
@@ -527,6 +527,7 @@ class Mirror:
                     trouble_reason=(node.get("trouble_reason") or None) if node.get("status") == "trouble" else None,
                     trouble_kind=(node.get("trouble_kind") or None) if node.get("status") == "trouble" else None,
                     question=(node.get("question") or None) if node.get("status") == "waiting_input" else None,
+                    question_context=(node.get("question_context") or None) if node.get("status") == "waiting_input" else None,
                     thinking=node.get("thinking") or None,
                     thinking_available=node.get("thinking_available") != "False",
                     input_tokens=input_tokens,
