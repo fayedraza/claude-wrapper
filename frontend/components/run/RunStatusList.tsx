@@ -344,6 +344,13 @@ interface RunStatusListProps {
   onNavigate: (runId: string | null) => void;
   /** Called with a plan that continues this run, ready for Pre-Flight. */
   onResumePlan: (plan: PlannedBlueprint) => void;
+  /** The current project's folder, to say when the run is from another one. */
+  currentProjectPath?: string | null;
+}
+
+/** The last part of a folder path. */
+function folderName(path: string): string {
+  return path.split("/").filter(Boolean).pop() ?? path;
 }
 
 /**
@@ -353,7 +360,15 @@ interface RunStatusListProps {
  * If updates drop, the last known list stays up while it reconnects. A
  * hidden tab disconnects until it is shown again.
  */
-export default function RunStatusList({ runId, mode, onModeChange, focusOnOpen = false, onNavigate, onResumePlan }: RunStatusListProps) {
+export default function RunStatusList({
+  runId,
+  mode,
+  onModeChange,
+  focusOnOpen = false,
+  onNavigate,
+  onResumePlan,
+  currentProjectPath = null,
+}: RunStatusListProps) {
   const { run, error, missing, reconnecting, retry, reload } = useRun(runId);
   const headingRef = useRef<HTMLHeadingElement>(null);
   // Read once, at mount: later renders must not steal focus.
@@ -488,6 +503,16 @@ export default function RunStatusList({ runId, mode, onModeChange, focusOnOpen =
         </p>
       )}
       {run && <p className="mt-space-2 break-words text-body font-semibold text-text1 dark:text-text1-dark">{run.intent}</p>}
+      {run && !run.project_root && (
+        <p data-testid="run-project" className="mt-space-1 text-small text-text2 dark:text-text2-dark">
+          Project unknown
+        </p>
+      )}
+      {run?.project_root && run.project_root !== currentProjectPath && (
+        <p data-testid="run-project" className="mt-space-1 text-small text-text2 dark:text-text2-dark">
+          From project <span title={run.project_root}>{folderName(run.project_root)}</span>
+        </p>
+      )}
       {run?.resumed_from && (
         <p className="mt-space-1 text-small text-text2 dark:text-text2-dark">
           Continues{" "}

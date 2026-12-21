@@ -230,6 +230,14 @@ def fake_redis() -> FakeRedis:
         app.dependency_overrides.pop(get_redis, None)
 
 
+def choose_project(root) -> None:
+    """Make `root` the current project, as the chooser would (Story 1.5a).
+    HOME is a temp folder per test, so this never touches the real one."""
+    from projects import store
+
+    store.set_current(root.resolve())
+
+
 @pytest.fixture
 def client() -> TestClient:
     """A TestClient wired to the FastAPI gateway app, for API-level tests."""

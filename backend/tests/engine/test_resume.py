@@ -25,7 +25,13 @@ from engine.plan_store import PLAN_TTL_SECONDS, save_plan
 from engine.recovery import recover_interrupted_runs
 from engine.resume import agents_to_run, plan_resume, preview_resume
 from engine.runs import get_run, list_runs, start_run
-from gateway.main import app, get_agent_client, get_checkpointer, get_claude_dir, get_run_launcher
+from gateway.main import (
+    app,
+    get_agent_client,
+    get_checkpointer,
+    get_claude_dir,
+    get_run_launcher,
+)
 
 from .conftest import agent, agent_client_factory, blueprint, node
 
@@ -184,7 +190,7 @@ def test_a_run_without_fingerprints_says_so(fake_redis, project_root, unfinished
 def test_runs_that_cannot_be_resumed(api, fake_redis, fake_agent_client, project_root, start, unfinished) -> None:
     complete = start(save_plan(fake_redis, blueprint([agent("a", parent_id=None)])))
     mirror = Mirror(fake_redis)
-    mirror.provision_run("active", "p", blueprint([agent("a", parent_id=None)]), "m")
+    mirror.provision_run("active", "p", blueprint([agent("a", parent_id=None)]), "m", project_root=str(project_root))
     # From before this story, with its plan since expired.
     del fake_redis.hashes[f"run:{unfinished}"]["plan"]
     fake_redis.delete(f"plan:{get_run(fake_redis, unfinished).plan_id}")

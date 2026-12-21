@@ -28,6 +28,25 @@ export interface ApiFetchOptions {
   mutates?: boolean;
 }
 
+/**
+ * Fired on `window` when a call is refused because there is no usable
+ * project (Story 1.5a), so the page re-reads the current project and the
+ * chooser comes back.
+ */
+export const PROJECT_LOST_EVENT = "claude-wrapper:project-lost";
+
+const PROJECT_LOST_CODES = new Set(["project.not_chosen", "project.invalid_folder"]);
+
+function announceProjectLost(url: string, status: number, text: string): void {
+  if ((status !== 409 && status !== 400) || url.includes("/api/projects/") || typeof window === "undefined") return;
+  try {
+    const code = (JSON.parse(text) as { error_code?: unknown }).error_code;
+    if (typeof code === "string" && PROJECT_LOST_CODES.has(code)) window.dispatchEvent(new Event(PROJECT_LOST_EVENT));
+  } catch {
+    // Not the error envelope.
+  }
+}
+
 // Statuses whose Response must have a null body (the constructor throws otherwise).
 const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
 
@@ -78,6 +97,7 @@ export async function apiFetch(
   try {
     const response = await fetch(url, { ...init, signal: controller.signal });
     const text = await response.text();
+    announceProjectLost(url, response.status, text);
     return new Response(NULL_BODY_STATUSES.has(response.status) ? null : text, {
       status: response.status,
       statusText: response.statusText,

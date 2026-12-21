@@ -25,11 +25,13 @@
 // state (a hard invariant across all of Epic 1), so it picks up the newly-
 // empty directory on its very next request regardless of whether this ran
 // before or after the server came up.
-import { rm } from 'node:fs/promises';
-import { E2E_CLAUDE_DIR } from './support/e2e-claude-dir';
+import { mkdir, rm } from 'node:fs/promises';
+import { E2E_CLAUDE_DIR, E2E_PROJECT_DIR } from './support/e2e-claude-dir';
 
 async function globalSetup() {
   await rm(E2E_CLAUDE_DIR, { recursive: true, force: true });
+  // Story 1.5a: the backend refuses a project folder that doesn't exist.
+  await mkdir(E2E_PROJECT_DIR, { recursive: true });
 }
 
 export default globalSetup;

@@ -108,8 +108,11 @@ never put one inside a code block.
 
 If you need a preference or a choice that only the developer can make (for \
 example, which of two workable approaches they want), ask instead of \
-guessing: write a line of its own, exactly `@@question: <your question>`, \
-and nothing after it. The developer will answer and you will continue from \
+guessing. First write a short paragraph of context the developer can read \
+without anything else: what you are working on and why this choice matters \
+here, the options with a one-line trade-off each, and your recommendation \
+if you have one. Then write a line of its own, exactly \
+`@@question: <your question>`, and nothing after it. The developer will answer and you will continue from \
 where you stopped. Ask only when you would otherwise have to guess at \
 something only the developer knows. If the developer's intent says they \
 haven't decided something you need, or asks you to check with them first, \
@@ -356,6 +359,29 @@ class AgentTrouble(AgentPause):
         self.reason = reason
         # True when Claude reported it; False for a recoverable failure.
         self.reported = reported
+
+
+MAX_CONTEXT_CHARS = 1_200
+MIN_CONTEXT_CHARS = 300
+
+
+def question_context(text: str) -> str:
+    """What the agent wrote just before asking (Story 3.8), shown above the
+    question: its last paragraph, plus earlier ones while that is short, at
+    most `MAX_CONTEXT_CHARS`. A last paragraph longer than that keeps its
+    end. Empty when the agent wrote nothing first."""
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
+    context = ""
+    for paragraph in reversed(paragraphs):
+        joined = f"{paragraph}\n\n{context}" if context else paragraph
+        if len(joined) > MAX_CONTEXT_CHARS:
+            break
+        context = joined
+        if len(context) >= MIN_CONTEXT_CHARS:
+            break
+    if not context and paragraphs:
+        context = "…" + paragraphs[-1][-(MAX_CONTEXT_CHARS - 1):].lstrip()
+    return context
 
 
 class AgentQuestion(AgentPause):

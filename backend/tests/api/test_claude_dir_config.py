@@ -1,50 +1,66 @@
-"""Unit test for `gateway.main`'s `.claude/` directory resolution.
+"""`gateway.main`'s project resolution (Story 1.5a).
 
-`DEFAULT_CLAUDE_DIR` defaults to this repo's own real `.claude/` directory,
-but a live server process (unlike pytest's in-process `TestClient`-based
-tests, which override `get_claude_dir()` directly via
-`app.dependency_overrides`) has no way to inject a different directory
-except via `CLAUDE_WRAPPER_CLAUDE_DIR` -- e.g. an E2E test run driving a
-real browser against a real, separately-launched backend, which must never
-read or write this repo's own real, git-tracked `.claude/settings.json`.
-
-Verified via a subprocess (a fresh interpreter, matching how a real E2E
-run sets the env var before spawning uvicorn) rather than reloading
-`gateway.main` in-process, which would leave a second `FastAPI` app
-instance in `sys.modules` for every test file that imports it afterward.
+The project is the one chosen in the app, resolved per request; there is no
+fallback to this app's own repo. `CLAUDE_WRAPPER_CLAUDE_DIR` still sets it,
+for a live server (e.g. an E2E run) where `dependency_overrides` can't
+reach. pytest's `HOME` is a temp folder (conftest), so nothing is
+remembered at the start of each test.
 """
 
-import subprocess
-import sys
 from pathlib import Path
 
-_BACKEND_ROOT = Path(__file__).resolve().parents[2]
+import pytest
+from fastapi.testclient import TestClient
 
-_PROBE = "import gateway.main as m; print(m.DEFAULT_CLAUDE_DIR)"
-
-
-def _run_probe(env_overrides: dict[str, str]) -> str:
-    import os
-
-    env = {**os.environ, **env_overrides}
-    result = subprocess.run(
-        [sys.executable, "-c", _PROBE],
-        cwd=_BACKEND_ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    assert result.returncode == 0, f"probe failed: {result.stderr}"
-    return result.stdout.strip()
+from gateway.main import get_claude_dir
 
 
-def test_claude_wrapper_claude_dir_env_var_overrides_default(tmp_path: Path) -> None:
-    output = _run_probe({"CLAUDE_WRAPPER_CLAUDE_DIR": str(tmp_path)})
-    assert output == str(tmp_path)
+@pytest.fixture(autouse=True)
+def _no_env_override(monkeypatch) -> None:
+    monkeypatch.delenv("CLAUDE_WRAPPER_CLAUDE_DIR", raising=False)
 
 
-def test_no_env_var_falls_back_to_repo_claude_dir() -> None:
-    output = _run_probe({"CLAUDE_WRAPPER_CLAUDE_DIR": ""})
-    assert output.endswith("/.claude")
-    assert Path(output) == _BACKEND_ROOT.parent / ".claude"
+@pytest.mark.parametrize(
+    ("method", "url", "body"),
+    [
+        ("get", "/api/settings/current", None),
+        ("get", "/api/permission-grants", None),
+        ("get", "/api/runs", None),
+        ("post", "/api/meta-planner/decompose", {"intent": "do it"}),
+        ("post", "/api/settings/propose", {"request": "add a rule"}),
+    ],
+)
+def test_no_project_chosen_is_409(client: TestClient, method: str, url: str, body) -> None:
+    response = getattr(client, method)(url, **({"json": body} if body is not None else {}))
+    assert response.status_code == 409
+    assert response.json()["error_code"] == "project.not_chosen"
+
+
+def test_no_fallback_to_the_app_repo() -> None:
+    from gateway.main import ProjectNotChosenError
+
+    with pytest.raises(ProjectNotChosenError):
+        get_claude_dir()
+
+
+def test_env_override_is_the_project(client: TestClient, monkeypatch, tmp_path: Path) -> None:
+    claude_dir = tmp_path / ".claude"
+    claude_dir.mkdir()
+    monkeypatch.setenv("CLAUDE_WRAPPER_CLAUDE_DIR", str(claude_dir))
+    assert get_claude_dir() == claude_dir
+    assert client.get("/api/settings/current").status_code == 200
+    current = client.get("/api/projects/current").json()
+    assert current["locked"] is True
+    assert current["project"]["path"] == str(tmp_path)
+
+
+def test_env_override_disables_the_chooser(client: TestClient, monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("CLAUDE_WRAPPER_CLAUDE_DIR", str(tmp_path / ".claude"))
+    other = tmp_path / "other"
+    other.mkdir()
+    response = client.put("/api/projects/current", json={"path": str(other)})
+    assert response.status_code == 409
+    assert response.json()["error_code"] == "project.locked"
+    response = client.post("/api/projects/create", json={"parent": str(tmp_path), "name": "x"})
+    assert response.json()["error_code"] == "project.locked"
+    assert not (tmp_path / "x").exists()

@@ -1,7 +1,5 @@
+import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 /**
  * The isolated `.claude/` directory the E2E-run backend reads/writes,
@@ -29,5 +27,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
  * `apply_action()` call fail with a 400 (`'.claude/rules/x.md' is not a
  * path under '.e2e-claude-dir/'`) -- isolation from the real directory and
  * matching its literal name are both required, not just one or the other.
+ *
+ * Story 1.5a: the project folder (this directory's parent) gets the same
+ * checks as a chosen project, which refuse anything inside the app's own
+ * repo, so it lives in the system temp folder. `global-setup.ts` creates it.
  */
-export const E2E_CLAUDE_DIR = path.join(__dirname, '../../_bmad-output/test-artifacts/e2e-workspace/.claude');
+export const E2E_PROJECT_DIR = path.join(os.tmpdir(), 'claude-wrapper-e2e', 'e2e-workspace');
+export const E2E_CLAUDE_DIR = path.join(E2E_PROJECT_DIR, '.claude');

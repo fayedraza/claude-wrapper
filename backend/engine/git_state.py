@@ -29,3 +29,14 @@ def git_state(project_root: Path) -> tuple[str | None, bool | None]:
     # Not the app's own saved runs: they say nothing about the code.
     status = _git(project_root, "status", "--porcelain", "--", ".", ":(exclude)claude-wrapper-output")
     return commit, None if status is None else bool(status)
+
+
+def current_branch(project_root: Path) -> str | None:
+    """The checked-out branch (also one with no commit yet, as right after
+    `git init`), `HEAD` when detached, or None when the folder isn't a Git
+    repository. Read-only."""
+    return (
+        _git(project_root, "symbolic-ref", "-q", "--short", "HEAD")
+        or _git(project_root, "rev-parse", "--abbrev-ref", "HEAD")
+        or None
+    )
