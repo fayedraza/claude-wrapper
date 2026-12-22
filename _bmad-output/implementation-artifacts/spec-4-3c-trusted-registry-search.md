@@ -101,3 +101,5 @@ context: ['{project-root}/_bmad-output/implementation-artifacts/spec-4-3a-find-p
 ## Spec Change Log
 
 - 2026-12-22, after review: a registry listing names its own repository, so a copycat could borrow a popular repository's stars (e.g. `io.github.evil/pokemon` pointing into `modelcontextprotocol/servers`). The developer decided the owner must match: added "The publisher owns the repository" to the trust gate in the frozen section. KEEP: the bar, single-word search, ranking, caching, notes and the Pre-Flight trust line.
+
+- 2026-12-22 (developer decision, after a live test): the owner rule also accepts a two-label domain namespace whose name is the repository owner (`com.stripe/mcp` with `github.com/stripe/...`); the registry verifies the domain and GitHub the owner. Longer namespaces (subdomains such as `app.vercel.<x>`) still claim no owner. The planner is also asked to add a well-known service's name next to a generic word (e.g. "stripe" next to "payments"), because the registry matches server names and "payments" never finds a server named `stripe`.

@@ -258,7 +258,8 @@ class PlannerOutput(DagBlueprint):
         description=(
             "Capabilities the task needs from an outside service that none of "
             "the listed MCP servers provides, each one short generic word "
-            "(e.g. 'pokemon', 'geolocation', 'payments'), at most 5. "
+            "(e.g. 'pokemon', 'geolocation', 'payments'), plus the name of a "
+            "well-known service that provides it (e.g. 'stripe'), at most 5 in all. "
             "Never a project name, file name, person, or code. Empty when "
             "nothing is missing."
         ),

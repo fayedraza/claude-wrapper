@@ -4,8 +4,9 @@ offer (Story 4.3c).
 The bar (developer decision, 2026-12-22): a public GitHub repository with
 at least 100 stars, pushed to in the last 183 days, not archived, with a
 licence. And (developer decision after review, 2026-12-22) the publisher
-must own it: the server's registry name is `io.github.<owner>/...` and
-<owner> is the repository's owner, case-insensitive. A registry listing
+must own it: the server's registry name is `io.github.<owner>/...`, or a
+two-label domain namespace like `com.<owner>/...`, and <owner> is the
+repository's owner, case-insensitive. A registry listing
 names its own repository, so without this a copycat could borrow a famous
 repository's stars. A server with no GitHub repository, another namespace,
 an owner that doesn't match, one below the bar, and one whose check failed
@@ -126,13 +127,22 @@ def with_subfolder(repo: GitHubRepo, subfolder: Any) -> GitHubRepo:
 
 
 def namespace_owner(registry_name: str) -> str | None:
-    """The GitHub owner a registry name's namespace claims:
-    `io.github.<owner>/...`; None for any other namespace."""
+    """The GitHub owner a registry name's namespace claims, or None.
+
+    - `io.github.<owner>/...`: the registry verified <owner> by GitHub sign-in.
+    - `<tld>.<name>/...` (exactly two labels, e.g. `com.stripe`): the registry
+      verified the publisher controls the domain `<name>.<tld>`, and <name>
+      must also be the repository's owner. Longer namespaces (a subdomain,
+      such as `app.vercel.<x>` on a shared host) claim no owner, so they are
+      never offered: anyone can get a subdomain there.
+    """
     namespace = registry_name.split("/", 1)[0]
     parts = namespace.split(".")
-    if len(parts) != 3 or parts[0] != "io" or parts[1] != "github" or not _OWNER.match(parts[2]):
-        return None
-    return parts[2]
+    if len(parts) == 3 and parts[0] == "io" and parts[1] == "github":
+        return parts[2] if _OWNER.match(parts[2]) else None
+    if len(parts) == 2 and parts != ["io", "github"] and parts[0].isalpha():
+        return parts[1] if _OWNER.match(parts[1]) else None
+    return None
 
 
 def owner_matches(registry_name: str, owner: str) -> bool:

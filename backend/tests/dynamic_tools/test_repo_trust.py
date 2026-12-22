@@ -73,10 +73,16 @@ def test_the_registry_subfolder_field_marks_a_monorepo(subfolder, monorepo: bool
     assert trust.with_subfolder(REPO, subfolder).subfolder is monorepo
 
 
-def test_the_owner_comes_from_an_io_github_namespace_only() -> None:
+def test_the_owner_comes_from_io_github_or_a_two_label_domain() -> None:
     assert trust.namespace_owner("io.github.ann/x") == "ann"
-    assert trust.namespace_owner("com.ann/x") is None
-    assert trust.namespace_owner("ai.ann/x") is None
+    assert trust.namespace_owner("com.ann/x") == "ann"
+    assert trust.namespace_owner("ai.ann/x") == "ann"
+    assert trust.namespace_owner("app.vercel.ann/x") is None
+    assert trust.namespace_owner("ai.payments.managed/x") is None
+    assert trust.namespace_owner("io.github/x") is None
+    assert trust.namespace_owner("1com.ann/x") is None
+    assert trust.owner_matches("com.Stripe/mcp", "stripe")
+    assert not trust.owner_matches("com.cardshop/x", "pokemon")
     assert trust.namespace_owner("io.github.ann.extra/x") is None
     assert trust.owner_matches("io.github.Ann/x", "ann")
     assert not trust.owner_matches("io.github.ann/x", "bob")

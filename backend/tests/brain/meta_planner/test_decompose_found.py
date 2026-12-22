@@ -112,8 +112,10 @@ def test_the_planner_is_asked_for_single_word_keywords(project_root: Path) -> No
 
     prompt = client.calls[0]["system"] if isinstance(client.calls[0]["system"], str) else str(client.calls[0]["system"])
     assert '"pokemon", "geolocation"' in prompt and "pokemon cards" not in prompt
+    assert '"stripe" next to "payments"' in prompt
     described = PlannerOutput.model_fields["missing_capabilities"].description or ""
     assert "'pokemon', 'geolocation', 'payments'" in described and "pokemon cards" not in described
+    assert "'stripe'" in described
 
 
 def test_no_keywords_means_one_pass_and_no_search(project_root: Path) -> None:

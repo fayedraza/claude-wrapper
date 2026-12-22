@@ -141,7 +141,9 @@ work.
   service that none of the developer's available MCP servers provides (for
   example live prices, weather, or a third-party API), name each as one
   short generic word, at most 5 (e.g. "pokemon", "geolocation",
-  "payments").
+  "payments"). When a well-known service is the usual way to get it, also
+  add that service's name as one word (e.g. "stripe" next to "payments",
+  "openweather" next to "weather"), still within the 5.
   These keywords are searched for in a public registry, so never include
   project names, file names, people's names, code, or anything else from
   the intent or the project. Leave it empty when nothing is missing, and

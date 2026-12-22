@@ -195,12 +195,25 @@ def test_a_server_borrowing_a_famous_monorepo_is_not_offered_or_checked() -> Non
     assert result.notes == ["Found 1 server for pokemon, none well-established enough"]
 
 
-def test_a_server_in_another_namespace_is_not_offered() -> None:
+def test_a_domain_namespace_that_is_not_the_repository_owner_is_not_offered() -> None:
     seen: list[httpx.Request] = []
+    entries = [
+        entry("com.cardshop/pokemon", "pokemon/cards"),  # domain is not the owner
+        entry("app.vercel.pokemon/cards", "vercel/pokemon"),  # a subdomain on a shared host
+        entry("ai.payments.managed/pokemon", "payments/pokemon"),  # a subdomain
+    ]
 
-    result = find(["pokemon"], serving({"pokemon": [entry("com.pokemon/cards", "pokemon/cards")]}), github(seen=seen))
+    result = find(["pokemon"], serving({"pokemon": entries}), github(seen=seen))
 
     assert result.servers == [] and seen == []
+
+
+def test_a_domain_namespace_that_is_the_repository_owner_is_offered() -> None:
+    stripe = entry("com.stripe/mcp", "stripe/agent-toolkit", description="Stripe payments.")
+
+    result = find(["stripe"], serving({"stripe": [stripe]}))
+
+    assert names(result) == ["com.stripe/mcp"]
 
 
 def test_an_owner_matching_in_another_case_is_offered() -> None:
