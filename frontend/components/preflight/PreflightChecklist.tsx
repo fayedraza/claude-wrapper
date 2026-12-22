@@ -6,6 +6,8 @@ import { isAbortError } from "@/lib/api-fetch";
 import type { PlannedBlueprint } from "@/lib/meta-planner-api";
 import {
   getPreflightChecklist,
+  listFoundTools,
+  type FoundTools,
   type PreflightChecklist as PreflightChecklistData,
   type OtherServer,
   type PreflightItem,
@@ -42,11 +44,135 @@ function isConfiguredServer(item: PreflightItem): boolean {
   return item.kind === "mcp" && item.configured_server === true;
 }
 
+/** Story 4.3a: an MCP item for a server found in the MCP Registry. */
+function isFoundServer(item: PreflightItem): boolean {
+  return item.kind === "mcp" && item.found_server === true;
+}
+
+const FOUND_TOOLS_NOTE = "Its tools are listed when it starts. Approving lets the agent use any of them.";
+const THIRD_PARTY_NOTE = "Runs third-party code on your machine with your permissions.";
+
+/** Story 4.3a: what ticking a found server listed, per item. */
+type Listing =
+  | { phase: "listing" }
+  | { phase: "done"; result: FoundTools }
+  | { phase: "error"; message: string };
+
+const POLICY_NOTE = "Blocked by your organisation's policy";
+
+/** Story 4.3a: why a found server is offered, what it says it does, who
+ * publishes it, how it runs, the credentials it will ask for, and once it
+ * is ticked and listed, its tools, each of which can be unticked (warnings
+ * in text, never colour alone). Outside the row's label, so links and tool
+ * boxes never toggle the server's own checkbox. */
+function FoundServerDetails({
+  item,
+  listing,
+  chosen,
+  onToggleTool,
+}: {
+  item: PreflightItem;
+  listing: Listing | undefined;
+  chosen: Set<string> | undefined;
+  onToggleTool: (tool: string, checked: boolean) => void;
+}) {
+  const needs = item.setup_needs ?? [];
+  const listed = listing?.phase === "done" && listing.result.status === "listed" ? listing.result : null;
+  const changing = listed ? listed.tools.filter((tool) => tool.can_make_changes).length : 0;
+  return (
+    <div data-testid="found-server-details" className="flex flex-col gap-[3px] pb-space-2 pl-[38px] text-label text-text2 dark:text-text2-dark">
+      <p className="text-text1 dark:text-text1-dark">
+        Needed for: {item.capability || "a missing capability"} — {item.agent_id}: {item.reason || "No further reason given"}
+      </p>
+      {item.description && <p>From the MCP Registry: {item.description}</p>}
+      <p>
+        {item.publisher ? `Published by ${item.publisher}` : "Publisher unknown"}
+        {item.version ? ` · version ${item.version}` : ""}
+        {item.runs ? ` · ${item.runs}` : ""}
+      </p>
+      {item.version_note && <p>{item.version_note}</p>}
+      {item.repo_url && (
+        <p>
+          Repository:{" "}
+          <a
+            href={item.repo_url}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="break-all font-mono text-[12px] text-accent underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+          >
+            {item.repo_url}
+          </a>
+        </p>
+      )}
+      {item.blocked_by_policy && (
+        <p className="font-semibold text-status-trouble dark:text-status-trouble-dark">{POLICY_NOTE}</p>
+      )}
+      {item.runs_locally && (
+        <p className="font-semibold text-status-trouble dark:text-status-trouble-dark">{THIRD_PARTY_NOTE}</p>
+      )}
+      {item.host && (
+        <p className="font-semibold text-status-trouble dark:text-status-trouble-dark">
+          Sends the agent&apos;s tool requests, which may include project details, to {item.host}.
+        </p>
+      )}
+      {needs.map((need) => (
+        <p key={need.name} className="font-semibold text-status-trouble dark:text-status-trouble-dark">
+          ⚠ Needs <span className="font-mono text-[12px]">{need.name}</span>
+          {need.description ? ` — ${need.description}` : ""}. You&apos;ll be asked for it during the run.
+        </p>
+      ))}
+      {(needs.length > 0 || !listing) && !item.blocked_by_policy && <p>{FOUND_TOOLS_NOTE}</p>}
+      {listing?.phase === "listing" && <p role="status">Starting it to list its tools…</p>}
+      {listing?.phase === "error" && (
+        <p role="alert" className="font-semibold text-status-failed dark:text-status-failed-dark">
+          Couldn&apos;t list its tools: {listing.message}
+        </p>
+      )}
+      {listing?.phase === "done" && listing.result.status !== "listed" && listing.result.status !== "needs_setup" && (
+        <p role="alert" className="font-semibold text-status-failed dark:text-status-failed-dark">
+          {listing.result.status === "blocked" ? POLICY_NOTE : `Couldn't start it: ${listing.result.reason ?? "unknown reason"}`}
+        </p>
+      )}
+      {listed && (
+        <fieldset className="mt-space-1">
+          <legend className="font-semibold text-text1 dark:text-text1-dark">
+            {listed.tools.length} tool{listed.tools.length === 1 ? "" : "s"}
+            {changing > 0 ? `, ${changing} can make changes` : ", all read-only"}
+            {listed.tools_truncated ? " (the server has more tools than were listed)" : ""} — untick any the agent shouldn&apos;t use
+          </legend>
+          <ul aria-label={`Tools of ${item.target}`} className="mt-space-1 flex flex-col gap-[3px]">
+            {listed.tools.map((tool, index) => (
+              <li key={`${tool.name}\u0000${index}`} className="flex flex-wrap items-baseline gap-space-2">
+                <label className="flex cursor-pointer items-baseline gap-space-2">
+                  <input
+                    type="checkbox"
+                    checked={chosen?.has(tool.name) ?? true}
+                    onChange={(event) => onToggleTool(tool.name, event.target.checked)}
+                    className="h-[15px] w-[15px] cursor-pointer accent-accent focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                  />
+                  <span className="font-mono text-[12px] text-text1 dark:text-text1-dark">{tool.name}</span>
+                </label>
+                {tool.can_make_changes && (
+                  <span className="rounded-full border border-status-trouble px-space-2 py-[1px] text-[11px] font-semibold text-text1 dark:border-status-trouble-dark dark:text-text1-dark">
+                    can make changes
+                  </span>
+                )}
+                {tool.description && <span className="min-w-0 basis-full">{tool.description}</span>}
+              </li>
+            ))}
+          </ul>
+        </fieldset>
+      )}
+    </div>
+  );
+}
+
 const CREDENTIALS_NOTE =
   "This server uses credentials from your configuration; they're never sent to Claude or shown.";
 const GRANT_NAME_ONLY_NOTE = "Matches a saved permission's name, but it comes from this project's .mcp.json.";
 
 function itemNote(item: PreflightItem): string {
+  if (isFoundServer(item)) return "Found online, not installed. Nothing runs unless you tick it.";
   if (isConfiguredServer(item)) {
     // Story 4.1b: the agent calls the approved server's tools while it runs.
     const note = "The agent can call this server's tools while it runs.";
@@ -166,6 +292,17 @@ export default function PreflightChecklist({
   const [approved, setApproved] = useState<Set<string>>(new Set());
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  // Story 4.3a: found servers' tool listings and the tools ticked, by item.
+  const [listings, setListings] = useState<Record<string, Listing>>({});
+  const [chosen, setChosen] = useState<Record<string, Set<string>>>({});
+  const listingControllers = useRef(new Map<string, AbortController>());
+  // Closing stops every listing still running.
+  useEffect(() => {
+    const controllers = listingControllers.current;
+    return () => {
+      for (const controller of controllers.values()) controller.abort();
+    };
+  }, []);
   // Bumped by "Try again" to refetch the checklist after a load error.
   const [loadAttempt, setLoadAttempt] = useState(0);
 
@@ -253,11 +390,68 @@ export default function PreflightChecklist({
 
   const groups = checklistState.phase === "loaded" ? checklistState.checklist.agents : [];
   const otherServers = checklistState.phase === "loaded" ? (checklistState.checklist.other_servers ?? []) : [];
+  const registryNotes = checklistState.phase === "loaded" ? (checklistState.checklist.registry_notes ?? []) : [];
+  const listingNow = Object.values(listings).some((listing) => listing.phase === "listing");
   const allItems = groups.flatMap((group) => group.items);
   const approvedCount = allItems.filter((item) => approved.has(itemKey(item))).length;
   const agentsById = new Map(blueprint.agents.map((agent) => [agent.node_id, agent]));
 
+  // Story 4.3a: ticking a keyless found server approves running it, so it
+  // is started and its tools listed; unticking cancels a listing.
+  function listTools(item: PreflightItem) {
+    const key = itemKey(item);
+    listingControllers.current.get(key)?.abort();
+    const controller = new AbortController();
+    listingControllers.current.set(key, controller);
+    setListings((prev) => ({ ...prev, [key]: { phase: "listing" } }));
+    listFoundTools(blueprint.plan_id, item.agent_id, item.node_id, controller.signal)
+      .then((result) => {
+        if (controller.signal.aborted) return;
+        setListings((prev) => ({ ...prev, [key]: { phase: "done", result } }));
+        setChosen((prev) => ({ ...prev, [key]: new Set(result.tools.map((tool) => tool.name)) }));
+      })
+      .catch((error: unknown) => {
+        if (isAbortError(error) || controller.signal.aborted) return;
+        const message = error instanceof Error ? error.message : "Listing its tools failed.";
+        setListings((prev) => ({ ...prev, [key]: { phase: "error", message } }));
+      })
+      .finally(() => {
+        if (listingControllers.current.get(key) === controller) listingControllers.current.delete(key);
+      });
+  }
+
+  function toggleFound(item: PreflightItem, checked: boolean) {
+    const key = itemKey(item);
+    if (checked) {
+      if ((item.setup_needs ?? []).length > 0 || item.blocked_by_policy) return;
+      const listing = listings[key];
+      if (!listing || listing.phase === "error") listTools(item);
+      return;
+    }
+    const controller = listingControllers.current.get(key);
+    if (controller) {
+      controller.abort();
+      listingControllers.current.delete(key);
+      setListings((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+  }
+
+  function toggleTool(item: PreflightItem, tool: string, checked: boolean) {
+    const key = itemKey(item);
+    setChosen((prev) => {
+      const next = new Set(prev[key] ?? []);
+      if (checked) next.add(tool);
+      else next.delete(tool);
+      return { ...prev, [key]: next };
+    });
+  }
+
   function toggle(item: PreflightItem, checked: boolean) {
+    if (isFoundServer(item)) toggleFound(item, checked);
     setApproved((prev) => {
       const next = new Set(prev);
       if (checked) next.add(itemKey(item));
@@ -269,6 +463,14 @@ export default function PreflightChecklist({
   function handleRetry() {
     setChecklistState({ phase: "loading" });
     setLoadAttempt((n) => n + 1);
+  }
+
+  /** The tools ticked for a found server that was listed, else undefined. */
+  function foundToolsOf(item: PreflightItem): string[] | undefined {
+    const key = itemKey(item);
+    const listing = listings[key];
+    if (!isFoundServer(item) || listing?.phase !== "done" || listing.result.status !== "listed") return undefined;
+    return Array.from(chosen[key] ?? []);
   }
 
   async function handleApprove() {
@@ -286,6 +488,7 @@ export default function PreflightChecklist({
           agent_id: item.agent_id,
           node_id: item.node_id,
           approved: approved.has(itemKey(item)),
+          ...(foundToolsOf(item) ? { tools: foundToolsOf(item) } : {}),
         }))
       );
       started = true;
@@ -364,6 +567,14 @@ export default function PreflightChecklist({
             </div>
           )}
 
+          {registryNotes.length > 0 && (
+            <ul aria-label="MCP Registry search" className="pt-space-3 text-small text-text2 dark:text-text2-dark">
+              {registryNotes.map((note) => (
+                <li key={note}>{note}.</li>
+              ))}
+            </ul>
+          )}
+
           {checklistState.phase === "loaded" && allItems.length === 0 && (
             <p className="py-space-4 text-small text-text2 dark:text-text2-dark">
               This plan doesn&apos;t need access to any of your files or MCP servers, so there&apos;s nothing to
@@ -402,6 +613,7 @@ export default function PreflightChecklist({
                       const key = itemKey(item);
                       const checked = approved.has(key);
                       const configured = isConfiguredServer(item);
+                      const foundOnline = isFoundServer(item);
                       return (
                         <div key={key}>
                           <label
@@ -411,6 +623,7 @@ export default function PreflightChecklist({
                               type="checkbox"
                               checked={checked}
                               onChange={(event) => toggle(item, event.target.checked)}
+                              disabled={foundOnline && item.blocked_by_policy === true}
                               className="mt-[2px] h-[18px] w-[18px] flex-shrink-0 cursor-pointer rounded-sm accent-accent focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
                             />
                             <span className="min-w-0 flex-1">
@@ -438,6 +651,9 @@ export default function PreflightChecklist({
                                     {item.source_label}
                                     {item.scope ? ` (${item.scope} scope)` : ""}
                                   </span>
+                                )}
+                                {foundOnline && (
+                                  <span className="text-label text-text2 dark:text-text2-dark">{item.source_label}</span>
                                 )}
                                 {!item.required && (
                                   <span className="rounded-full border border-black/15 px-space-2 py-[1px] text-label text-text2 dark:border-white/15 dark:text-text2-dark">
@@ -471,6 +687,14 @@ export default function PreflightChecklist({
                             </span>
                           </label>
                           {configured && <ServerTools item={item} />}
+                          {foundOnline && (
+                            <FoundServerDetails
+                              item={item}
+                              listing={listings[key]}
+                              chosen={chosen[key]}
+                              onToggleTool={(tool, on) => toggleTool(item, tool, on)}
+                            />
+                          )}
                         </div>
                       );
                     })}
@@ -499,7 +723,15 @@ export default function PreflightChecklist({
           <div className="flex gap-space-2">
             <button
               type="button"
-              onClick={() => setApproved(new Set())}
+              onClick={() => {
+                // Unticking a found server cancels its listing.
+                for (const controller of listingControllers.current.values()) controller.abort();
+                listingControllers.current.clear();
+                setListings((prev) =>
+                  Object.fromEntries(Object.entries(prev).filter(([, listing]) => listing.phase !== "listing"))
+                );
+                setApproved(new Set());
+              }}
               disabled={checklistState.phase !== "loaded" || submitting}
               className="rounded-md border border-black/15 bg-surface px-space-4 py-space-2 text-small font-semibold text-text1 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:opacity-50 dark:border-white/15 dark:bg-surface-dark dark:text-text1-dark"
             >
@@ -508,10 +740,10 @@ export default function PreflightChecklist({
             <button
               type="button"
               onClick={() => void handleApprove()}
-              disabled={checklistState.phase !== "loaded" || submitting}
+              disabled={checklistState.phase !== "loaded" || submitting || listingNow}
               className="rounded-md bg-accent px-space-4 py-space-2 text-small font-semibold text-white shadow-[0_2px_8px_rgba(45,156,219,.28)] transition-transform active:scale-[0.98] focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:opacity-50"
             >
-              {submitting ? "Starting…" : "Approve & Run"}
+              {submitting ? "Starting…" : listingNow ? "Listing tools…" : "Approve & Run"}
             </button>
           </div>
         </div>

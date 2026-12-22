@@ -30,6 +30,12 @@ Questions (Story 3.8) take the same path: an agent whose call ends in
 the same way for an answer or a stop. The answer continues it as a push
 does.
 
+Setup (Story 4.3a): before each call, an agent whose approved found MCP
+server needs credentials not yet given for this run is saved as
+`waiting_input` with a `setup` field (which credentials, never values) and
+waits for them, or for "continue without", with no Claude call and no Turn.
+If the server then fails to start with them, it asks again with the reason.
+
 Tools (Story 4.1b): each agent keeps one `AgentSession` across its calls,
 so its tool call limit counts every push and answer, and what it was
 offered stays the same. Its tool calls and server problems are written to
@@ -52,25 +58,28 @@ from langgraph.graph import END, START, StateGraph
 
 from brain.claude_model import ResolvedModel
 from brain.meta_planner.models import AgentSpec, DagBlueprint
+from dynamic_tools import credentials
+from dynamic_tools.models import ServerSummary
+from dynamic_tools.runtime import SetupRejected, approved_servers
 
 from .agent_call import (
     MAX_THINKING_CHARS,
     AgentCallError,
     AgentClientFactory,
-    AgentStopped,
     AgentPause,
     AgentQuestion,
     AgentSession,
-    question_context,
+    AgentStopped,
     AgentTrouble,
     Reply,
     Turn,
     call_agent,
     file_fingerprints,
     join_text,
+    question_context,
 )
 from .mirror import Mirror, utc_now
-from .models import MAX_ENTERED_NODES, TERMINAL_STATUSES
+from .models import MAX_ENTERED_NODES, TERMINAL_STATUSES, AgentSetup
 from .stop import RunControl, overall_status
 
 logger = logging.getLogger(__name__)
@@ -90,6 +99,24 @@ TROUBLE_WRITE_BACKOFF = (0.2, 0.5)
 TROUBLE_NOT_SAVED_MESSAGE = "This agent needed a decision, but that couldn't be saved"
 
 QUESTION_NOT_SAVED_MESSAGE = "This agent had a question for you, but it couldn't be saved"
+
+SETUP_NOT_SAVED_MESSAGE = "This agent needed a key from you, but that couldn't be saved"
+
+
+def setup_needed(run_id: str, agent: AgentSpec) -> ServerSummary | None:
+    """The first approved found server of `agent` that needs credentials
+    not yet given (or skipped) in this run (Story 4.3a)."""
+    for summary in approved_servers(agent):
+        if summary.origin != "registry" or not summary.setup_needs:
+            continue
+        key = (summary.name, summary.scope)
+        if credentials.skipped(run_id, key):
+            continue
+        given = credentials.get(run_id, key) or {}
+        if all(given.get(need.name) for need in summary.setup_needs):
+            continue
+        return summary
+    return None
 
 
 def _guarded(description: str, write: Callable[[], object]) -> None:
@@ -168,7 +195,7 @@ def build_graph(
                     return not stop.stopped
 
             # Story 4.1b: the same across every call of this agent.
-            session = AgentSession()
+            session = AgentSession(run_id=run_id)
             activity = session.activity
 
             def tool_fields() -> dict[str, str]:
@@ -345,6 +372,17 @@ def build_graph(
             fingerprints = None
             # The question it is waiting on an answer to (Story 3.8), else None.
             question: str | None = None
+            # Story 4.3a: why a found server's credentials were rejected.
+            setup_errors: dict[tuple[str, str], str] = {}
+
+            def give_up(rejection, count: int) -> None:
+                """Keys refused too often: the run goes on without it."""
+                why = f"its keys were refused {count} times ({rejection.reason})"
+                try:
+                    credentials.skip(run_id, rejection.key, why)
+                except credentials.RunNotOpenError:
+                    pass
+                activity.add_problem(f"{rejection.server} wasn't used: {why}")
 
             def save_trouble(fields: dict[str, Any]) -> bool | None:
                 """Save the pause: True once saved, False if the agent was
@@ -376,6 +414,51 @@ def build_graph(
                 return absorb(exc.input_tokens, exc.output_tokens, exc.estimated)
 
             while True:
+                needed = setup_needed(run_id, agent)
+                if needed is not None:
+                    # Ask for a found server's credentials before the call
+                    # (Story 4.3a): no Claude call, no Turn.
+                    key = (needed.name, needed.scope)
+                    sums = totals(0, 0)
+                    setup = AgentSetup(
+                        server=needed.name,
+                        scope=needed.scope,
+                        needs=needed.setup_needs,
+                        repo_url=needed.repo_url,
+                        website_url=needed.website_url,
+                        error=setup_errors.pop(key, None),
+                    )
+                    stop.expect_decision()
+                    saved = save_trouble(
+                        {
+                            "status": "waiting_input",
+                            "setup": setup.model_dump_json(),
+                            "question": "",
+                            "question_context": "",
+                            "trouble_reason": "",
+                            "trouble_kind": "",
+                            "kept_text": kept,
+                            **(
+                                {"live_input_tokens": sums["input_tokens"], "live_output_tokens": sums["output_tokens"]}
+                                if sums["input_tokens"] or sums["output_tokens"]
+                                else {}
+                            ),
+                            **tool_fields(),
+                            **clear_active(),
+                        }
+                    )
+                    if saved is False:
+                        stop.drop_decision()
+                        return stopped(**sums)
+                    if saved is None:
+                        stop.drop_decision()
+                        message = f"{SETUP_NOT_SAVED_MESSAGE}: {needed.name}"
+                        spent = dict(sums) if sums["input_tokens"] or sums["output_tokens"] else {}
+                        break
+                    if stop.await_decision() is None:
+                        return stopped(**sums)
+                    # Given or skipped (`stop.give_setup`): check again.
+                    continue
                 thinking.update(text="", cut=False, dirty=bool(turns))
                 try:
                     if fingerprints is None:
@@ -397,6 +480,16 @@ def build_graph(
                     )
                 except AgentStopped as exc:
                     return stopped(**totals(exc.input_tokens, exc.output_tokens))
+                except SetupRejected as exc:
+                    # Before any Claude call, every server already stopped:
+                    # ask again for each refused key, up to the limit.
+                    for rejection in exc.rejections:
+                        count = credentials.reject(run_id, rejection.key, rejection.used)
+                        if count >= credentials.MAX_REJECTIONS:
+                            give_up(rejection, count)
+                        else:
+                            setup_errors[rejection.key] = rejection.message
+                    continue
                 except AgentQuestion as exc:
                     question = exc.question
                     context = question_context(exc.text)
@@ -456,9 +549,9 @@ def build_graph(
                 live.update(sums)
                 stop.expect_decision()
                 pause: dict[str, Any] = (
-                    {"status": "waiting_input", "question": question, "question_context": context, "trouble_reason": "", "trouble_kind": ""}
+                    {"status": "waiting_input", "question": question, "question_context": context, "setup": "", "trouble_reason": "", "trouble_kind": ""}
                     if question is not None
-                    else {"status": "trouble", "trouble_reason": trouble[0], "trouble_kind": trouble[1], "question": "", "question_context": ""}
+                    else {"status": "trouble", "trouble_reason": trouble[0], "trouble_kind": trouble[1], "question": "", "question_context": "", "setup": ""}
                 )
                 fields = {
                     **pause,

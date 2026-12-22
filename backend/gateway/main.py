@@ -27,10 +27,12 @@ folder every feature works on. It is resolved per request, never falls back
 to the app's own repo, and a run keeps the project it started in.
 """
 
+import asyncio
+import json
 import logging
 import os
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from functools import lru_cache
 from pathlib import Path
@@ -55,6 +57,12 @@ from brain.meta_planner.decompose import (
     decompose_task,
 )
 from brain.meta_planner.preflight import (
+    REGISTRY_NOTHING_NOTE,
+    REGISTRY_OFF_NOTE,
+    REGISTRY_PARTIAL_NOTE,
+    REGISTRY_PASS_FAILED_NOTE,
+    REGISTRY_UNREACHABLE_NOTE,
+    REGISTRY_UNUSED_NOTE,
     PreflightBlueprintError,
     PreflightChecklist,
     PreflightValidationError,
@@ -81,8 +89,10 @@ from brain.settings_router.models import (
 from brain.settings_router.router import SettingsPathError, classify_request
 from brain.settings_router.summary import get_current_configuration
 from dynamic_tools import processes as mcp_processes
+from dynamic_tools import registry as mcp_registry
+from dynamic_tools.config import current_policy
 from dynamic_tools.discovery import clean_text, discover_servers, known_servers
-from dynamic_tools.models import ConfiguredServer
+from dynamic_tools.models import ConfiguredServer, ServerSummary, ServerTool
 from dynamic_tools.scrub import scrub_known
 from engine.agent_call import AgentClientFactory
 from engine.errors import (
@@ -111,7 +121,14 @@ from engine.models import (
     StartRunRequest,
     StartRunResponse,
 )
-from engine.plan_store import load_plan, load_plan_project, load_resume_note, save_plan
+from engine.plan_store import (
+    load_plan,
+    load_plan_project,
+    load_registry_notes,
+    load_resume_note,
+    save_found_tools,
+    save_plan,
+)
 from engine.recovery import recover_interrupted_runs
 from engine.resume import agents_to_run, plan_resume, preview_resume
 from engine.runs import (
@@ -123,12 +140,21 @@ from engine.runs import (
     start_run,
 )
 from engine.saved_runs import import_if_missing, preview_save, save_run
-from engine.stop import answer_agent, push_agent, stop_agent, stop_run
+from engine.stop import (
+    MAX_SETUP_BODY_BYTES,
+    SetupValuesError,
+    answer_agent,
+    give_setup,
+    push_agent,
+    stop_agent,
+    stop_run,
+)
 from engine.store import STORE_UNAVAILABLE_MESSAGE, redis_call
 from engine.stream import RunSubscription, stream_run
 from gateway.errors import ErrorEnvelope
-from projects import git_ops
+from projects import app_settings, git_ops
 from projects import store as project_store
+from projects.app_settings import AppSettings, AppSettingsError
 from projects.browse import (
     FolderListing,
     ProjectPathError,
@@ -165,6 +191,16 @@ async def lifespan(app_: FastAPI) -> AsyncIterator[None]:
             logger.warning("Removed %d unfinished clone(s) left by a restart: %s", len(cleaned), ", ".join(cleaned))
     except Exception as exc:  # noqa: BLE001 -- startup must not depend on it
         logger.warning("Could not clean up unfinished clones at startup: %s", exc)
+    if mcp_registry.local_urls_allowed():
+        logger.warning(
+            "Test mode: %s=1, so servers found online may be at a local http URL. Never set it outside tests.",
+            mcp_registry.TEST_LOCAL_URLS_ENV,
+        )
+    if os.environ.get(mcp_registry.TEST_COMMAND_ENV):
+        logger.warning(
+            "Test mode: %s is set, so servers found online run a stand-in command. Never set it outside tests.",
+            mcp_registry.TEST_COMMAND_ENV,
+        )
     if git_ops.allow_file_urls():
         logger.warning(
             "Test mode: %s=1, so file:// clone URLs are allowed. Never set it outside tests.",
@@ -364,6 +400,15 @@ def close_checkpointer() -> None:
         _checkpointer, _checkpointer_redis = None, None
 
 
+RegistrySearch = Callable[[list[str]], mcp_registry.SearchResult]
+
+
+def get_registry_search() -> RegistrySearch:
+    """Story 4.3a: how planning searches the MCP Registry. Tests override
+    it, so they never reach the real registry."""
+    return mcp_registry.search_sync
+
+
 def get_run_launcher() -> Launcher:
     """FastAPI dependency: how a run's dispatch is started (a background
     thread). Overridden in tests to run inline."""
@@ -530,6 +575,23 @@ async def handle_preflight_validation_error(request: Request, exc: PreflightVali
     )
 
 
+@app.exception_handler(SetupValuesError)
+async def handle_setup_values(request: Request, exc: SetupValuesError) -> JSONResponse:
+    # Story 4.3a: never echoes a value.
+    return JSONResponse(
+        status_code=422,
+        content=ErrorEnvelope(error_code="runs.invalid_setup", message=str(exc)).model_dump(),
+    )
+
+
+@app.exception_handler(AppSettingsError)
+async def handle_app_settings_error(request: Request, exc: AppSettingsError) -> JSONResponse:
+    return JSONResponse(
+        status_code=500,
+        content=ErrorEnvelope(error_code="app_settings.save_failed", message=str(exc)).model_dump(),
+    )
+
+
 @app.exception_handler(PlanNotFoundError)
 async def handle_plan_not_found(request: Request, exc: PlanNotFoundError) -> JSONResponse:
     return JSONResponse(
@@ -670,6 +732,7 @@ def decompose(
     client: anthropic.Anthropic = Depends(get_anthropic_client),
     model: ResolvedModel = Depends(get_model),
     redis_client: redis.Redis = Depends(get_redis),
+    registry_search: RegistrySearch = Depends(get_registry_search),
 ) -> PlannedBlueprint:
     """Story 2.1: decompose a submitted intent into a `DagBlueprint` preview
     (main orchestrator + subagents). Story 3.1b: the blueprint is stored
@@ -684,6 +747,11 @@ def decompose(
     just to list their tools, then stops them, and gives the planner their
     names and tools -- never their configuration. If that fails, planning
     goes on without servers.
+
+    Story 4.3a: when the planner names capabilities none of them provides
+    and registry search is on (Settings), the MCP Registry is searched for
+    those keywords only, between the planner's two passes. If it can't be
+    reached, the first plan is used and Pre-Flight says so.
     """
     project_root = claude_dir.parent.resolve()
     # Check the plan store first, so a down Redis costs no Claude call.
@@ -693,15 +761,66 @@ def decompose(
     if not payload.intent.strip():
         raise MetaPlannerValidationError("intent must not be blank")
     mcp_servers = _servers_for_planning(project_root)
+    searching = app_settings.load().registry_search
+    outcome = {"searched": False, "off": False, "unreachable": False, "partial": False}
+    report: dict = {}
+
+    def find_servers(keywords: list[str]) -> list[ServerSummary]:
+        if not keywords:
+            return []
+        if not searching:
+            outcome["off"] = True
+            return []
+        outcome["searched"] = True
+        try:
+            result = registry_search(keywords)
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as exc:  # noqa: BLE001 -- planning must not depend on the registry
+            logger.warning("Couldn't search the MCP Registry: %s", type(exc).__name__)
+            outcome["unreachable"] = True
+            return []
+        outcome["unreachable"] = result.unreachable
+        outcome["partial"] = result.partial
+        return result.servers
+
     try:
-        blueprint = decompose_task(payload.intent, project_root, client, model=model.model, mcp_servers=mcp_servers)
+        blueprint = decompose_task(
+            payload.intent,
+            project_root,
+            client,
+            model=model.model,
+            mcp_servers=mcp_servers,
+            find_servers=find_servers,
+            report=report,
+        )
     except MetaPlannerLLMError as exc:
         message = model_rejection_message(exc.__cause__, model) if exc.__cause__ else None
         if message is None:
             raise
         raise MetaPlannerLLMError(message) from exc
-    plan_id = save_plan(redis_client, blueprint, project_root=project_root)
+    plan_id = save_plan(
+        redis_client, blueprint, project_root=project_root, registry_notes=_registry_notes(outcome, report)
+    )
     return PlannedBlueprint(**blueprint.model_dump(), plan_id=plan_id)
+
+
+def _registry_notes(outcome: dict, report: dict) -> list[str]:
+    """What Pre-Flight says about planning's MCP Registry search."""
+    if outcome["off"]:
+        return [REGISTRY_OFF_NOTE]
+    if not outcome["searched"]:
+        return []
+    if outcome["unreachable"]:
+        return [REGISTRY_UNREACHABLE_NOTE]
+    notes = [REGISTRY_PARTIAL_NOTE] if outcome["partial"] else []
+    if not report.get("found"):
+        notes.append(REGISTRY_NOTHING_NOTE)
+    elif report.get("second_pass") == "failed":
+        notes.append(REGISTRY_PASS_FAILED_NOTE)
+    elif not report.get("used_found"):
+        notes.append(REGISTRY_UNUSED_NOTE)
+    return notes
 
 
 def _plan_project(redis_client: redis.Redis, plan_id: str) -> Path:
@@ -726,11 +845,80 @@ def preflight_checklist(
     project_root = _plan_project(redis_client, payload.plan_id)
     # Story 4.1a: servers from config and the discovery cache only --
     # building the checklist never starts one.
-    return build_checklist(
+    checklist = build_checklist(
         agents_to_run(plan, load_resume_note(redis_client, payload.plan_id)),
         project_root / ".claude",
         known_servers(project_root),
     )
+    checklist.registry_notes = load_registry_notes(redis_client, payload.plan_id)
+    return checklist
+
+
+class FoundToolsRequest(BaseModel):
+    plan_id: str
+    agent_id: str
+    node_id: str
+
+
+class FoundTools(BaseModel):
+    # listed: started, listed and stopped. needs_setup: it needs a key, so
+    # it isn't started before the run. blocked: the policy denies it.
+    # failed: it couldn't start or list (`reason`, scrubbed).
+    status: str
+    tools: list[ServerTool] = []
+    tools_truncated: bool = False
+    reason: str | None = None
+
+
+@app.post("/api/preflight/found-tools", response_model=FoundTools)
+async def preflight_found_tools(
+    payload: FoundToolsRequest, request: Request, redis_client: redis.Redis = Depends(get_redis)
+) -> FoundTools:
+    """Story 4.3a: a found server was ticked in Pre-Flight, which approves
+    running its code: start a keyless one from the plan's stored install
+    spec only (never anything the client sends), list its tools, and stop
+    it. Cached per plan and server. If the client goes away (it was
+    unticked), the listing is cancelled and the server stopped."""
+    plan = await anyio.to_thread.run_sync(lambda: load_plan(redis_client, payload.plan_id))
+    project_root = await anyio.to_thread.run_sync(lambda: _plan_project(redis_client, payload.plan_id))
+    node = next(
+        (
+            n
+            for a in plan.agents
+            if a.node_id == payload.agent_id
+            for n in a.nodes
+            if n.node_id == payload.node_id
+        ),
+        None,
+    )
+    server = node.mcp_server if node is not None else None
+    if server is None or server.origin != "registry":
+        raise PreflightValidationError(f"Agent {payload.agent_id!r} has no found server {payload.node_id!r}")
+    if server.setup_needs:
+        return FoundTools(status="needs_setup")
+    policy = current_policy()
+    listing_task = asyncio.ensure_future(
+        mcp_registry.list_found_tools(payload.plan_id, server, project_root, policy.blocks)
+    )
+    try:
+        while not listing_task.done():
+            await asyncio.wait({listing_task}, timeout=0.25)
+            if not listing_task.done() and await request.is_disconnected():
+                listing_task.cancel()
+                break
+        listing = await listing_task
+    except asyncio.CancelledError:
+        listing_task.cancel()
+        raise
+    if listing.blocked:
+        return FoundTools(status="blocked", reason=listing.reason)
+    if listing.reason is not None:
+        return FoundTools(status="failed", reason=listing.reason)
+    # Kept with the plan, so the ticked tools survive a backend restart.
+    await anyio.to_thread.run_sync(
+        lambda: save_found_tools(redis_client, payload.plan_id, server.name, listing.tools)
+    )
+    return FoundTools(status="listed", tools=listing.tools, tools_truncated=listing.truncated)
 
 
 @app.post("/api/runs", response_model=StartRunResponse)
@@ -900,6 +1088,52 @@ def answer_run_agent(
     return answer_agent(redis_client, run_id, agent_id, payload.answer)
 
 
+SETUP_BODY_MESSAGE = "Send the server, its scope, and either a value for each field or skip."
+MAX_SETUP_VALUE_CHARS = 10_000
+
+
+def _setup_payload(body: object) -> tuple[str, str, dict[str, str] | None]:
+    """The setup request's server, scope and values (None: skip). Checked
+    here, not by FastAPI, so a rejected request never echoes a value."""
+    if not isinstance(body, dict):
+        raise SetupValuesError(SETUP_BODY_MESSAGE)
+    server, scope, values, skip = body.get("server"), body.get("scope"), body.get("values"), body.get("skip")
+    if not isinstance(server, str) or not isinstance(scope, str) or len(server) > 300 or len(scope) > 20:
+        raise SetupValuesError(SETUP_BODY_MESSAGE)
+    if skip is True:
+        return server, scope, None
+    if not isinstance(values, dict) or len(values) > 20:
+        raise SetupValuesError(SETUP_BODY_MESSAGE)
+    for name, value in values.items():
+        if not isinstance(value, str) or len(name) > 200 or len(value) > MAX_SETUP_VALUE_CHARS:
+            raise SetupValuesError(SETUP_BODY_MESSAGE)
+    return server, scope, dict(values)
+
+
+@app.post("/api/runs/{run_id}/agents/{agent_id}/setup", response_model=RunView)
+async def setup_run_agent(
+    run_id: str, agent_id: str, request: Request, redis_client: redis.Redis = Depends(get_redis)
+) -> RunView:
+    """Story 4.3a: give the credentials a found MCP server needs, or skip
+    it (`{server, scope, values | skip}`). Values are kept in this
+    process's memory for the run only; never stored, logged or echoed.
+    409 if the agent isn't waiting on that server."""
+    declared = request.headers.get("content-length")
+    if declared is not None and (not declared.isdigit() or int(declared) > MAX_SETUP_BODY_BYTES):
+        raise SetupValuesError(SETUP_BODY_MESSAGE)
+    raw = bytearray()
+    async for chunk in request.stream():
+        raw += chunk
+        if len(raw) > MAX_SETUP_BODY_BYTES:
+            raise SetupValuesError(SETUP_BODY_MESSAGE)
+    try:
+        body = json.loads(bytes(raw) or b"null")
+    except ValueError:
+        body = None
+    server, scope, values = _setup_payload(body)
+    return await anyio.to_thread.run_sync(lambda: give_setup(redis_client, run_id, agent_id, server, scope, values))
+
+
 @app.post("/api/runs/{run_id}/agents/{agent_id}/stop-waiting", response_model=RunView)
 def stop_waiting_run_agent(run_id: str, agent_id: str, redis_client: redis.Redis = Depends(get_redis)) -> RunView:
     """Story 3.8: Stop on an agent's question, as Stop does, cancelling what
@@ -929,6 +1163,19 @@ def current_configuration(claude_dir: Path = Depends(get_claude_dir)) -> Current
     never writes anything.
     """
     return get_current_configuration(claude_dir)
+
+
+@app.get("/api/app-settings", response_model=AppSettings)
+def read_app_settings() -> AppSettings:
+    """Story 4.3a: the app's own settings (registry search on or off)."""
+    return app_settings.load()
+
+
+@app.put("/api/app-settings", response_model=AppSettings)
+def write_app_settings(payload: AppSettings) -> AppSettings:
+    """Story 4.3a: save the app's own settings to
+    `~/.claude-wrapper/settings.json`, atomically."""
+    return app_settings.save(payload)
 
 
 @app.post("/api/settings/apply")

@@ -13,7 +13,12 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-ServerScope = Literal["project", "local", "user", "managed"]
+# Story 4.3a: `run` is a server found in the MCP Registry, approved for one
+# run only.
+ServerScope = Literal["project", "local", "user", "managed", "run"]
+# existing: the developer's own configuration. registry: found in the
+# public MCP Registry, not installed (Story 4.3a).
+ServerOrigin = Literal["existing", "registry"]
 ServerTransport = Literal["local", "remote"]
 # available: started and its tools listed. not_approved: a project server
 # Claude Code hasn't approved. blocked: denied by the organisation's
@@ -42,6 +47,53 @@ class ServerTool(BaseModel):
     can_make_changes: bool = True
 
 
+class SetupNeed(BaseModel):
+    """A credential a found server requires (Story 4.3a): its name and the
+    registry's description of it. Never a value."""
+
+    name: str
+    description: str = ""
+    # Passed as an environment variable, or as an HTTP header.
+    kind: Literal["env", "header"] = "env"
+
+
+class FixedValue(BaseModel):
+    """An env var or header value the registry declares for a server (a
+    fixed value or a default), passed as declared (Story 4.3a)."""
+
+    name: str
+    value: str
+    # Declared secret: scrubbed from what is shown, like a given key.
+    secret: bool = False
+
+
+class InstallSpec(BaseModel):
+    """How a found server is run (Story 4.3a): its registry name and exact
+    version, and either one package or one remote. Never a command: the
+    command is rebuilt from fixed templates at run time
+    (`registry.server_config`)."""
+
+    registry_name: str
+    version: str
+    # npm, pypi or oci, with the package's identifier and exact version.
+    package_type: Literal["npm", "pypi", "oci"] | None = None
+    identifier: str | None = None
+    package_version: str | None = None
+    # An oci image's sha256 digest, when the registry gives one: the image
+    # is then run by digest, not by tag.
+    digest: str | None = None
+    # Values the registry declares for env vars and headers.
+    fixed_env: list[FixedValue] = Field(default_factory=list)
+    fixed_headers: list[FixedValue] = Field(default_factory=list)
+    # Or a hosted server: its URL and transport.
+    remote_url: str | None = None
+    remote_type: Literal["http", "sse"] | None = None
+
+    @property
+    def local(self) -> bool:
+        return self.package_type is not None
+
+
 class ServerSummary(BaseModel):
     """What the plan stores about the server an MCP node uses: never its
     configuration."""
@@ -52,6 +104,22 @@ class ServerSummary(BaseModel):
     # The server had more tools than were listed (pagination cap).
     tools_truncated: bool = False
     uses_credentials: bool = False
+    # Story 4.3a: where it comes from. A registry server has no tools
+    # until it starts, an install spec, the credentials it requires, and
+    # who publishes it; `capability` is the missing capability it was
+    # found for, `description` what the registry says it does.
+    origin: ServerOrigin = "existing"
+    install: InstallSpec | None = None
+    setup_needs: list[SetupNeed] = Field(default_factory=list)
+    publisher: str | None = None
+    repo_url: str | None = None
+    website_url: str | None = None
+    description: str | None = None
+    capability: str | None = None
+    # A found server listed in Pre-Flight: `tools` are the ones ticked
+    # there, and only those are offered (Story 4.3a). False: every tool
+    # it lists when it starts is offered.
+    tools_chosen: bool = False
 
 
 class ConfiguredServer(BaseModel):

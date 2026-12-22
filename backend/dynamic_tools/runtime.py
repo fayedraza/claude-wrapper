@@ -28,6 +28,14 @@ to it fail at once.
 
 Servers are keyed by (name, scope) throughout, so two servers with the same
 name in different scopes never mix.
+
+Story 4.3a: a server found in the MCP Registry (origin `registry`, scope
+`run`) is built from its install spec in the plan and the credentials given
+for this run (`credentials.py`), never from the configuration; the
+organisation's policy lists apply. All its tools are offered, flagged from
+their annotations. One the developer chose to go on without is left out. If
+it fails to start with the credentials given, `SetupRejected` is raised
+before any Claude call, so the agent can ask for them again.
 """
 
 from __future__ import annotations
@@ -48,8 +56,8 @@ import anyio
 from brain.meta_planner.models import AgentSpec
 from brain.meta_planner.preflight import checklist_item
 
-from . import scrub
-from . import discovery
+from . import credentials, discovery, registry, scrub
+from .config import Policy, current_policy
 from .discovery import (
     MAX_TOOL_PAGES,
     _cap,
@@ -60,7 +68,7 @@ from .discovery import (
     open_session,
     without_starting,
 )
-from .models import ServerConfig, ServerSummary
+from .models import ServerConfig, ServerSummary, ServerTool
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +105,56 @@ FAILED_TO_START = "failed_to_start"
 NOT_CONFIGURED = "not_configured"
 MOVED_SCOPE = "moved_scope"
 STOPPED = "stopped"
+SKIPPED = "skipped"
+
+
+@dataclass(frozen=True)
+class Rejection:
+    """A found server that refused the credentials given for it: its key,
+    the values it was started with (to forget only those), and the
+    scrubbed reason."""
+
+    server: str
+    scope: str
+    used: dict[str, str] | None
+    reason: str
+
+    @property
+    def key(self) -> ServerKey:
+        return (self.server, self.scope)
+
+    @property
+    def message(self) -> str:
+        return f"{self.server} didn't start with that key: {self.reason}"
+
+
+class SetupRejected(Exception):
+    """Found servers refused the credentials given for them (Story 4.3a),
+    every one of them. Raised before any Claude call, once every server
+    this call started has been stopped."""
+
+    def __init__(self, rejections: list[Rejection]) -> None:
+        super().__init__("; ".join(r.message for r in rejections))
+        self.rejections = rejections
+
+
+_AUTH_WORDS = ("unauthori", "forbidden", "authenticat", "api key", "api_key", "apikey", "invalid key", "invalid token", "credential")
+
+
+def _auth_failure(exc: BaseException) -> bool:
+    """Whether a failed start looks like rejected credentials: HTTP 401 or
+    403, or an MCP error that says so."""
+    import httpx
+    from mcp import McpError
+
+    from .discovery import _leaves
+
+    for leaf in _leaves(exc):
+        if isinstance(leaf, httpx.HTTPStatusError) and leaf.response.status_code in (401, 403):
+            return True
+        if isinstance(leaf, McpError) and any(word in str(leaf).lower() for word in _AUTH_WORDS):
+            return True
+    return False
 
 
 def _now() -> str:
@@ -357,10 +415,22 @@ class ToolBox:
     servers (and, on the agent's first call, decides what is offered);
     leaving stops every one of them."""
 
-    def __init__(self, project_root: Path, servers: list[ServerSummary], activity: ToolActivity) -> None:
+    def __init__(
+        self,
+        project_root: Path,
+        servers: list[ServerSummary],
+        activity: ToolActivity,
+        run_id: str | None = None,
+    ) -> None:
         self._project_root = project_root
         self._servers = servers
         self.activity = activity
+        # Story 4.3a: the run whose credentials found servers start with.
+        self._run_id = run_id
+        # Found servers that refused the credentials given.
+        self._rejected: list[Rejection] = []
+        # The credentials each found server is started with.
+        self._used: dict[ServerKey, dict[str, str] | None] = {}
         self._running: dict[ServerKey, _Running] = {}
         # Every server task started, with the event that ends it.
         self._hosts: list[tuple[asyncio.Event, asyncio.Task]] = []
@@ -385,12 +455,47 @@ class ToolBox:
     async def __aexit__(self, *exc: object) -> None:
         await self._close()
 
+    def _found_config(self, summary: ServerSummary, policy: Policy) -> ServerConfig | None:
+        """A found server's config, from its install spec and this run's
+        credentials; None (recorded as unavailable) if it can't start."""
+        key = (summary.name, summary.scope)
+        why = credentials.skip_reason(self._run_id, key)
+        if why is not None:
+            self._unavailable(key, f"{summary.name} wasn't used: {why}", SKIPPED)
+            return None
+        given = credentials.get(self._run_id, key)
+        missing = [n.name for n in summary.setup_needs if not (given or {}).get(n.name)]
+        if missing:
+            self._unavailable(key, f"{summary.name} wasn't started: it needs {', '.join(missing)}", FAILED_TO_START)
+            return None
+        try:
+            config = registry.server_config(summary, given, self._project_root, policy.blocks)
+        except registry.InvalidInstallSpec as exc:
+            self._unavailable(
+                key, f"{summary.name} wasn't started: its install details aren't valid ({exc})", FAILED_TO_START
+            )
+            return None
+        self._used[key] = given
+        record = without_starting(config)
+        if record is not None:
+            self._unavailable(key, f"{summary.name} wasn't started: {record.reason}", FAILED_TO_START)
+            return None
+        return config
+
     def _resolve(self) -> list[ServerConfig]:
         configs = configured_servers(self._project_root)
         by_key = {(c.name, c.scope): c for c in configs}
         wanted: list[ServerConfig] = []
+        # One read of the organisation's policy for this whole pass.
+        policy = current_policy() if any(s.origin == "registry" for s in self._servers) else None
         for summary in self._servers:
             key = (summary.name, summary.scope)
+            if summary.origin == "registry":
+                assert policy is not None
+                found = self._found_config(summary, policy)
+                if found is not None:
+                    wanted.append(found)
+                continue
             config = by_key.get(key)
             if config is None:
                 other = next((c for c in configs if c.name == summary.name), None)
@@ -420,6 +525,9 @@ class ToolBox:
         self.activity.new_call()
         configs = self._resolve()
         await asyncio.gather(*(self._start(config) for config in configs))
+        if self._rejected:
+            # `__aenter__` stops every server started so far.
+            raise SetupRejected(list(self._rejected))
         if self.activity.offered is None:
             await self._choose_tools()
 
@@ -471,7 +579,11 @@ class ToolBox:
             raise
         except BaseException as exc:  # noqa: BLE001 -- a failed start is reported on the agent
             reason = failure_reason(exc, config, start_timeout)
-            self._unavailable(key, f"Couldn't start {config.name}: {reason}", FAILED_TO_START)
+            if config.scope == "run" and config.uses_credentials and _auth_failure(exc):
+                # A found server that refused its credentials: ask again.
+                self._rejected.append(Rejection(key[0], key[1], self._used.get(key), reason))
+            else:
+                self._unavailable(key, f"Couldn't start {config.name}: {reason}", FAILED_TO_START)
             done.set()
             return
         if task.done():
@@ -525,6 +637,35 @@ class ToolBox:
                 self.activity.add_problem(f"Couldn't list the tools of {summary.name}: {reason}")
                 continue
             approved = {t.name: t for t in summary.tools}
+            if summary.origin == "registry" and summary.tools_chosen:
+                # Ticked in Pre-Flight: only those, flagged from what it
+                # lists now. A ticked tool it no longer lists is a problem.
+                live_flags = {
+                    clean_text(t.name): not bool(t.annotations and t.annotations.readOnlyHint is True) for t in live
+                }
+                approved = {
+                    clean_text(t.name): ServerTool(name=clean_text(t.name), can_make_changes=live_flags[clean_text(t.name)])
+                    for t in summary.tools
+                    if clean_text(t.name) in live_flags
+                }
+                gone = [clean_text(t.name) for t in summary.tools if clean_text(t.name) not in live_flags]
+                if gone:
+                    noun = "tool" if len(gone) == 1 else "tools"
+                    self.activity.add_problem(
+                        f"{summary.name}: ticked {noun} not listed now, so not offered: "
+                        + _short_name(", ".join(gone))
+                    )
+            elif summary.origin == "registry":
+                # Found online and not listed in Pre-Flight (it needed a
+                # key): every tool listed at start is offered, flagged from
+                # its own annotations.
+                approved = {
+                    clean_text(t.name): ServerTool(
+                        name=clean_text(t.name),
+                        can_make_changes=not bool(t.annotations and t.annotations.readOnlyHint is True),
+                    )
+                    for t in live
+                }
             seen: set[str] = set()
             new = 0
             for tool in live:

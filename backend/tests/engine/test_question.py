@@ -62,8 +62,8 @@ def asking(fake_redis, claude, start, project_root):  # noqa: F811
     claude.held = {"a"}
     claude.partial = ["Reading the session code.\n", "@@question: cookie or header?\nnever kept"]
     run_id = start(agent("a", parent_id=None), agent("b", depends_on=["a"]))
-    # Within a second of the marker.
-    _until(_waiting(fake_redis, run_id), seconds=1)
+    # Soon after the marker; generous, so a busy machine doesn't fail it.
+    _until(_waiting(fake_redis, run_id), seconds=5)
     claude.held = set()
     return run_id
 

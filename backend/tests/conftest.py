@@ -228,6 +228,32 @@ def _fresh_mcp_discovery() -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_real_mcp_registry(monkeypatch) -> None:
+    """Story 4.3a: no test ever reaches the real MCP Registry. A search
+    that isn't given its own transport fails as unreachable; tests that
+    search pass an `httpx.MockTransport`."""
+    import httpx
+
+    from dynamic_tools import credentials, registry
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("tests never reach the real MCP Registry", request=request)
+
+    monkeypatch.setattr(registry, "_default_transport", lambda: httpx.MockTransport(refuse))
+    # No DNS in tests: every host resolves to a public address unless a
+    # test says otherwise.
+    monkeypatch.setattr(registry, "_resolve", lambda host: ["93.184.216.34"])
+    monkeypatch.delenv(registry.TEST_COMMAND_ENV, raising=False)
+    monkeypatch.delenv(registry.TEST_LOCAL_URLS_ENV, raising=False)
+    registry.clear_listings()
+    yield
+    registry.clear_listings()
+    with credentials._lock:
+        credentials._runs.clear()
+        credentials._active.clear()
+
+
+@pytest.fixture(autouse=True)
 def fake_redis() -> FakeRedis:
     """Every gateway test gets an in-memory Redis instead of a real one."""
     fake = FakeRedis()

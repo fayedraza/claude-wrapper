@@ -61,6 +61,8 @@ function summaryLine(agent: RunAgentView): string {
     case "cancelled":
       return agent.error ?? "Not run.";
     case "waiting_input":
+      // Story 4.3a: waiting on a found MCP server's credentials.
+      if (agent.setup && !agent.question) return `Needs setup: ${agent.setup.server} needs a key from you`;
       return `Blocked on a decision: ${agent.question || agent.responsibility}`;
     case "trouble":
       return `Needs your decision: ${agent.trouble_reason || agent.responsibility}`;
@@ -253,11 +255,15 @@ function RunAgentRow({ runId, agent, runEnd, onViewGraph, onOpenDrawer, clockOff
             {asking && onOpenDrawer && (
               <button
                 type="button"
-                aria-label={`Answer the question from ${agent.agent_id}`}
+                aria-label={
+                  agent.setup && !agent.question
+                    ? `Set up ${agent.setup.server} for ${agent.agent_id}`
+                    : `Answer the question from ${agent.agent_id}`
+                }
                 onClick={(event) => onOpenDrawer(event.currentTarget)}
                 className="rounded-full border border-status-waiting-input/45 bg-status-waiting-input/14 px-[8px] py-[2px] text-[10.5px] font-bold text-[#92600C] focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 dark:border-status-waiting-input-dark/60 dark:text-status-waiting-input-dark"
               >
-                ? Question
+                {agent.setup && !agent.question ? "⚠ Setup" : "? Question"}
               </button>
             )}
           </div>
@@ -477,7 +483,14 @@ export default function RunStatusList({
         .map((a) => ({
           id: a.agent_id,
           asking: a.status === "waiting_input",
-          key: JSON.stringify([a.agent_id, a.status, a.status === "waiting_input" ? a.question ?? "" : a.trouble_reason ?? ""]),
+          // Story 4.3a: waiting on a found server's key.
+          settingUp: a.status === "waiting_input" && !!a.setup && !a.question,
+          key: JSON.stringify([
+            a.agent_id,
+            a.status,
+            a.pauses?.length ?? 0,
+            a.status === "waiting_input" ? a.question ?? a.setup?.server ?? "" : a.trouble_reason ?? "",
+          ]),
         }))
     : [];
   const pausedKey = pausedNow.map((a) => a.key).join("\n");
@@ -497,11 +510,13 @@ export default function RunStatusList({
     if (waiting.length > 0) {
       const say = (ids: string[], one: string, many: string) =>
         ids.length > 0 ? `${ids.join(", ")} ${ids.length === 1 ? one : many}` : "";
-      const asking = waiting.filter((a) => a.asking).map((a) => a.id);
+      const asking = waiting.filter((a) => a.asking && !a.settingUp).map((a) => a.id);
+      const settingUp = waiting.filter((a) => a.settingUp).map((a) => a.id);
       const troubled = waiting.filter((a) => !a.asking).map((a) => a.id);
       setAnnouncement(
         [
           say(asking, "has a question for you.", "have questions for you."),
+          say(settingUp, "needs setup.", "need setup."),
           say(troubled, "needs your decision.", "need your decision."),
         ]
           .filter(Boolean)

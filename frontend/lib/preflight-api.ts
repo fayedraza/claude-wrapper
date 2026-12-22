@@ -21,7 +21,15 @@ export interface ServerTool {
 }
 
 /** Where a configured MCP server is set up in Claude Code. */
-export type ServerScope = "project" | "local" | "user" | "managed";
+export type ServerScope = "project" | "local" | "user" | "managed" | "run";
+
+/** Story 4.3a: a credential a server found online needs. Never a value. */
+export interface SetupNeed {
+  name: string;
+  description: string;
+  /** Passed as an environment variable or an HTTP header. */
+  kind: "env" | "header";
+}
 
 /** A configured server's status (backend `dynamic_tools/models.py`). */
 export type ServerStatus =
@@ -84,6 +92,27 @@ export interface PreflightItem {
   /** A saved grant has this name, but the server comes from the project's
    * .mcp.json, so the grant doesn't pre-approve it. */
   grant_name_only?: boolean;
+  /** Story 4.3a: a server found in the MCP Registry, never pre-approved. */
+  found_server?: boolean;
+  /** The missing capability it was found for. */
+  capability?: string | null;
+  /** The planner's reason, or "No further reason given". */
+  reason?: string | null;
+  /** What the registry says it does (cleaned and capped). */
+  description?: string | null;
+  publisher?: string | null;
+  repo_url?: string | null;
+  version?: string | null;
+  /** "Runs on your machine (npm)" or "Hosted at <host>". */
+  runs?: string | null;
+  runs_locally?: boolean | null;
+  setup_needs?: SetupNeed[];
+  /** The host a hosted found server sends tool requests to. */
+  host?: string | null;
+  /** What pinning its version does and doesn't fix. */
+  version_note?: string | null;
+  /** The organisation's policy denies it: it can't be ticked. */
+  blocked_by_policy?: boolean;
 }
 
 export interface PreflightAgentGroup {
@@ -95,12 +124,25 @@ export interface PreflightChecklist {
   agents: PreflightAgentGroup[];
   /** Story 4.1a: configured servers the plan doesn't use. */
   other_servers?: OtherServer[];
+  /** Story 4.3a: what planning's MCP Registry search came to. */
+  registry_notes?: string[];
 }
 
 export interface PreflightDecision {
   agent_id: string;
   node_id: string;
   approved: boolean;
+  /** Story 4.3a, a found server listed in Pre-Flight: the tools ticked. */
+  tools?: string[];
+}
+
+/** Story 4.3a: what ticking a found server lists. */
+export interface FoundTools {
+  /** listed; needs_setup (not started before the run); blocked; failed. */
+  status: "listed" | "needs_setup" | "blocked" | "failed";
+  tools: ServerTool[];
+  tools_truncated: boolean;
+  reason: string | null;
 }
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
@@ -122,4 +164,28 @@ export async function getPreflightChecklist(planId: string, signal?: AbortSignal
   }
 
   return (await response.json()) as PreflightChecklist;
+}
+
+/** Story 4.3a: ticking a found server approves running it. A keyless one is
+ * started from the plan's stored install spec, its tools listed, and
+ * stopped. Aborting (unticking) cancels the listing and stops it. */
+export async function listFoundTools(
+  planId: string,
+  agentId: string,
+  nodeId: string,
+  signal?: AbortSignal
+): Promise<FoundTools> {
+  const response = await apiFetch(
+    `${API_BASE_URL}/api/preflight/found-tools`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ plan_id: planId, agent_id: agentId, node_id: nodeId }),
+    },
+    { signal, mutates: false, timeoutMs: 60_000 }
+  );
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response, `Listing its tools failed (${response.status}).`));
+  }
+  return (await response.json()) as FoundTools;
 }

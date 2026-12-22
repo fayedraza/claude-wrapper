@@ -8,7 +8,7 @@
 
 import { apiFetch } from "@/lib/api-fetch";
 import type { ContextGraphNode, PlannedBlueprint, TaskType } from "@/lib/meta-planner-api";
-import type { PreflightDecision } from "@/lib/preflight-api";
+import type { PreflightDecision, SetupNeed } from "@/lib/preflight-api";
 import { readErrorMessage } from "@/lib/settings-api";
 import type { Pause } from "@/lib/timing";
 
@@ -53,7 +53,19 @@ export interface ActiveToolCall {
 }
 
 /** Why a server wasn't available to an agent's current or last call. */
-export type UnavailableReason = "failed_to_start" | "not_configured" | "moved_scope" | "stopped";
+export type UnavailableReason = "failed_to_start" | "not_configured" | "moved_scope" | "stopped" | "skipped";
+
+/** Story 4.3a: a server found online that an agent waits on credentials for.
+ * Names and descriptions only, never values. */
+export interface AgentSetup {
+  server: string;
+  scope: string;
+  needs: SetupNeed[];
+  repo_url?: string | null;
+  website_url?: string | null;
+  /** Why the last credentials were rejected. */
+  error?: string | null;
+}
 
 /** A server an agent's current or last call couldn't use (Story 4.1c). Its
  * text is in `server_problems`. */
@@ -101,6 +113,9 @@ export interface RunAgentView {
   /** What the agent wrote just before asking, shown above the question
    * (Story 3.8), while `waiting_input`. */
   question_context?: string | null;
+  /** Story 4.3a: the found server it waits on credentials for, while
+   * `waiting_input` with no question. */
+  setup?: AgentSetup | null;
   /** Claude's newest summarized thinking, about 4,000 characters at most. */
   thinking?: string | null;
   /** False when the model can't show its thinking (Claude 4.5 and older). */
@@ -351,6 +366,25 @@ export const ANSWER_REJECTED_MESSAGE = "The answer must have text and be at most
  * answered first, so a resumed agent is never stopped from a stale drawer. */
 export function stopWaitingAgent(runId: string, agentId: string): Promise<void> {
   return postDecision(agentPath(runId, agentId, "stop-waiting"), {}, "Stopping failed");
+}
+
+/** Give the credentials a found server needs (Story 4.3a), or with `values`
+ * null go on without it. The values go to the backend's memory for this run
+ * only; they are never shown again. Fails if it no longer waits on it. */
+export async function giveSetup(
+  runId: string,
+  agentId: string,
+  server: string,
+  scope: string,
+  values: Record<string, string> | null
+): Promise<void> {
+  const body = values === null ? { server, scope, skip: true } : { server, scope, values };
+  const response = await apiFetch(`${API_BASE_URL}/api/runs/${agentPath(runId, agentId, "setup")}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) throw new Error(await readErrorMessage(response, `Saving failed (${response.status}).`));
 }
 
 /** Cancel an agent in trouble, as Stop does (Story 3.7). Fails if it is no

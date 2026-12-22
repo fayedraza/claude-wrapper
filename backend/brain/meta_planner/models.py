@@ -88,6 +88,19 @@ class Node(BaseModel):
         ),
     )
 
+    # Story 4.3a: why an mcp node's server is needed, in the planner's own
+    # words: which missing capability it covers and what the agent will use
+    # it for. Cleaned and capped server-side; None on other nodes.
+    reason: str | None = Field(
+        default=None,
+        description=(
+            "Only for an mcp node using a server listed under 'Servers found "
+            "online': one short sentence (at most 200 characters) saying which "
+            "missing capability it covers and what this agent will use it for. "
+            "Null on every other node."
+        ),
+    )
+
     # Story 4.1a: the configured server an `mcp` node uses -- name, scope
     # and tools, never its configuration. Always server-filled.
     mcp_server: ServerSummary | None = Field(
@@ -236,3 +249,16 @@ class PlannedAgent(AgentSpec):
 
 class PlannerOutput(DagBlueprint):
     agents: list[PlannedAgent]
+    # Story 4.3a: capabilities the task needs that none of the developer's
+    # MCP servers provides, as short keywords for a registry search.
+    # Sanitised server-side; never stored with the plan.
+    missing_capabilities: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Capabilities the task needs from an outside service that none of "
+            "the listed MCP servers provides, each a short generic keyword of "
+            "one to three words (e.g. 'pokemon cards', 'weather'), at most 5. "
+            "Never a project name, file name, person, or code. Empty when "
+            "nothing is missing."
+        ),
+    )

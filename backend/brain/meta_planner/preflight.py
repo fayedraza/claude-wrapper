@@ -33,11 +33,21 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from brain.settings_router.grants import list_grants
+from dynamic_tools import registry
+from dynamic_tools.config import current_policy
 from dynamic_tools.discovery import known_servers
-from dynamic_tools.models import ConfiguredServer, ServerScope, ServerStatus, ServerTool
+from dynamic_tools.models import (
+    ConfiguredServer,
+    ServerScope,
+    ServerStatus,
+    ServerSummary,
+    ServerTool,
+    SetupNeed,
+)
+from dynamic_tools.registry import host_of, runs_on, version_note
 
 from .estimate import estimate_plan
 from .models import AgentSpec, DagBlueprint, Node
@@ -49,6 +59,17 @@ UNNAMED_MCP_LABEL = "unnamed MCP server"
 # Story 4.1a: the source of an MCP item the plan took from the developer's
 # own configuration.
 EXISTING_SERVER_LABEL = "existing: your server"
+# Story 4.3a: an MCP item for a server found in the MCP Registry.
+FOUND_SERVER_LABEL = "existing: found online, not installed"
+NO_REASON_GIVEN = "No further reason given"
+# Story 4.3a: what planning's registry search came to.
+REGISTRY_UNREACHABLE_NOTE = "Couldn't search the MCP Registry"
+REGISTRY_PARTIAL_NOTE = "The MCP Registry search was partial"
+REGISTRY_OFF_NOTE = "Registry search is off (Settings)"
+REGISTRY_NOTHING_NOTE = "Searched the MCP Registry, but nothing matched what's missing"
+REGISTRY_UNUSED_NOTE = "Servers were found online, but the plan doesn't use them"
+REGISTRY_PASS_FAILED_NOTE = "Found servers couldn't be considered"
+POLICY_BLOCKED_NOTE = "Blocked by your organisation's policy"
 # A saved MCP grant pre-approves a server by name only from these scopes:
 # a project's `.mcp.json` could reuse the name of a server you trust.
 GRANT_SCOPES = frozenset({"user", "local"})
@@ -93,6 +114,28 @@ class PreflightItem(BaseModel):
     # A saved grant has this server's name, but the server comes from the
     # project's `.mcp.json`, so the grant doesn't apply.
     grant_name_only: bool = False
+    # Story 4.3a, an MCP item for a server found in the MCP Registry: never
+    # pre-approved, never matched to a saved grant, no tools until it
+    # starts. Why it's needed (the missing capability, and the planner's
+    # reason), what the registry says it does, who publishes it, its
+    # version, how it runs, and the credentials it needs (names only).
+    found_server: bool = False
+    capability: str | None = None
+    reason: str | None = None
+    description: str | None = None
+    publisher: str | None = None
+    repo_url: str | None = None
+    version: str | None = None
+    runs: str | None = None
+    # True for a package that runs on this machine, False when hosted.
+    runs_locally: bool | None = None
+    setup_needs: list[SetupNeed] = []
+    # The host a hosted found server sends tool requests to.
+    host: str | None = None
+    # What pinning its version does and doesn't fix.
+    version_note: str | None = None
+    # The organisation's policy denies it: it can't be ticked.
+    blocked_by_policy: bool = False
 
 
 class PreflightAgentGroup(BaseModel):
@@ -113,12 +156,18 @@ class OtherServer(BaseModel):
 class PreflightChecklist(BaseModel):
     agents: list[PreflightAgentGroup]
     other_servers: list[OtherServer] = []
+    # Story 4.3a: what planning's MCP Registry search came to, e.g.
+    # "Couldn't search the MCP Registry".
+    registry_notes: list[str] = []
 
 
 class PreflightDecision(BaseModel):
     agent_id: str
     node_id: str
     approved: bool
+    # Story 4.3a, a found server listed in Pre-Flight: the tools ticked
+    # (by name). Only tools it listed count; None means all of them.
+    tools: list[str] | None = Field(default=None, max_length=500)
 
 
 class PreflightValidationError(ValueError):
@@ -197,6 +246,21 @@ def _planned_status(server: ConfiguredServer | None) -> PlannedServerStatus:
     return "available"
 
 
+def _policy_blocks(server: ServerSummary) -> bool:
+    """Whether the organisation's policy denies a found server, by its
+    name and the command or URL it would run with."""
+    install = server.install
+    assert install is not None
+    policy = current_policy()
+    if install.local:
+        try:
+            command, args = registry.command_for(install, [n.name for n in server.setup_needs])
+        except registry.InvalidInstallSpec:
+            return False
+        return policy.blocks(server.name, [command, *args], None)
+    return policy.blocks(server.name, None, install.remote_url)
+
+
 def build_checklist(
     blueprint: DagBlueprint, claude_dir: Path, servers: list[ConfiguredServer] | None = None
 ) -> PreflightChecklist:
@@ -251,7 +315,33 @@ def build_checklist(
             server = node.mcp_server if kind == "mcp" else None
             server_fields: dict = {}
             blocked_item = False
-            if server is not None:
+            if server is not None and server.origin == "registry":
+                # Found online: never pre-approved (it is still tickable),
+                # no grant applies, and nothing to re-check until it is
+                # ticked.
+                saved_grant = False
+                blocked_item = True
+                install = server.install
+                policy_blocked = install is not None and _policy_blocks(server)
+                server_fields = {
+                    "found_server": True,
+                    "source_label": FOUND_SERVER_LABEL,
+                    "scope": server.scope,
+                    "capability": server.capability,
+                    "reason": node.reason or NO_REASON_GIVEN,
+                    "description": server.description,
+                    "publisher": server.publisher,
+                    "repo_url": server.repo_url,
+                    "version": install.version if install is not None else None,
+                    "runs": runs_on(install) if install is not None else None,
+                    "runs_locally": install.local if install is not None else None,
+                    "setup_needs": server.setup_needs,
+                    "uses_credentials": bool(server.setup_needs),
+                    "host": host_of(install) if install is not None else None,
+                    "version_note": version_note(install) if install is not None else None,
+                    "blocked_by_policy": policy_blocked,
+                }
+            elif server is not None:
                 used_servers.add(server.name)
                 current = known.get(server.name)
                 status = _planned_status(current)
@@ -305,20 +395,33 @@ def _item_keys(blueprint: DagBlueprint) -> set[tuple[str, str]]:
     }
 
 
-def _apply_to_agent(agent: AgentSpec, rejected: set[str], opted_in: set[str]) -> AgentSpec:
+def _apply_to_agent(
+    agent: AgentSpec, rejected: set[str], opted_in: set[str], servers: Mapping[str, ServerSummary] | None = None
+) -> AgentSpec:
     """Drop `rejected` nodes (and any neighbor references to them) from one
-    agent and mark `opted_in` optional nodes required. No re-planning."""
+    agent and mark `opted_in` optional nodes required. No re-planning.
+    `servers` replace the found servers of nodes, by node id (Story 4.3a:
+    with the tools ticked)."""
+    servers = servers or {}
     kept = [
         node.model_copy(
             update={
                 "neighbors": [n for n in node.neighbors if n not in rejected],
                 "required": node.required or node.node_id in opted_in,
+                **({"mcp_server": servers[node.node_id]} if node.node_id in servers else {}),
             }
         )
         for node in agent.nodes
         if node.node_id not in rejected
     ]
     return agent.model_copy(update={"nodes": kept})
+
+
+def _ticked(server: ServerSummary, listed: list[ServerTool], names: list[str] | None) -> ServerSummary:
+    """A found server listed in Pre-Flight, offering only the tools ticked
+    there: names the client sends only pick from what the server listed."""
+    chosen = listed if names is None else [t for t in listed if t.name in set(names)]
+    return server.model_copy(update={"tools": chosen, "tools_chosen": True})
 
 
 def apply_decisions(
@@ -329,6 +432,7 @@ def apply_decisions(
     model: str,
     kept_results: Mapping[str, str | None] | None = None,
     planned: DagBlueprint | None = None,
+    found_tools: Mapping[str, list[ServerTool]] | None = None,
 ) -> DagBlueprint:
     """Return the approved plan: every rejected item's node is removed from
     its agent and every approved optional item's node becomes required. Then
@@ -340,6 +444,13 @@ def apply_decisions(
     plan, never one that decisions were already applied to.
     `kept_results` are results of agents kept from an earlier run that some
     of these agents depend on (None for a missing one).
+
+    Story 4.3a: `found_tools` are the tools each keyless found server
+    listed when it was ticked in Pre-Flight (by server name); an approved
+    one offers only the tools its decision ticked. One never listed offers
+    every tool it lists when it starts. One whose listing is gone but whose
+    decision ticked tools offers only those names, if it lists them at
+    start.
 
     Raises `PreflightBlueprintError` on duplicate agent or node ids, and
     `PreflightValidationError` when a decision references an unknown agent
@@ -356,6 +467,9 @@ def apply_decisions(
     }
     rejected_by_agent: dict[str, set[str]] = {}
     opted_in_by_agent: dict[str, set[str]] = {}
+    chosen_by_agent: dict[str, dict[str, ServerSummary]] = {}
+    nodes_by_key = {(agent.node_id, node.node_id): node for agent in blueprint.agents for node in agent.nodes}
+    listed = found_tools or {}
     for decision in decisions:
         key = (decision.agent_id, decision.node_id)
         if decision.agent_id not in agent_ids:
@@ -371,8 +485,23 @@ def apply_decisions(
         seen.add(key)
         if not decision.approved:
             rejected_by_agent.setdefault(decision.agent_id, set()).add(decision.node_id)
-        elif key in optional_keys:
+            continue
+        if key in optional_keys:
             opted_in_by_agent.setdefault(decision.agent_id, set()).add(decision.node_id)
+        server = nodes_by_key[key].mcp_server
+        if server is None or server.origin != "registry" or server.setup_needs:
+            continue
+        if server.name in listed:
+            chosen = _ticked(server, listed[server.name], decision.tools)
+        elif decision.tools is not None:
+            # Ticked tools, but the listing is gone (expired or lost): offer
+            # only those names, matched against what it lists at start.
+            chosen = server.model_copy(
+                update={"tools": [ServerTool(name=name) for name in dict.fromkeys(decision.tools)], "tools_chosen": True}
+            )
+        else:
+            continue
+        chosen_by_agent.setdefault(decision.agent_id, {})[decision.node_id] = chosen
 
     missing = item_keys - seen
     if missing:
@@ -386,8 +515,9 @@ def apply_decisions(
             agent,
             rejected_by_agent.get(agent.node_id, set()),
             opted_in_by_agent.get(agent.node_id, set()),
+            chosen_by_agent.get(agent.node_id),
         )
-        if agent.node_id in rejected_by_agent or agent.node_id in opted_in_by_agent
+        if agent.node_id in rejected_by_agent or agent.node_id in opted_in_by_agent or agent.node_id in chosen_by_agent
         else agent
         for agent in blueprint.agents
     ]

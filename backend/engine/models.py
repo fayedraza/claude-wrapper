@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict
 
 from brain.meta_planner.models import DagBlueprint, Node, TaskType
 from brain.meta_planner.preflight import PreflightDecision
+from dynamic_tools.models import SetupNeed
 
 from .secret_scan import SecretFinding
 
@@ -165,7 +166,8 @@ class ActiveToolCall(BaseModel):
 
 
 # Why a server wasn't available to an agent's current or last call.
-UnavailableReason = Literal["failed_to_start", "not_configured", "moved_scope", "stopped"]
+# Story 4.3a: `skipped`, a found server the developer chose to go on without.
+UnavailableReason = Literal["failed_to_start", "not_configured", "moved_scope", "stopped", "skipped"]
 
 
 class UnavailableServer(BaseModel):
@@ -175,6 +177,19 @@ class UnavailableServer(BaseModel):
     server: str
     scope: str
     reason_kind: UnavailableReason
+
+
+class AgentSetup(BaseModel):
+    """A found MCP server an agent waits on credentials for (Story 4.3a):
+    which credentials (names and descriptions, never values) and where to
+    get them. `error` says why the last ones were rejected."""
+
+    server: str
+    scope: str
+    needs: list[SetupNeed]
+    repo_url: str | None = None
+    website_url: str | None = None
+    error: str | None = None
 
 
 class RunAgentView(BaseModel):
@@ -216,6 +231,9 @@ class RunAgentView(BaseModel):
     # What the agent wrote just before asking, shown with the question, while
     # `waiting_input`. None otherwise. Never saved in run files.
     question_context: str | None = None
+    # The found server it waits on credentials for (Story 4.3a), while
+    # `waiting_input` with no question. None otherwise. Never saved.
+    setup: AgentSetup | None = None
     # Claude's newest summarized thinking, at most about 4,000 characters
     # (Story 3.7). Never saved in run files.
     thinking: str | None = None

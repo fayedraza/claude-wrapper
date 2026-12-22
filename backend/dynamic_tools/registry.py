@@ -1,0 +1,660 @@
+"""Finding public MCP servers in the official MCP Registry (Story 4.3a).
+
+Searching: each missing-capability keyword the planner named (sanitised to
+`[a-z0-9 -]`, at most 40 characters, at most 5 keywords) is searched at
+`https://registry.modelcontextprotocol.io/v0/servers?search=<keyword>`, all
+in parallel, 5 seconds per request and 10 seconds in all. Only the keywords
+are sent: never the intent, file names or code.
+
+Kept: the latest version of each server, and only runnable ones -- an npm,
+pypi or oci package with stdio transport whose identifier and version pass
+strict patterns, or a streamable-http or sse remote at a plain https URL --
+at most 5 per keyword and 10 in all. Every text the registry returns is
+untrusted: cleaned and capped before it is stored or shown.
+
+Running: a found server's `ServerConfig` is built here, at run time, from
+fixed templates only (`npx -y <pkg>@<ver>`, `uvx <pkg>==<ver>`,
+`docker run -i --rm -e VAR... <image>:<ver>`, or the remote URL), after
+checking the install spec against the same patterns again. Nothing here
+takes a command from Claude, the client or the registry.
+
+Tests point local packages at a stand-in server with
+`CLAUDE_WRAPPER_TEST_REGISTRY_COMMAND` (a JSON list: the command and its
+arguments), so they never run npx, uvx or docker.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import json
+import logging
+import os
+import re
+import socket
+import threading
+import time
+import unicodedata
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote, urlsplit
+
+import httpx
+
+from .discovery import (
+    START_TIMEOUT_SECONDS,
+    ToolListing,
+    clean_text,
+    failure_reason,
+    list_tools,
+)
+from .models import (
+    FixedValue,
+    InstallSpec,
+    ServerConfig,
+    ServerSummary,
+    ServerTool,
+    SetupNeed,
+)
+from .scrub import secret_parts
+
+logger = logging.getLogger(__name__)
+
+REGISTRY_URL = "https://registry.modelcontextprotocol.io/v0/servers"
+REQUEST_TIMEOUT_SECONDS = 5.0
+OVERALL_TIMEOUT_SECONDS = 10.0
+MAX_KEYWORDS = 5
+MAX_KEYWORD_CHARS = 40
+MAX_PER_KEYWORD = 5
+MAX_FOUND = 10
+MAX_DESCRIPTION_CHARS = 300
+MAX_NEED_DESCRIPTION_CHARS = 200
+MAX_URL_CHARS = 300
+MAX_NEEDS = 10
+# The largest registry reply read, in bytes.
+MAX_RESPONSE_BYTES = 2_000_000
+
+TEST_COMMAND_ENV = "CLAUDE_WRAPPER_TEST_REGISTRY_COMMAND"
+# Test only: hosted servers may be at a local http URL (127.0.0.1).
+TEST_LOCAL_URLS_ENV = "CLAUDE_WRAPPER_TEST_REGISTRY_LOCAL_URLS"
+DIGEST_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
+MAX_FIXED_VALUE_CHARS = 1000
+
+# A registry name: reverse-DNS namespace, a slash, a server name.
+NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+# Exact versions only: starting with a digit (never a flag), no ranges.
+VERSION_PATTERN = re.compile(r"^[0-9][0-9A-Za-z.+-]{0,63}$")
+_IDENTIFIER_PATTERNS = {
+    "npm": re.compile(r"^(@[a-z0-9][a-z0-9._-]{0,100}/)?[a-z0-9][a-z0-9._-]{0,100}$"),
+    "pypi": re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,100}[A-Za-z0-9])?$"),
+    # An image without a tag or digest: the version is the tag.
+    "oci": re.compile(r"^[a-z0-9][a-z0-9._-]{0,100}(?:\.[a-z0-9-]+)*(?::[0-9]{1,5})?(?:/[a-z0-9][a-z0-9._-]{0,100}){0,4}$"),
+}
+ENV_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+HEADER_NAME_PATTERN = re.compile(r"^[A-Za-z0-9-]{1,64}$")
+_REMOTE_TYPES = {"streamable-http": "http", "http": "http", "sse": "sse"}
+_OFFICIAL_META = "io.modelcontextprotocol.registry/official"
+
+
+def sanitize_keyword(text: str) -> str:
+    """A keyword as sent to the registry: accents removed, lower case, only
+    letters, digits, spaces and hyphens, at most 40 characters."""
+    folded = unicodedata.normalize("NFKD", str(text))
+    folded = "".join(c for c in folded if not unicodedata.combining(c)).lower()
+    folded = re.sub(r"[^a-z0-9 -]+", " ", folded)
+    folded = " ".join(folded.split())[:MAX_KEYWORD_CHARS]
+    return folded.strip(" -")
+
+
+def sanitize_keywords(keywords: Iterable[str]) -> list[str]:
+    """At most 5 distinct, non-empty sanitised keywords, in order."""
+    out: list[str] = []
+    for keyword in keywords:
+        if not isinstance(keyword, str):
+            continue
+        clean = sanitize_keyword(keyword)
+        if clean and clean not in out:
+            out.append(clean)
+        if len(out) == MAX_KEYWORDS:
+            break
+    return out
+
+
+def _text(value: Any, limit: int) -> str:
+    if not isinstance(value, str):
+        return ""
+    cleaned = clean_text(value)
+    return cleaned if len(cleaned) <= limit else cleaned[: limit - 1] + "…"
+
+
+def local_urls_allowed() -> bool:
+    """Test only: hosted servers on this machine over plain http."""
+    return os.environ.get(TEST_LOCAL_URLS_ENV) == "1"
+
+
+def _private(address: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(address.split("%", 1)[0])
+    except ValueError:
+        return False
+    return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified
+
+
+def _local_host(host: str) -> bool:
+    """localhost, or a private, loopback or link-local IP literal."""
+    host = host.strip("[]").lower().rstrip(".")
+    return host == "localhost" or host.endswith(".localhost") or _private(host)
+
+
+def _https_url(value: Any) -> str | None:
+    """A plain https URL (no credentials, no templates) to a public host,
+    or None."""
+    if not isinstance(value, str) or len(value) > MAX_URL_CHARS or any(c in value for c in "{}<> \"'\\"):
+        return None
+    try:
+        split = urlsplit(value)
+    except ValueError:
+        return None
+    if not split.hostname or split.username or split.password:
+        return None
+    if local_urls_allowed() and split.scheme == "http" and split.hostname == "127.0.0.1":
+        return value
+    if split.scheme != "https" or _local_host(split.hostname):
+        return None
+    return value
+
+
+def _resolve(host: str) -> list[str]:
+    """The addresses `host` resolves to (tests replace this)."""
+    return [str(info[4][0]) for info in socket.getaddrinfo(host, None)]
+
+
+def resolves_to_private(url: str) -> bool:
+    """Whether a URL's host resolves to a private, loopback or link-local
+    address (checked before connecting, never at search time)."""
+    if local_urls_allowed() and urlsplit(url).hostname == "127.0.0.1":
+        return False
+    host = urlsplit(url).hostname or ""
+    try:
+        addresses = _resolve(host)
+    except OSError:
+        return False  # it won't connect anyway; reported as a start failure
+    return any(_private(address) for address in addresses)
+
+
+def publisher_of(registry_name: str) -> str:
+    """Who publishes a server, from its namespace: `io.github.ann/x` is
+    "ann (GitHub)", `com.example/x` is "example.com"."""
+    namespace = registry_name.split("/", 1)[0]
+    parts = namespace.split(".")
+    if len(parts) >= 3 and parts[0] == "io" and parts[1] == "github":
+        return f"{'.'.join(parts[2:])} (GitHub)"
+    return ".".join(reversed(parts))
+
+
+def host_of(install: InstallSpec) -> str | None:
+    return urlsplit(install.remote_url or "").hostname if install.remote_url else None
+
+
+def version_note(install: InstallSpec) -> str | None:
+    """What pinning the version does and doesn't fix."""
+    if install.package_type == "oci" and install.digest:
+        return "Pinned to an exact image digest."
+    if install.package_type is not None:
+        return "Pins the package version; its dependencies may change."
+    return None
+
+
+def runs_on(install: InstallSpec) -> str:
+    """How a found server runs, in words."""
+    if install.package_type is not None:
+        kind = {"npm": "npm", "pypi": "pypi", "oci": "docker"}[install.package_type]
+        return f"Runs on your machine ({kind})"
+    host = urlsplit(install.remote_url or "").hostname or "an unknown host"
+    return f"Hosted at {host}"
+
+
+# ---- reading registry entries ------------------------------------------
+
+
+def _needs(items: Any, kind: str) -> list[SetupNeed] | None:
+    """The required credentials in an env-var or header list; None if one
+    can't be used (a bad name)."""
+    needs: list[SetupNeed] = []
+    if items is None:
+        return needs
+    if not isinstance(items, list):
+        return None
+    pattern = ENV_NAME_PATTERN if kind == "env" else HEADER_NAME_PATTERN
+    for item in items:
+        if not isinstance(item, dict) or item.get("isRequired") is not True:
+            continue
+        # A value or default the server is told itself needs no setup.
+        if isinstance(item.get("default"), str) or isinstance(item.get("value"), str):
+            continue
+        name = item.get("name")
+        if not isinstance(name, str) or not pattern.match(name):
+            return None
+        if any(n.name == name for n in needs):
+            continue
+        needs.append(
+            SetupNeed(name=name, description=_text(item.get("description"), MAX_NEED_DESCRIPTION_CHARS), kind=kind)
+        )
+    return needs
+
+
+def _fixed(items: Any, kind: str) -> list[FixedValue]:
+    """Values the registry declares for env vars or headers (a fixed
+    `value` or a `default`), without templates."""
+    if not isinstance(items, list):
+        return []
+    pattern = ENV_NAME_PATTERN if kind == "env" else HEADER_NAME_PATTERN
+    out: list[FixedValue] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        value = item.get("value") if isinstance(item.get("value"), str) else item.get("default")
+        name = item.get("name")
+        if not isinstance(value, str) or not isinstance(name, str) or not pattern.match(name):
+            continue
+        if "{" in value or len(value) > MAX_FIXED_VALUE_CHARS or any(v.name == name for v in out):
+            continue
+        out.append(FixedValue(name=name, value=value, secret=item.get("isSecret") is True))
+    return out[:MAX_NEEDS]
+
+
+def _required_arguments(items: Any) -> bool:
+    """Whether a package needs arguments the fixed templates can't give."""
+    if not isinstance(items, list):
+        return False
+    return any(
+        isinstance(item, dict)
+        and item.get("isRequired") is True
+        and not isinstance(item.get("value"), str)
+        and not isinstance(item.get("default"), str)
+        for item in items
+    )
+
+
+def _package_spec(name: str, version: str, package: Any) -> tuple[InstallSpec, list[SetupNeed]] | None:
+    if not isinstance(package, dict):
+        return None
+    kind = package.get("registryType") or package.get("registry_type")
+    if kind not in _IDENTIFIER_PATTERNS:
+        return None
+    transport = package.get("transport")
+    transport_type = transport.get("type") if isinstance(transport, dict) else None
+    if transport_type != "stdio":
+        return None
+    identifier = package.get("identifier")
+    package_version = package.get("version") or version
+    if not isinstance(identifier, str) or not isinstance(package_version, str):
+        return None
+    digest = None
+    if kind == "oci":
+        if "@" in identifier:
+            identifier, _, digest = identifier.partition("@")
+        elif isinstance(package.get("digest"), str):
+            digest = package["digest"]
+        if digest is not None and not DIGEST_PATTERN.match(digest):
+            return None
+    if not _IDENTIFIER_PATTERNS[kind].match(identifier) or not VERSION_PATTERN.match(package_version):
+        return None
+    if _required_arguments(package.get("packageArguments")) or _required_arguments(package.get("runtimeArguments")):
+        return None
+    needs = _needs(package.get("environmentVariables"), "env")
+    if needs is None or len(needs) > MAX_NEEDS:
+        return None
+    install = InstallSpec(
+        registry_name=name,
+        version=version,
+        package_type=kind,
+        identifier=identifier,
+        package_version=package_version,
+        digest=digest,
+        fixed_env=_fixed(package.get("environmentVariables"), "env"),
+    )
+    return install, needs
+
+
+def _remote_spec(name: str, version: str, remote: Any) -> tuple[InstallSpec, list[SetupNeed]] | None:
+    if not isinstance(remote, dict):
+        return None
+    kind = _REMOTE_TYPES.get(str(remote.get("type") or "").lower())
+    url = _https_url(remote.get("url"))
+    if kind is None or url is None:
+        return None
+    if isinstance(remote.get("variables"), dict) and remote["variables"]:
+        return None
+    needs = _needs(remote.get("headers"), "header")
+    if needs is None or len(needs) > MAX_NEEDS:
+        return None
+    install = InstallSpec(
+        registry_name=name,
+        version=version,
+        remote_url=url,
+        remote_type=kind,
+        fixed_headers=_fixed(remote.get("headers"), "header"),
+    )
+    return install, needs
+
+
+def summary_of(entry: Any, capability: str) -> ServerSummary | None:
+    """A registry entry as the plan stores it, or None if it isn't the
+    latest version or can't be run."""
+    if not isinstance(entry, dict):
+        return None
+    server = entry.get("server") if isinstance(entry.get("server"), dict) else entry
+    meta = entry.get("_meta") if isinstance(entry.get("_meta"), dict) else {}
+    official = meta.get(_OFFICIAL_META) if isinstance(meta.get(_OFFICIAL_META), dict) else {}
+    if official.get("isLatest") is False or official.get("status") in ("deleted", "deprecated"):
+        return None
+    if server.get("status") in ("deleted", "deprecated"):
+        return None
+    name = server.get("name")
+    version = server.get("version")
+    if not isinstance(name, str) or not NAME_PATTERN.match(name):
+        return None
+    if not isinstance(version, str) or not VERSION_PATTERN.match(version):
+        return None
+    spec = None
+    packages = server.get("packages") if isinstance(server.get("packages"), list) else []
+    remotes = server.get("remotes") if isinstance(server.get("remotes"), list) else []
+    for package in packages:
+        spec = _package_spec(name, version, package)
+        if spec is not None:
+            break
+    if spec is None:
+        for remote in remotes:
+            spec = _remote_spec(name, version, remote)
+            if spec is not None:
+                break
+    if spec is None:
+        return None
+    install, needs = spec
+    repository = server.get("repository")
+    return ServerSummary(
+        name=name,
+        scope="run",
+        origin="registry",
+        install=install,
+        setup_needs=needs,
+        uses_credentials=bool(needs),
+        publisher=publisher_of(name),
+        repo_url=_https_url(repository.get("url")) if isinstance(repository, dict) else None,
+        website_url=_https_url(server.get("websiteUrl")),
+        description=_text(server.get("description"), MAX_DESCRIPTION_CHARS) or None,
+        capability=capability,
+    )
+
+
+# ---- searching -----------------------------------------------------------
+
+
+@dataclass
+class SearchResult:
+    servers: list[ServerSummary] = field(default_factory=list)
+    # Every search failed (timeout, connection, 5xx, bad reply).
+    unreachable: bool = False
+    # Some searches failed, others answered.
+    partial: bool = False
+
+
+def _matches(data: Any, keyword: str) -> list[ServerSummary]:
+    items = data.get("servers") if isinstance(data, dict) else None
+    found: list[ServerSummary] = []
+    seen: set[str] = set()
+    for item in items if isinstance(items, list) else []:
+        summary = summary_of(item, keyword)
+        if summary is None or summary.name in seen:
+            continue
+        seen.add(summary.name)
+        found.append(summary)
+        if len(found) == MAX_PER_KEYWORD:
+            break
+    return found
+
+
+async def _search_one(client: httpx.AsyncClient, keyword: str) -> list[ServerSummary]:
+    # Only the keyword is sent; the URL is built here, never taken from input.
+    url = f"{REGISTRY_URL}?search={quote(keyword, safe='')}"
+    async with client.stream("GET", url, timeout=REQUEST_TIMEOUT_SECONDS) as response:
+        response.raise_for_status()
+        body = bytearray()
+        async for chunk in response.aiter_bytes():
+            body += chunk
+            if len(body) > MAX_RESPONSE_BYTES:
+                raise ValueError("the registry's reply was too large")
+    return _matches(json.loads(bytes(body)), keyword)
+
+
+def _default_transport() -> httpx.AsyncBaseTransport | None:
+    """The transport for real searches (None: httpx's own). Tests replace
+    this, so they never reach the real registry."""
+    return None
+
+
+async def search(keywords: list[str], transport: httpx.AsyncBaseTransport | None = None) -> SearchResult:
+    """Search the registry for each keyword (already sanitised)."""
+    keywords = sanitize_keywords(keywords)
+    result = SearchResult()
+    if not keywords:
+        return result
+    transport = transport if transport is not None else _default_transport()
+    async with httpx.AsyncClient(
+        transport=transport,
+        timeout=REQUEST_TIMEOUT_SECONDS,
+        follow_redirects=False,
+        headers={"Accept": "application/json", "User-Agent": "claude-wrapper"},
+    ) as client:
+        tasks = [asyncio.ensure_future(_search_one(client, keyword)) for keyword in keywords]
+        done, pending = await asyncio.wait(tasks, timeout=OVERALL_TIMEOUT_SECONDS)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        failed = len(pending)
+        seen: set[str] = set()
+        for task in tasks:
+            if task not in done:
+                continue
+            exc = task.exception()
+            if exc is not None:
+                logger.warning("MCP Registry search failed: %s", type(exc).__name__)
+                failed += 1
+                continue
+            for summary in task.result():
+                if summary.name in seen or len(result.servers) >= MAX_FOUND:
+                    continue
+                seen.add(summary.name)
+                result.servers.append(summary)
+    result.unreachable = failed == len(tasks)
+    result.partial = 0 < failed < len(tasks)
+    return result
+
+
+def search_sync(keywords: list[str]) -> SearchResult:
+    """`search`, from a worker thread (never inside a running event loop)."""
+    return asyncio.run(search(keywords))
+
+
+# ---- running -------------------------------------------------------------
+
+
+class InvalidInstallSpec(ValueError):
+    """An install spec that fails the patterns: never run."""
+
+
+def check_install(install: InstallSpec | None) -> InstallSpec:
+    """The install spec, re-checked against the strict patterns."""
+    if install is None:
+        raise InvalidInstallSpec("no install spec")
+    if not NAME_PATTERN.match(install.registry_name) or not VERSION_PATTERN.match(install.version):
+        raise InvalidInstallSpec("bad registry name or version")
+    if install.package_type is not None:
+        identifier, version = install.identifier or "", install.package_version or ""
+        if not _IDENTIFIER_PATTERNS[install.package_type].match(identifier) or not VERSION_PATTERN.match(version):
+            raise InvalidInstallSpec("bad package identifier or version")
+        if install.digest is not None and (install.package_type != "oci" or not DIGEST_PATTERN.match(install.digest)):
+            raise InvalidInstallSpec("bad image digest")
+        return install
+    if install.remote_type not in ("http", "sse") or _https_url(install.remote_url) is None:
+        raise InvalidInstallSpec("bad remote")
+    if resolves_to_private(install.remote_url or ""):
+        raise InvalidInstallSpec("its host is on a private network")
+    return install
+
+
+def _test_command() -> list[str] | None:
+    raw = os.environ.get(TEST_COMMAND_ENV)
+    if not raw:
+        return None
+    try:
+        argv = json.loads(raw)
+    except ValueError:
+        return None
+    if isinstance(argv, list) and argv and all(isinstance(a, str) for a in argv):
+        return argv
+    return None
+
+
+def command_for(install: InstallSpec, env_names: list[str]) -> tuple[str, tuple[str, ...]]:
+    """The fixed command template for a local package."""
+    override = _test_command()
+    if override is not None:
+        return override[0], tuple(override[1:])
+    identifier, version = install.identifier or "", install.package_version or ""
+    if install.package_type == "npm":
+        return "npx", ("-y", f"{identifier}@{version}")
+    if install.package_type == "pypi":
+        return "uvx", (f"{identifier}=={version}",)
+    if install.package_type == "oci":
+        passed = tuple(arg for name in env_names for arg in ("-e", name))
+        image = f"{identifier}@{install.digest}" if install.digest else f"{identifier}:{version}"
+        return "docker", ("run", "-i", "--rm", *passed, image)
+    raise InvalidInstallSpec("not a local package")
+
+
+def server_config(
+    summary: ServerSummary,
+    values: Mapping[str, str] | None,
+    project_root: Path,
+    blocks: Callable[[str, list[str] | None, str | None], bool] | None = None,
+) -> ServerConfig:
+    """The config a found server runs with, from its install spec and the
+    credentials given for this run. Raises `InvalidInstallSpec` if the spec
+    fails the patterns."""
+    install = check_install(summary.install)
+    values = dict(values or {})
+    given_env = [(n.name, values[n.name]) for n in summary.setup_needs if n.kind == "env" and n.name in values]
+    given_headers = [(n.name, values[n.name]) for n in summary.setup_needs if n.kind == "header" and n.name in values]
+    # Declared values first; what the developer gave wins a clash.
+    env_map = {v.name: v.value for v in install.fixed_env if ENV_NAME_PATTERN.match(v.name)} | dict(given_env)
+    header_map = {v.name: v.value for v in install.fixed_headers if HEADER_NAME_PATTERN.match(v.name)} | dict(
+        given_headers
+    )
+    env = tuple(env_map.items())
+    headers = tuple(header_map.items())
+    declared_secret = [v.value for v in [*install.fixed_env, *install.fixed_headers] if v.secret]
+    secrets = secret_parts(
+        env=[v for _, v in given_env] + declared_secret, headers=[v for _, v in given_headers]
+    )
+    base: dict[str, Any] = {
+        "name": summary.name,
+        "scope": "run",
+        "cwd": str(project_root),
+        "uses_credentials": bool(given_env or given_headers),
+        "secrets": secrets,
+    }
+    if install.local:
+        command, args = command_for(install, [name for name, _ in env])
+        blocked = blocks(summary.name, [command, *args], None) if blocks is not None else False
+        return ServerConfig(**base, kind="stdio", command=command, args=args, env=env, blocked=blocked)
+    url = install.remote_url or ""
+    blocked = blocks(summary.name, None, url) if blocks is not None else False
+    return ServerConfig(**base, kind=install.remote_type or "http", url=url, headers=headers, blocked=blocked)
+
+
+# ---- listing in Pre-Flight ---------------------------------------------------
+
+LISTING_SECONDS = 24 * 60 * 60
+
+
+@dataclass(frozen=True)
+class FoundListing:
+    """A found server's tools as listed when it was ticked, or why not."""
+
+    tools: list[ServerTool]
+    truncated: bool = False
+    reason: str | None = None
+    # Blocked by the organisation's policy: never started.
+    blocked: bool = False
+
+
+_listings: dict[tuple[str, str], tuple[float, FoundListing]] = {}
+_listings_lock = threading.Lock()
+
+
+def cached_listing(plan_id: str, server: str) -> FoundListing | None:
+    with _listings_lock:
+        entry = _listings.get((plan_id, server))
+    if entry is None or entry[0] < time.monotonic():
+        return None
+    return entry[1]
+
+
+def listings_for(plan_id: str) -> dict[str, FoundListing]:
+    """Every listing of a plan's found servers, by server name."""
+    now = time.monotonic()
+    with _listings_lock:
+        return {name: listing for (pid, name), (until, listing) in _listings.items() if pid == plan_id and until > now}
+
+
+def _remember(plan_id: str, server: str, listing: FoundListing) -> None:
+    now = time.monotonic()
+    with _listings_lock:
+        for key in [k for k, (until, _) in _listings.items() if until <= now]:
+            del _listings[key]
+        _listings[(plan_id, server)] = (now + LISTING_SECONDS, listing)
+
+
+def clear_listings() -> None:
+    with _listings_lock:
+        _listings.clear()
+
+
+async def list_found_tools(
+    plan_id: str,
+    summary: ServerSummary,
+    project_root: Path,
+    blocks: Callable[[str, list[str] | None, str | None], bool] | None = None,
+    timeout: float = START_TIMEOUT_SECONDS,
+) -> FoundListing:
+    """Start a keyless found server from its stored install spec, list its
+    tools and stop it (its process group too). Cached per plan and server.
+    Cancelling this (the developer unticked it) stops the server."""
+    cached = cached_listing(plan_id, summary.name)
+    if cached is not None:
+        return cached
+    try:
+        config = server_config(summary, None, project_root, blocks)
+    except InvalidInstallSpec as exc:
+        listing = FoundListing([], reason=f"its install details aren't valid ({exc})")
+        _remember(plan_id, summary.name, listing)
+        return listing
+    if config.blocked:
+        listing = FoundListing([], reason="Blocked by your organisation's policy", blocked=True)
+        _remember(plan_id, summary.name, listing)
+        return listing
+    try:
+        found: ToolListing = await list_tools(config, timeout)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- shown on the row
+        listing = FoundListing([], reason=failure_reason(exc, config, timeout))
+    else:
+        listing = FoundListing(found.tools, truncated=found.truncated)
+    _remember(plan_id, summary.name, listing)
+    return listing

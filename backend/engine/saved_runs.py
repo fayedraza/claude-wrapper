@@ -107,7 +107,7 @@ class SavedToolCall(_Strict):
 class SavedUnavailableServer(_Strict):
     server: Annotated[str, Field(max_length=500)]
     scope: Annotated[str, Field(max_length=50)]
-    reason_kind: Literal["failed_to_start", "not_configured", "moved_scope", "stopped"]
+    reason_kind: Literal["failed_to_start", "not_configured", "moved_scope", "stopped", "skipped"]
 
 
 class SavedAgent(_Strict):

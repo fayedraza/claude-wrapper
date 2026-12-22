@@ -762,6 +762,8 @@ class AgentSession:
     notes: dict[int, str] = field(default_factory=dict)
     # The servers that weren't available when the task was first sent.
     first_unavailable: frozenset[tuple[str, str]] = frozenset()
+    # Story 4.3a: the run, whose credentials its found servers start with.
+    run_id: str | None = None
 
 
 def _about_thinking(exc: anthropic.BadRequestError) -> bool:
@@ -992,7 +994,7 @@ class _Call:
                 box: ToolBox | None = None
                 if servers:
                     box = await stack.enter_async_context(
-                        ToolBox(self.project_root, servers, self.session.activity)
+                        ToolBox(self.project_root, servers, self.session.activity, self.session.run_id)
                     )
                 self._prepare(box)
                 while True:
