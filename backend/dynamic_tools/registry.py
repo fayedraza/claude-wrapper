@@ -537,6 +537,49 @@ def command_for(install: InstallSpec, env_names: list[str]) -> tuple[str, tuple[
     raise InvalidInstallSpec("not a local package")
 
 
+@dataclass(frozen=True)
+class _Built:
+    """A found server as the fixed templates build it: the one source of
+    both its runtime `ServerConfig` and its saved config entry."""
+
+    install: InstallSpec
+    kind: str
+    command: str = ""
+    args: tuple[str, ...] = ()
+    env: tuple[tuple[str, str], ...] = ()
+    url: str = ""
+    headers: tuple[tuple[str, str], ...] = ()
+    given_env: tuple[str, ...] = ()
+    given_headers: tuple[str, ...] = ()
+
+
+def _build(
+    summary: ServerSummary,
+    values: Mapping[str, str] | None,
+    fixed: Callable[[FixedValue], str] | None = None,
+) -> _Built:
+    """Apply the fixed templates. `values` are the credentials (name ->
+    value, or a `${VAR}` reference for a saved entry); `fixed` may replace
+    a declared value (e.g. a declared-secret one by a reference)."""
+    install = check_install(summary.install)
+    values = dict(values or {})
+    given_env = [(n.name, values[n.name]) for n in summary.setup_needs if n.kind == "env" and n.name in values]
+    given_headers = [(n.name, values[n.name]) for n in summary.setup_needs if n.kind == "header" and n.name in values]
+    value_of = fixed or (lambda v: v.value)
+    # Declared values first; what the developer gave wins a clash.
+    env_map = {v.name: value_of(v) for v in install.fixed_env if ENV_NAME_PATTERN.match(v.name)} | dict(given_env)
+    header_map = {v.name: value_of(v) for v in install.fixed_headers if HEADER_NAME_PATTERN.match(v.name)} | dict(
+        given_headers
+    )
+    env = tuple(env_map.items())
+    headers = tuple(header_map.items())
+    given = {"given_env": tuple(v for _, v in given_env), "given_headers": tuple(v for _, v in given_headers)}
+    if install.local:
+        command, args = command_for(install, [name for name, _ in env])
+        return _Built(install, "stdio", command=command, args=args, env=env, **given)
+    return _Built(install, install.remote_type or "http", url=install.remote_url or "", headers=headers, **given)
+
+
 def server_config(
     summary: ServerSummary,
     values: Mapping[str, str] | None,
@@ -546,35 +589,45 @@ def server_config(
     """The config a found server runs with, from its install spec and the
     credentials given for this run. Raises `InvalidInstallSpec` if the spec
     fails the patterns."""
-    install = check_install(summary.install)
-    values = dict(values or {})
-    given_env = [(n.name, values[n.name]) for n in summary.setup_needs if n.kind == "env" and n.name in values]
-    given_headers = [(n.name, values[n.name]) for n in summary.setup_needs if n.kind == "header" and n.name in values]
-    # Declared values first; what the developer gave wins a clash.
-    env_map = {v.name: v.value for v in install.fixed_env if ENV_NAME_PATTERN.match(v.name)} | dict(given_env)
-    header_map = {v.name: v.value for v in install.fixed_headers if HEADER_NAME_PATTERN.match(v.name)} | dict(
-        given_headers
-    )
-    env = tuple(env_map.items())
-    headers = tuple(header_map.items())
+    built = _build(summary, values)
+    install = built.install
     declared_secret = [v.value for v in [*install.fixed_env, *install.fixed_headers] if v.secret]
-    secrets = secret_parts(
-        env=[v for _, v in given_env] + declared_secret, headers=[v for _, v in given_headers]
-    )
+    secrets = secret_parts(env=[*built.given_env, *declared_secret], headers=list(built.given_headers))
     base: dict[str, Any] = {
         "name": summary.name,
         "scope": "run",
         "cwd": str(project_root),
-        "uses_credentials": bool(given_env or given_headers),
+        "uses_credentials": bool(built.given_env or built.given_headers),
         "secrets": secrets,
     }
-    if install.local:
-        command, args = command_for(install, [name for name, _ in env])
-        blocked = blocks(summary.name, [command, *args], None) if blocks is not None else False
-        return ServerConfig(**base, kind="stdio", command=command, args=args, env=env, blocked=blocked)
-    url = install.remote_url or ""
-    blocked = blocks(summary.name, None, url) if blocks is not None else False
-    return ServerConfig(**base, kind=install.remote_type or "http", url=url, headers=headers, blocked=blocked)
+    if built.kind == "stdio":
+        blocked = blocks(summary.name, [built.command, *built.args], None) if blocks is not None else False
+        return ServerConfig(
+            **base, kind="stdio", command=built.command, args=built.args, env=built.env, blocked=blocked
+        )
+    blocked = blocks(summary.name, None, built.url) if blocks is not None else False
+    return ServerConfig(**base, kind=built.kind, url=built.url, headers=built.headers, blocked=blocked)
+
+
+def config_entry(
+    summary: ServerSummary,
+    values: Mapping[str, str] | None,
+    fixed: Callable[[FixedValue], str] | None = None,
+) -> dict[str, Any]:
+    """A found server's Claude Code config entry (Story 4.3b), built by the
+    same templates it runs with: stdio `type`/`command`/`args`/`env`, or
+    remote `type`/`url`/`headers`. Empty `env`/`headers` are left out.
+    Raises `InvalidInstallSpec` if the spec fails the patterns."""
+    built = _build(summary, values, fixed)
+    if built.kind == "stdio":
+        entry: dict[str, Any] = {"type": "stdio", "command": built.command, "args": list(built.args)}
+        if built.env:
+            entry["env"] = dict(built.env)
+        return entry
+    entry = {"type": built.kind, "url": built.url}
+    if built.headers:
+        entry["headers"] = dict(built.headers)
+    return entry
 
 
 # ---- listing in Pre-Flight ---------------------------------------------------

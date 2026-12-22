@@ -246,11 +246,17 @@ def _no_real_mcp_registry(monkeypatch) -> None:
     monkeypatch.delenv(registry.TEST_COMMAND_ENV, raising=False)
     monkeypatch.delenv(registry.TEST_LOCAL_URLS_ENV, raising=False)
     registry.clear_listings()
+    # Story 4.3b: never the real Claude Code CLI; tests that use one give
+    # a fake on a temporary PATH.
+    from dynamic_tools import keep
+
+    monkeypatch.setattr(keep, "find_claude", lambda: None)
     yield
     registry.clear_listings()
+    # Story 4.3b: held credentials (and their timers) and started marks.
+    credentials.clear_all()
     with credentials._lock:
-        credentials._runs.clear()
-        credentials._active.clear()
+        credentials._started.clear()
 
 
 @pytest.fixture(autouse=True)

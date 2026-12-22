@@ -22,8 +22,9 @@ Setup (Story 4.3a): an agent waiting on a found server's credentials is
 `waiting_input` with a `setup`. Giving them saves `executing` only if it is
 still waiting on that server, keeps the values in this process's memory
 only (`dynamic_tools.credentials`), then wakes it; "continue without"
-does the same, marking the server skipped for the run. Credentials are
-cleared when the run ends or is stopped.
+does the same, marking the server skipped for the run. When the run ends or
+is stopped its credentials can't be used again; they are held for its Keep
+offer only, then cleared (Story 4.3b).
 """
 
 from __future__ import annotations
@@ -184,10 +185,11 @@ def register(run_id: str, control: RunControl) -> None:
 
 
 def unregister(run_id: str) -> None:
-    """The run ended: its credentials go too (Story 4.3a)."""
+    """The run ended: its credentials can't be used any more (Story 4.3a)
+    and are held for its Keep offer only, then cleared (Story 4.3b)."""
     with _controls_lock:
         _controls.pop(run_id, None)
-    credentials.clear(run_id)
+    credentials.end_run(run_id)
 
 
 def _control(run_id: str) -> RunControl | None:
@@ -472,10 +474,13 @@ def _not_waiting() -> None:
 
 def stop_run(client: redis.Redis, run_id: str) -> RunView:
     """Stop every agent that hasn't finished. The run's credentials for
-    found servers are forgotten (Story 4.3a)."""
+    found servers can't be used any more (Story 4.3a); they are held for
+    its Keep offer only (Story 4.3b)."""
     mirror = Mirror(client)
     run = mirror.read_run(run_id)
     try:
         return _stop(mirror, run, {a.agent_id: STOPPED_MESSAGE for a in run.agents})
     finally:
-        credentials.clear(run_id)
+        # Its agents may still be stopping: every value given stays
+        # registered with scrubbing until the run's thread ends.
+        credentials.end_run(run_id, final=False)

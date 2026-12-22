@@ -276,14 +276,18 @@ def test_setup_requests_that_dont_fit_change_nothing(fake_redis, fake_agent_clie
     wait_until(lambda: view(fake_redis, run_id).status == "completed", 15)
 
 
-def test_stopping_the_run_forgets_its_keys(fake_redis, fake_agent_client, project_root, stand_in) -> None:
+def test_stopping_the_run_ends_its_keys_for_use_and_holds_them_for_keep(
+    fake_redis, fake_agent_client, project_root, stand_in
+) -> None:
     run_id = launch(fake_redis, fake_agent_client, project_root, blueprint([found_agent()]))
     wait_until(lambda: waiting_setup(fake_redis, run_id), 15)
     credentials.give(run_id, ("other", "run"), {"K": "v"})
 
     stop_run(fake_redis, run_id)
 
+    # Never used again by the run; held only for its Keep offer (Story 4.3b).
     assert credentials.get(run_id, ("other", "run")) is None
+    assert credentials.held(run_id, ("other", "run")) == {"K": "v"}
     wait_until(lambda: view(fake_redis, run_id).status == "cancelled", 15)
 
 

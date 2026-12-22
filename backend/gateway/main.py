@@ -88,6 +88,8 @@ from brain.settings_router.models import (
 )
 from brain.settings_router.router import SettingsPathError, classify_request
 from brain.settings_router.summary import get_current_configuration
+from dynamic_tools import credentials as mcp_credentials
+from dynamic_tools import keep as mcp_keep
 from dynamic_tools import processes as mcp_processes
 from dynamic_tools import registry as mcp_registry
 from dynamic_tools.config import current_policy
@@ -207,6 +209,8 @@ async def lifespan(app_: FastAPI) -> AsyncIterator[None]:
             git_ops.TEST_FILE_URLS_ENV,
         )
     yield
+    # Story 4.3b: credentials held for Keep offers go with the backend.
+    mcp_credentials.clear_all()
     close_checkpointer()
 
 
@@ -581,6 +585,15 @@ async def handle_setup_values(request: Request, exc: SetupValuesError) -> JSONRe
     return JSONResponse(
         status_code=422,
         content=ErrorEnvelope(error_code="runs.invalid_setup", message=str(exc)).model_dump(),
+    )
+
+
+@app.exception_handler(mcp_keep.KeepError)
+async def handle_keep_error(request: Request, exc: mcp_keep.KeepError) -> JSONResponse:
+    # Story 4.3b: never echoes a value.
+    return JSONResponse(
+        status_code=exc.status,
+        content=ErrorEnvelope(error_code=exc.code, message=str(exc)).model_dump(),
     )
 
 
@@ -1132,6 +1145,116 @@ async def setup_run_agent(
         body = None
     server, scope, values = _setup_payload(body)
     return await anyio.to_thread.run_sync(lambda: give_setup(redis_client, run_id, agent_id, server, scope, values))
+
+
+# ---- Story 4.3b: keep a found server --------------------------------------
+
+KEEP_BODY_MESSAGE = "Send where to keep it, the preview's hash, and any values asked for."
+
+
+async def _read_small_json(request: Request, message: str) -> object:
+    """A small JSON body, read here so a rejected one is never echoed."""
+    declared = request.headers.get("content-length")
+    if declared is not None and (not declared.isdigit() or int(declared) > MAX_SETUP_BODY_BYTES):
+        raise mcp_keep.KeepValuesError(message)
+    raw = bytearray()
+    async for chunk in request.stream():
+        raw += chunk
+        if len(raw) > MAX_SETUP_BODY_BYTES:
+            raise mcp_keep.KeepValuesError(message)
+    try:
+        return json.loads(bytes(raw) or b"null")
+    except ValueError:
+        return None
+
+
+class _KeepBody:
+    """A keep request's fields, checked here, not by FastAPI, so a rejected
+    request never echoes a value."""
+
+    def __init__(self, body: object, *, needs_hash: bool) -> None:
+        if not isinstance(body, dict):
+            raise mcp_keep.KeepValuesError(KEEP_BODY_MESSAGE)
+        place, scope, name = body.get("place"), body.get("scope", "run"), body.get("name")
+        expected, values = body.get("expected_hash"), body.get("values")
+        if place not in mcp_keep.PLACES or not isinstance(scope, str) or len(scope) > 20:
+            raise mcp_keep.KeepValuesError(KEEP_BODY_MESSAGE)
+        if name is not None and (not isinstance(name, str) or len(name) > 200):
+            raise mcp_keep.KeepValuesError(KEEP_BODY_MESSAGE)
+        if needs_hash and (not isinstance(expected, str) or len(expected) > 200):
+            raise mcp_keep.KeepValuesError(KEEP_BODY_MESSAGE)
+        if values is not None:
+            if not needs_hash or not isinstance(values, dict) or len(values) > 20:
+                raise mcp_keep.KeepValuesError(KEEP_BODY_MESSAGE)
+            for key, value in values.items():
+                if not isinstance(value, str) or len(key) > 200 or len(value) > MAX_SETUP_VALUE_CHARS:
+                    raise mcp_keep.KeepValuesError(KEEP_BODY_MESSAGE)
+        self.place: mcp_keep.Place = place
+        self.scope: str = scope
+        self.name: str | None = name
+        self.expected: str = expected if isinstance(expected, str) else ""
+        self.values: dict[str, str] | None = dict(values) if isinstance(values, dict) else None
+
+
+def _keep_run(redis_client: redis.Redis, run_id: str) -> tuple[RunView, Path]:
+    return get_run(redis_client, run_id), run_project(redis_client, run_id)
+
+
+@app.get("/api/runs/{run_id}/keep-offers", response_model=mcp_keep.KeepOffers)
+def read_keep_offers(
+    run_id: str = Depends(open_run), redis_client: redis.Redis = Depends(get_redis)
+) -> mcp_keep.KeepOffers:
+    """Story 4.3b: once the run has finished, the found servers it used
+    that can be kept in the developer's Claude Code config."""
+    run, project_root = _keep_run(redis_client, run_id)
+    return mcp_keep.offers(redis_client, run, project_root)
+
+
+@app.post("/api/runs/{run_id}/keep-offers/{server:path}/preview", response_model=mcp_keep.KeepPreview)
+async def preview_keep(
+    server: str, request: Request, run_id: str = Depends(open_run), redis_client: redis.Redis = Depends(get_redis)
+) -> mcp_keep.KeepPreview:
+    """Story 4.3b: exactly what keeping would write (`{place, scope?,
+    name?}`), masked. Writes nothing."""
+    body = _KeepBody(await _read_small_json(request, KEEP_BODY_MESSAGE), needs_hash=False)
+
+    def work() -> mcp_keep.KeepPreview:
+        run, project_root = _keep_run(redis_client, run_id)
+        return mcp_keep.preview(redis_client, run, project_root, server, body.place, body.scope, body.name)
+
+    return await anyio.to_thread.run_sync(work)
+
+
+@app.post("/api/runs/{run_id}/keep-offers/{server:path}/keep", response_model=mcp_keep.KeepOffer)
+async def keep_server(
+    server: str, request: Request, run_id: str = Depends(open_run), redis_client: redis.Redis = Depends(get_redis)
+) -> mcp_keep.KeepOffer:
+    """Story 4.3b: write the server to `.mcp.json` (project) or
+    `~/.claude.json` (local), `{place, expected_hash, scope?, name?,
+    values?}`. Values are never echoed, logged or stored anywhere else.
+    409 when the config changed since the preview or can't be read."""
+    body = _KeepBody(await _read_small_json(request, KEEP_BODY_MESSAGE), needs_hash=True)
+
+    def work() -> mcp_keep.KeepOffer:
+        run, project_root = _keep_run(redis_client, run_id)
+        return mcp_keep.keep(
+            redis_client, run, project_root, server, body.place, body.values, body.expected, body.scope, body.name
+        )
+
+    return await anyio.to_thread.run_sync(work)
+
+
+@app.post("/api/runs/{run_id}/keep-offers/{server:path}/dismiss", response_model=mcp_keep.KeepOffers)
+def dismiss_keep(
+    server: str,
+    scope: str = Query(default="run", max_length=20),
+    run_id: str = Depends(open_run),
+    redis_client: redis.Redis = Depends(get_redis),
+) -> mcp_keep.KeepOffers:
+    """Story 4.3b: "Not now" -- the offer is gone for this run, and the
+    credentials held for it are cleared. 409 unless the offer is open."""
+    run, project_root = _keep_run(redis_client, run_id)
+    return mcp_keep.dismiss(redis_client, run, project_root, server, scope)
 
 
 @app.post("/api/runs/{run_id}/agents/{agent_id}/stop-waiting", response_model=RunView)

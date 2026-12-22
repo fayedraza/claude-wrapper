@@ -18,6 +18,8 @@ import {
   type ToolCallRecord,
 } from "@/lib/runs-api";
 import AgentGraphPanel from "./AgentGraphPanel";
+import { KeepOfferLine, useKeepOffers } from "./KeepOffers";
+import KeepServerDialog from "./KeepServerDialog";
 import ResumePanel from "./ResumePanel";
 import SavePanel from "./SavePanel";
 import TaskTypeLabel from "./TaskTypeLabel";
@@ -208,7 +210,14 @@ function AgentToolLine({ agent, clockOffset }: { agent: RunAgentView; clockOffse
   );
 }
 
-function RunAgentRow({ runId, agent, runEnd, onViewGraph, onOpenDrawer, clockOffset = 0 }: RunAgentRowProps) {
+function RunAgentRow({
+  runId,
+  agent,
+  runEnd,
+  onViewGraph,
+  onOpenDrawer,
+  clockOffset = 0,
+}: RunAgentRowProps) {
   const [resultOpen, setResultOpen] = useState(false);
   // Always open on the canvas, which is where its details are shown.
   const [detailsOpen, setDetailsOpen] = useState(!onViewGraph);
@@ -547,6 +556,26 @@ export default function RunStatusList({
   }, []);
 
   const finished = run !== null && isRunFinished(run);
+  // Story 4.3b: keep a found server the run used.
+  // Asked once the run's own status is terminal, and only for runs that
+  // used a server found online.
+  const usedFound =
+    run?.agents.some((agent) => agent.nodes.some((node) => node.mcp_server?.origin === "registry")) ?? false;
+  const keep = useKeepOffers(runId, run !== null && TERMINAL_STATUSES.has(run.status) && usedFound);
+  const [keeping, setKeeping] = useState<{ server: string; scope: string; opener: HTMLButtonElement } | null>(null);
+  const keepingOffer = keeping
+    ? keep.offers.find((offer) => offer.server === keeping.server && offer.scope === keeping.scope)
+    : undefined;
+  const openKeep = useCallback(
+    (server: string, scope: string, opener: HTMLButtonElement) => setKeeping({ server, scope, opener }),
+    []
+  );
+  const closeKeep = useCallback(() => setKeeping(null), []);
+  const restoreKeepFocus = useCallback(() => {
+    const opener = keeping?.opener;
+    const target = opener?.isConnected ? opener : statusRef.current;
+    target?.focus({ preventScroll: true });
+  }, [keeping]);
   const stop = useStop(() => stopRun(runId));
   const now = useNow(run !== null && isRunTiming(run));
   const totals = run ? runTelemetry(run, now) : null;
@@ -692,6 +721,27 @@ export default function RunStatusList({
           <SavePanel runId={runId} />
         </div>
       )}
+      {keep.offers.length > 0 && (
+        <div data-testid="keep-offers" className="mt-space-2">
+          {keep.offers.map((offer) => (
+            <KeepOfferLine
+              key={`${offer.scope}:${offer.server}`}
+              offer={offer}
+              onKeep={(button) => openKeep(offer.server, offer.scope, button)}
+              onDismiss={async () => {
+                await keep.dismiss(offer);
+                // Its buttons are gone: the run's status line takes focus.
+                statusRef.current?.focus({ preventScroll: true });
+              }}
+            />
+          ))}
+        </div>
+      )}
+      {keep.error && (
+        <p role="alert" data-testid="keep-offers-error" className="mt-space-2 text-small text-status-failed dark:text-status-failed-dark">
+          Couldn&apos;t check which servers you can keep: {keep.error}
+        </p>
+      )}
       {run?.resume_note && (
         <p className="mt-space-2 text-small text-text2 dark:text-text2-dark">{run.resume_note}</p>
       )}
@@ -783,6 +833,21 @@ export default function RunStatusList({
           onClose={closeGraph}
           restoreFocus={restoreGraphFocus}
           announcement={announcement}
+        />
+      )}
+      {keepingOffer && keepingOffer.state !== "dismissed" && (
+        <KeepServerDialog
+          runId={runId}
+          offer={keepingOffer}
+          places={keep.places}
+          holdMinutes={keep.hold_minutes}
+          onClose={closeKeep}
+          onKept={(offer) => {
+            keep.replace(offer);
+            keep.reload();
+          }}
+          onStale={keep.reload}
+          restoreFocus={restoreKeepFocus}
         />
       )}
       {drawerAgent && !graphAgent && (

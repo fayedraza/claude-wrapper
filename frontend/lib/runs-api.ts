@@ -491,3 +491,155 @@ export function isRunFinished(run: RunView): boolean {
   if (run.agents.length === 0) return false;
   return run.agents.every((agent) => agent.status !== null && TERMINAL_STATUSES.has(agent.status));
 }
+
+// ---- Story 4.3b: keep a found server in your Claude Code config ----
+
+/** Where a kept server goes: the project's shared `.mcp.json`, or just
+ * for you in `~/.claude.json`. */
+export type KeepPlace = "project" | "local";
+
+/** A credential of the server: its name, never a value. */
+export interface KeepNeed {
+  name: string;
+  description: string;
+  kind: "env" | "header";
+  /** The environment variable a shared `.mcp.json` entry refers to. */
+  env_var: string;
+  /** Still held from the run (for `hold_minutes` after it ended). */
+  held: boolean;
+}
+
+export interface KeepOffer {
+  /** The registry name, as the run knows the server. */
+  server: string;
+  scope: string;
+  /** The name it gets (or got) in the config. */
+  config_name: string;
+  agents: string[];
+  state: "offered" | "exists" | "kept" | "dismissed";
+  kept_place: KeepPlace | null;
+  /** e.g. "Keep pokemon-tcg in your Claude Code config". */
+  message: string;
+  needs: KeepNeed[];
+  /** After keeping in the project: "Set PTCG_API_KEY in your environment…". */
+  env_notes: string[];
+}
+
+export interface KeepPlaceInfo {
+  place: KeepPlace;
+  label: string;
+  note: string;
+}
+
+export interface KeepOffers {
+  offers: KeepOffer[];
+  places: KeepPlaceInfo[];
+  hold_minutes: number;
+}
+
+export interface KeepPreview {
+  server: string;
+  scope: string;
+  config_name: string;
+  place: KeepPlace;
+  label: string;
+  note: string;
+  file: string;
+  /** Exactly what will be written; credentials as `${VAR}` or `••••`. */
+  preview: string;
+  settings_preview: string | null;
+  /** Local only: credentials no longer held, to type in. */
+  needs_values: KeepNeed[];
+  env_notes: string[];
+  /** Local: written by the Claude Code CLI, or directly. */
+  method: "cli" | "file";
+  method_note: string | null;
+  backup_note: string | null;
+  warnings: string[];
+  hold_minutes: number;
+  expected_hash: string;
+}
+
+/** A refused keep request, with the backend's `error_code` (e.g.
+ * `keep.config_changed`, `keep.invalid_values`). */
+export class KeepRequestError extends Error {
+  constructor(
+    message: string,
+    readonly code: string | null,
+    readonly status: number
+  ) {
+    super(message);
+    this.name = "KeepRequestError";
+  }
+}
+
+async function keepFailure(response: Response, fallback: string): Promise<KeepRequestError> {
+  let code: string | null = null;
+  let message = `${fallback} (${response.status}).`;
+  try {
+    const body = (await response.json()) as { error_code?: unknown; message?: unknown };
+    if (typeof body.error_code === "string") code = body.error_code;
+    if (typeof body.message === "string") message = body.message;
+  } catch {
+    // Not the error envelope.
+  }
+  return new KeepRequestError(message, code, response.status);
+}
+
+function keepPath(runId: string, server?: string, action?: string): string {
+  const base = `${API_BASE_URL}/api/runs/${encodeURIComponent(runId)}/keep-offers`;
+  return server === undefined ? base : `${base}/${server.split("/").map(encodeURIComponent).join("/")}/${action}`;
+}
+
+async function keepPost<T>(url: string, body: unknown, fallback: string): Promise<T> {
+  const response = await apiFetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) throw await keepFailure(response, fallback);
+  return (await response.json()) as T;
+}
+
+/** The finished run's Keep offers (empty while it runs). */
+export async function listKeepOffers(runId: string, signal?: AbortSignal): Promise<KeepOffers> {
+  const response = await apiFetch(keepPath(runId), {}, { signal });
+  if (!response.ok) throw await keepFailure(response, "Loading the servers you can keep failed");
+  return (await response.json()) as KeepOffers;
+}
+
+/** What keeping would write, masked. Writes nothing. `name` overrides the
+ * suggested config name. */
+export function previewKeep(
+  runId: string,
+  offer: Pick<KeepOffer, "server" | "scope">,
+  place: KeepPlace,
+  name: string | null
+): Promise<KeepPreview> {
+  const body = { place, scope: offer.scope, ...(name === null ? {} : { name }) };
+  return keepPost(keepPath(runId, offer.server, "preview"), body, "Preparing the preview failed");
+}
+
+/** Write it, as previewed. `values` are only the ones typed in the dialog;
+ * they are never shown again. Fails, writing nothing, if the config changed
+ * since the preview. */
+export function keepServer(
+  runId: string,
+  preview: KeepPreview,
+  values: Record<string, string> | null
+): Promise<KeepOffer> {
+  const body = {
+    place: preview.place,
+    scope: preview.scope,
+    name: preview.config_name,
+    expected_hash: preview.expected_hash,
+    ...(values === null ? {} : { values }),
+  };
+  return keepPost(keepPath(runId, preview.server, "keep"), body, "Saving failed");
+}
+
+/** "Not now": the offer is gone for this run. */
+export async function dismissKeep(runId: string, offer: Pick<KeepOffer, "server" | "scope">): Promise<KeepOffers> {
+  const url = `${keepPath(runId, offer.server, "dismiss")}?scope=${encodeURIComponent(offer.scope)}`;
+  return keepPost<KeepOffers>(url, {}, "Dismissing failed");
+}

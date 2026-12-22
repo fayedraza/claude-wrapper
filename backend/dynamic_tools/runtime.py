@@ -591,6 +591,9 @@ class ToolBox:
             self._unavailable(key, f"{config.name} stopped right after starting", FAILED_TO_START)
             return
         self._running[key] = running
+        if config.scope == "run":
+            # Story 4.3b: a found server that started can be kept.
+            credentials.mark_started(self._run_id, key)
 
     async def _close(self) -> None:
         self._closing = True

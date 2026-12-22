@@ -19,6 +19,8 @@ export interface ServerSummary {
   tools: ServerTool[];
   tools_truncated?: boolean;
   uses_credentials: boolean;
+  /** Story 4.3a: "registry" for a server found online. */
+  origin?: "existing" | "registry";
 }
 
 /** A subtopic node in an agent's context graph (Story 2.2). Execution/
