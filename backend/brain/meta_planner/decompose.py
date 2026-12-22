@@ -33,7 +33,13 @@ from dynamic_tools.discovery import clean_text
 from dynamic_tools.models import ConfiguredServer
 
 from .estimate import estimate_plan
-from .models import AgentSpec, DagBlueprint, Node, PlannerOutput
+from .models import (
+    AgentSpec,
+    DagBlueprint,
+    Node,
+    PlannerReply,
+    planner_output_from_reply,
+)
 from .secret_files import is_secret_path
 
 # The model is whatever the user has configured (`brain.claude_model`); on
@@ -471,7 +477,7 @@ def decompose_task(
             max_tokens=MAX_TOKENS,
             system=SYSTEM_PROMPT,
             messages=[{"role": "user", "content": user_content}],
-            output_format=PlannerOutput,
+            output_format=PlannerReply,
         )
     except TypeError as exc:
         # Mirrors classify_request: the SDK raises a bare TypeError (not an
@@ -489,6 +495,8 @@ def decompose_task(
         # truncation, a refusal, or any response that isn't parseable text,
         # not just a type-checker artifact.
         raise MetaPlannerLLMError("Claude did not return structured output")
+    if isinstance(parsed, PlannerReply):
+        parsed = planner_output_from_reply(parsed)
 
     # Pass 1: sanitize + dedup every node_id, keyed by the LLM's original
     # (untrusted) node_id string so pass 2 can remap parent_id/depends_on

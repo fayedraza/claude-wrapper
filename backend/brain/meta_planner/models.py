@@ -24,7 +24,7 @@ sets execution fields itself (AD-8).
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, create_model, model_validator
 
 from dynamic_tools.models import ServerSummary
 
@@ -236,3 +236,43 @@ class PlannedAgent(AgentSpec):
 
 class PlannerOutput(DagBlueprint):
     agents: list[PlannedAgent]
+
+
+# --- what Claude is asked to write ---------------------------------------------
+#
+# The planner reply schema holds only the fields the planner itself writes.
+# Every other field (estimates, flight paths, the MCP server summary, run
+# state) is filled in on the server afterwards. Sending the full models as the
+# structured-output schema made the compiled grammar too large for the API
+# ("The compiled grammar is too large"), and it would grow with every
+# server-side field. Field descriptions carry over from the models above.
+
+_NODE_FIELDS = ("node_id", "topic", "source", "source_ref", "neighbors", "required", "reason")
+_AGENT_FIELDS = ("node_id", "parent_id", "responsibility", "task_type", "depends_on", "nodes")
+_PLAN_FIELDS = ("intent", "agents", "missing_capabilities")
+
+
+def _reply_model(name: str, model: type[BaseModel], fields: tuple[str, ...], overrides: dict | None = None) -> type[BaseModel]:
+    """A model with only `fields` of `model` that it actually has, each with
+    its own annotation (or the override) and its Field info (description,
+    default)."""
+    overrides = overrides or {}
+    kept = {
+        field: (overrides.get(field, model.model_fields[field].annotation), model.model_fields[field])
+        for field in fields
+        if field in model.model_fields
+    }
+    return create_model(name, __doc__=model.__doc__, **kept)
+
+
+PlannerReplyNode = _reply_model("PlannerReplyNode", Node, _NODE_FIELDS)
+PlannerReplyAgent = _reply_model(
+    "PlannerReplyAgent", PlannedAgent, _AGENT_FIELDS, {"nodes": list[PlannerReplyNode]}
+)
+PlannerReply = _reply_model("PlannerReply", PlannerOutput, _PLAN_FIELDS, {"agents": list[PlannerReplyAgent]})
+
+
+def planner_output_from_reply(reply: BaseModel) -> "PlannerOutput":
+    """The full plan model from Claude's slim reply; server-filled fields take
+    their defaults and are set later."""
+    return PlannerOutput.model_validate(reply.model_dump())
