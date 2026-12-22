@@ -113,6 +113,13 @@ export interface PreflightItem {
   version_note?: string | null;
   /** The organisation's policy denies it: it can't be ticked. */
   blocked_by_policy?: boolean;
+  /** Story 4.3c: the GitHub signals it passed the trust gate with:
+   * "★ <stars> · updated <when> · <licence> · github.com/<owner>/<repo>". */
+  trust_line?: string | null;
+  /** Its GitHub repository, "owner/repo". */
+  trust_repo?: string | null;
+  /** In a subfolder of a repository (a monorepo): "part of <owner/repo>". */
+  part_of?: string | null;
 }
 
 export interface PreflightAgentGroup {

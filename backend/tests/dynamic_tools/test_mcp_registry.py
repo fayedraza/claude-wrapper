@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -71,6 +72,42 @@ def transport(handler) -> httpx.MockTransport:
     return httpx.MockTransport(handler)
 
 
+def repo_reply(slug: str, stars: int = 500, days_ago: int = 30, archived: bool = False, license: str | None = "MIT") -> dict:
+    """GitHub's `GET /repos/<owner>/<repo>` reply, trimmed."""
+    pushed = (datetime.now(UTC) - timedelta(days=days_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {
+        "full_name": slug,
+        "stargazers_count": stars,
+        "pushed_at": pushed,
+        "archived": archived,
+        "license": {"spdx_id": license, "name": license} if license else None,
+    }
+
+
+def github(repos: dict[str, dict] | None = None, seen: list[httpx.Request] | None = None) -> httpx.MockTransport:
+    """A stand-in GitHub API (never the real one): `repos` by lower-case
+    `owner/repo`; any other repository is well-established."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if seen is not None:
+            seen.append(request)
+        assert request.url.host == "api.github.com"
+        slug = request.url.path.removeprefix("/repos/")
+        reply = (repos or {}).get(slug.lower(), repo_reply(slug))
+        if isinstance(reply, int):
+            return httpx.Response(reply)
+        return httpx.Response(200, json=reply)
+
+    return httpx.MockTransport(handler)
+
+
+def find(keywords: list[str], registry_transport, github_transport=None, **kwargs) -> registry.SearchResult:
+    """A search with a stand-in registry and (by default) a GitHub on which
+    every repository is well-established."""
+    gh = github_transport if github_transport is not None else github()
+    return asyncio.run(search(keywords, transport=registry_transport, github_transport=gh, **kwargs))
+
+
 def serving(entries_by_keyword: dict[str, list[dict]], seen: list[httpx.Request] | None = None):
     def handler(request: httpx.Request) -> httpx.Response:
         if seen is not None:
@@ -95,12 +132,15 @@ def test_keywords_are_sanitised_capped_and_deduplicated() -> None:
 def test_only_the_sanitised_keywords_are_sent(monkeypatch) -> None:
     seen: list[httpx.Request] = []
 
-    asyncio.run(search(["Pokémon cards", "trade prices"], transport=serving({}, seen)))
+    find(["Pokémon cards", "trade prices"], serving({}, seen))
 
+    # Story 4.3c: one word per search.
     urls = sorted(str(r.url) for r in seen)
     assert urls == [
-        "https://registry.modelcontextprotocol.io/v0/servers?search=pokemon%20cards",
-        "https://registry.modelcontextprotocol.io/v0/servers?search=trade%20prices",
+        "https://registry.modelcontextprotocol.io/v0/servers?search=cards",
+        "https://registry.modelcontextprotocol.io/v0/servers?search=pokemon",
+        "https://registry.modelcontextprotocol.io/v0/servers?search=prices",
+        "https://registry.modelcontextprotocol.io/v0/servers?search=trade",
     ]
     for request in seen:
         assert request.method == "GET" and request.content == b""
@@ -120,7 +160,7 @@ def test_no_keywords_means_no_request() -> None:
 
 
 def test_a_runnable_npm_server_is_kept_with_its_setup_needs_and_publisher() -> None:
-    result = asyncio.run(search(["pokemon cards"], transport=serving({"pokemon cards": [npm_entry()]})))
+    result = find(["pokemon cards"], serving({"pokemon": [npm_entry()]}))
 
     (found,) = result.servers
     assert not result.unreachable
@@ -208,19 +248,22 @@ def test_a_remote_that_isnt_plain_https_is_dropped(url: str) -> None:
 def test_only_latest_and_active_versions_are_kept() -> None:
     old = npm_entry()
     old["_meta"]["io.modelcontextprotocol.registry/official"]["isLatest"] = False
-    gone = npm_entry("io.github.x/gone")
+    gone = npm_entry("io.github.ptcg/gone")
     gone["_meta"]["io.modelcontextprotocol.registry/official"]["status"] = "deleted"
-    result = asyncio.run(search(["k"], transport=serving({"k": [old, gone, npm_entry("io.github.x/new")]})))
+    result = find(["pokemon"], serving({"pokemon": [old, gone, npm_entry("io.github.ptcg/new")]}))
 
-    assert [s.name for s in result.servers] == ["io.github.x/new"]
+    assert [s.name for s in result.servers] == ["io.github.ptcg/new"]
 
 
 def test_at_most_five_per_keyword_and_ten_overall_each_once() -> None:
     entries = {
-        f"k{k}": [npm_entry(f"io.github.k{k}/s{i}") for i in range(8)] + [npm_entry("io.github.shared/one")]
+        f"key{k}": [
+            npm_entry(f"io.github.k{k}/key{k}-s{i}", repository={"url": f"https://github.com/k{k}/s{i}"}) for i in range(8)
+        ]
+        + [npm_entry("io.github.ptcg/shared", description="For key0, key1 and key2.")]
         for k in range(3)
     }
-    result = asyncio.run(search(list(entries), transport=serving(entries)))
+    result = find(list(entries), serving(entries))
 
     names = [s.name for s in result.servers]
     assert len(names) == 10 and len(set(names)) == 10
@@ -236,7 +279,7 @@ def test_at_most_five_per_keyword_and_ten_overall_each_once() -> None:
     ],
 )
 def test_a_registry_that_fails_is_reported_unreachable(fail) -> None:
-    result = asyncio.run(search(["pokemon"], transport=transport(fail)))
+    result = find(["pokemon"], transport(fail))
 
     assert result.servers == [] and result.unreachable
 
@@ -248,7 +291,7 @@ def test_the_whole_search_is_limited_in_time(monkeypatch) -> None:
         await asyncio.sleep(5)
         return httpx.Response(200, json={"servers": []})
 
-    result = asyncio.run(search(["pokemon"], transport=httpx.MockTransport(slow)))
+    result = find(["pokemon"], httpx.MockTransport(slow))
 
     assert result.unreachable
 
@@ -406,17 +449,17 @@ def test_a_reply_over_the_byte_limit_is_a_failed_search(monkeypatch) -> None:
     monkeypatch.setattr(registry, "MAX_RESPONSE_BYTES", 1000)
     big = {"servers": [npm_entry(f"io.github.a/s{i}") for i in range(20)]}
 
-    result = asyncio.run(search(["k"], transport=transport(lambda request: httpx.Response(200, json=big))))
+    result = find(["key"], transport(lambda request: httpx.Response(200, json=big)))
 
     assert result.unreachable and result.servers == []
 
 
 def test_one_failed_keyword_of_several_is_partial() -> None:
     def half(request: httpx.Request) -> httpx.Response:
-        if "bad" in str(request.url):
+        if "broken" in str(request.url):
             return httpx.Response(503)
         return httpx.Response(200, json={"servers": [npm_entry()]})
 
-    result = asyncio.run(search(["good", "bad"], transport=transport(half)))
+    result = find(["pokemon", "broken"], transport(half))
 
     assert result.partial and not result.unreachable and len(result.servers) == 1

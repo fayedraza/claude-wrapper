@@ -250,14 +250,15 @@ class PlannedAgent(AgentSpec):
 class PlannerOutput(DagBlueprint):
     agents: list[PlannedAgent]
     # Story 4.3a: capabilities the task needs that none of the developer's
-    # MCP servers provides, as short keywords for a registry search.
+    # MCP servers provides, as single-word keywords for a registry search
+    # (Story 4.3c).
     # Sanitised server-side; never stored with the plan.
     missing_capabilities: list[str] = Field(
         default_factory=list,
         description=(
             "Capabilities the task needs from an outside service that none of "
-            "the listed MCP servers provides, each a short generic keyword of "
-            "one to three words (e.g. 'pokemon cards', 'weather'), at most 5. "
+            "the listed MCP servers provides, each one short generic word "
+            "(e.g. 'pokemon', 'geolocation', 'payments'), at most 5. "
             "Never a project name, file name, person, or code. Empty when "
             "nothing is missing."
         ),

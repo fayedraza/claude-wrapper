@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
@@ -18,7 +17,7 @@ from dynamic_tools import registry
 from gateway.main import app, get_anthropic_client, get_claude_dir, get_registry_search
 from projects import app_settings
 from tests.brain.meta_planner.test_decompose_found import FOUND_NAME, TwoPassClient, mcp_node, plan
-from tests.dynamic_tools.test_mcp_registry import npm_entry
+from tests.dynamic_tools.test_mcp_registry import github, npm_entry, repo_reply
 
 INTENT = "build Pokémon trade app for Bob"
 
@@ -38,15 +37,20 @@ def api(tmp_path: Path):
             app.dependency_overrides.pop(dep, None)
 
 
-def use_registry(handler) -> list[httpx.Request]:
+def use_registry(handler, github_transport: httpx.MockTransport | None = None) -> list[httpx.Request]:
+    """A stand-in registry and (Story 4.3c) GitHub; by default every
+    repository on it is well-established."""
     seen: list[httpx.Request] = []
 
     def recording(request: httpx.Request) -> httpx.Response:
         seen.append(request)
         return handler(request)
 
+    gh = github_transport if github_transport is not None else github()
     app.dependency_overrides[get_registry_search] = lambda: (
-        lambda keywords: asyncio.run(registry.search(keywords, transport=httpx.MockTransport(recording)))
+        lambda keywords: asyncio.run(
+            registry.search(keywords, transport=httpx.MockTransport(recording), github_transport=gh)
+        )
     )
     return seen
 
@@ -99,11 +103,14 @@ def test_the_registry_gets_only_sanitised_keywords_and_preflight_offers_the_matc
     planned = api.post("/api/meta-planner/decompose", json={"intent": INTENT})
 
     assert planned.status_code == 200, planned.text
-    (request,) = seen
-    assert str(request.url) == "https://registry.modelcontextprotocol.io/v0/servers?search=pokemon%20cards"
-    assert parse_qs(urlsplit(str(request.url)).query) == {"search": ["pokemon cards"]}
-    for word in ("Bob", "trade", "app"):
-        assert word not in str(request.url) and word.encode() not in request.content
+    # Story 4.3c: one word per search.
+    assert sorted(str(r.url) for r in seen) == [
+        "https://registry.modelcontextprotocol.io/v0/servers?search=cards",
+        "https://registry.modelcontextprotocol.io/v0/servers?search=pokemon",
+    ]
+    for request in seen:
+        for word in ("Bob", "trade", "app"):
+            assert word not in str(request.url) and word.encode() not in request.content
     checklist = api.post("/api/preflight/checklist", json={"plan_id": planned.json()["plan_id"]}).json()
     (item,) = checklist["agents"][0]["items"]
     assert item["found_server"] and not item["pre_approved"] and not item["blocked_by_policy"]
@@ -230,3 +237,60 @@ def test_a_settings_save_failure_is_a_500_envelope(api: TestClient, monkeypatch)
 
     assert response.status_code == 500
     assert response.json()["error_code"] == "app_settings.save_failed"
+
+
+# --- Story 4.3c: only well-established servers ------------------------------------
+
+
+def test_a_well_established_pokemon_server_is_offered_with_its_signals(api: TestClient) -> None:
+    use_registry(found_reply)
+    use_planner(plan(missing=["pokemon"]), plan(mcp_node(reason="Covers pokemon: prices")))
+
+    planned = api.post("/api/meta-planner/decompose", json={"intent": INTENT})
+
+    checklist = api.post("/api/preflight/checklist", json={"plan_id": planned.json()["plan_id"]}).json()
+    (item,) = checklist["agents"][0]["items"]
+    assert item["found_server"] and item["trust_repo"] == "ptcg/pokemon-tcg-mcp" and item["part_of"] is None
+    assert item["trust_line"] == "★ 500 · updated 4 weeks ago · MIT · github.com/ptcg/pokemon-tcg-mcp"
+    assert checklist["registry_notes"] == []
+
+
+def test_only_obscure_servers_means_none_offered_and_a_note(api: TestClient) -> None:
+    use_registry(found_reply, github({"ptcg/pokemon-tcg-mcp": repo_reply("ptcg/pokemon-tcg-mcp", stars=4)}))
+    client = use_planner(plan(missing=["pokemon"]), plan(mcp_node()))
+
+    planned = api.post("/api/meta-planner/decompose", json={"intent": INTENT})
+
+    assert len(client.calls) == 1 and planned.json()["agents"][0]["nodes"] == []
+    assert notes_of(api, planned) == ["Found 1 server for pokemon, none well-established enough"]
+
+
+def test_github_unreachable_means_none_offered_and_a_note(api: TestClient) -> None:
+    use_registry(found_reply, httpx.MockTransport(lambda request: httpx.Response(403)))
+    client = use_planner(plan(missing=["pokemon"]), plan(mcp_node()))
+
+    planned = api.post("/api/meta-planner/decompose", json={"intent": INTENT})
+
+    assert len(client.calls) == 1
+    assert notes_of(api, planned) == ["Couldn't check 1 server for pokemon (GitHub didn't answer)"]
+
+
+def test_the_real_search_caches_github_checks_in_redis(fake_redis, monkeypatch) -> None:
+    from gateway.main import get_registry_search
+
+    given: list = []
+    monkeypatch.setattr(registry, "search_sync", lambda keywords, redis_client=None: given.append(redis_client))
+
+    get_registry_search(fake_redis)(["pokemon"])
+
+    assert given == [fake_redis]
+
+
+def test_a_too_general_keyword_says_so_instead_of_nothing_found(api: TestClient) -> None:
+    seen = use_registry(found_reply)
+    use_planner(plan(missing=["the api"]))
+
+    planned = api.post("/api/meta-planner/decompose", json={"intent": INTENT})
+
+    assert seen == []
+    assert notes_of(api, planned) == ["Didn't search for the api (too general)"]

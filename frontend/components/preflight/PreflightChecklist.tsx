@@ -90,6 +90,12 @@ function FoundServerDetails({
         {item.version ? ` · version ${item.version}` : ""}
         {item.runs ? ` · ${item.runs}` : ""}
       </p>
+      {item.trust_line && (
+        <p data-testid="found-server-trust">
+          {item.trust_line}
+          {item.part_of ? ` · ${item.part_of}` : ""}
+        </p>
+      )}
       {item.version_note && <p>{item.version_note}</p>}
       {item.repo_url && (
         <p>

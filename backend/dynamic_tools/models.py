@@ -94,6 +94,22 @@ class InstallSpec(BaseModel):
         return self.package_type is not None
 
 
+class RepoTrust(BaseModel):
+    """Story 4.3c: the public GitHub signals a found server passed the
+    trust gate with (`trust.py`)."""
+
+    # `owner/repo`, as GitHub names it.
+    repo: str
+    stars: int
+    # When the repository was last pushed to (ISO 8601, from GitHub).
+    pushed_at: str
+    # Its licence: the SPDX id, or GitHub's name for it.
+    license: str
+    # The registry points into a subfolder of the repository (a monorepo):
+    # the signals are the whole repository's.
+    monorepo: bool = False
+
+
 class ServerSummary(BaseModel):
     """What the plan stores about the server an MCP node uses: never its
     configuration."""
@@ -116,6 +132,9 @@ class ServerSummary(BaseModel):
     website_url: str | None = None
     description: str | None = None
     capability: str | None = None
+    # Story 4.3c: the GitHub signals it passed the trust gate with. A found
+    # server without them is never offered.
+    trust: RepoTrust | None = None
     # A found server listed in Pre-Flight: `tools` are the ones ticked
     # there, and only those are offered (Story 4.3a). False: every tool
     # it lists when it starts is offered.

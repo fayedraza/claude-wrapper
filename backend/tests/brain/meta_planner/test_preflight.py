@@ -347,6 +347,9 @@ def test_checklist_endpoint(api_client, mixed_blueprint, claude_dir, fake_redis)
         "host": None,
         "version_note": None,
         "blocked_by_policy": False,
+        "trust_line": None,
+        "trust_repo": None,
+        "part_of": None,
     }
 
 

@@ -229,7 +229,8 @@ def _fresh_mcp_discovery() -> None:
 
 @pytest.fixture(autouse=True)
 def _no_real_mcp_registry(monkeypatch) -> None:
-    """Story 4.3a: no test ever reaches the real MCP Registry. A search
+    """Story 4.3a: no test ever reaches the real MCP Registry (Story 4.3c:
+    nor api.github.com). A search
     that isn't given its own transport fails as unreachable; tests that
     search pass an `httpx.MockTransport`."""
     import httpx
@@ -240,6 +241,15 @@ def _no_real_mcp_registry(monkeypatch) -> None:
         raise httpx.ConnectError("tests never reach the real MCP Registry", request=request)
 
     monkeypatch.setattr(registry, "_default_transport", lambda: httpx.MockTransport(refuse))
+    # Story 4.3c: nor the real GitHub API. A trust check that isn't given
+    # its own transport fails, so the server isn't offered.
+    from dynamic_tools import trust
+
+    def refuse_github(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("tests never reach the real GitHub API", request=request)
+
+    monkeypatch.setattr(trust, "_default_transport", lambda: httpx.MockTransport(refuse_github))
+    trust.clear_cache()
     # No DNS in tests: every host resolves to a public address unless a
     # test says otherwise.
     monkeypatch.setattr(registry, "_resolve", lambda host: ["93.184.216.34"])
@@ -253,6 +263,7 @@ def _no_real_mcp_registry(monkeypatch) -> None:
     monkeypatch.setattr(keep, "find_claude", lambda: None)
     yield
     registry.clear_listings()
+    trust.clear_cache()
     # Story 4.3b: held credentials (and their timers) and started marks.
     credentials.clear_all()
     with credentials._lock:

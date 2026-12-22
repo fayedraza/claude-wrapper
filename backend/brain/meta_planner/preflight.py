@@ -48,6 +48,7 @@ from dynamic_tools.models import (
     SetupNeed,
 )
 from dynamic_tools.registry import host_of, runs_on, version_note
+from dynamic_tools.trust import trust_line
 
 from .estimate import estimate_plan
 from .models import AgentSpec, DagBlueprint, Node
@@ -136,6 +137,13 @@ class PreflightItem(BaseModel):
     version_note: str | None = None
     # The organisation's policy denies it: it can't be ticked.
     blocked_by_policy: bool = False
+    # Story 4.3c: the GitHub signals it passed the trust gate with, as
+    # "★ <stars> · updated <when> · <licence> · github.com/<owner>/<repo>",
+    # its `owner/repo`, and for a server in a subfolder of a repository
+    # (a monorepo), "part of <owner/repo>".
+    trust_line: str | None = None
+    trust_repo: str | None = None
+    part_of: str | None = None
 
 
 class PreflightAgentGroup(BaseModel):
@@ -261,6 +269,17 @@ def _policy_blocks(server: ServerSummary) -> bool:
     return policy.blocks(server.name, None, install.remote_url)
 
 
+def _trust_fields(server: ServerSummary) -> dict:
+    """Story 4.3c: how Pre-Flight shows a found server's GitHub signals."""
+    if server.trust is None:
+        return {}
+    return {
+        "trust_line": trust_line(server.trust),
+        "trust_repo": server.trust.repo,
+        "part_of": f"part of {server.trust.repo}" if server.trust.monorepo else None,
+    }
+
+
 def build_checklist(
     blueprint: DagBlueprint, claude_dir: Path, servers: list[ConfiguredServer] | None = None
 ) -> PreflightChecklist:
@@ -340,6 +359,7 @@ def build_checklist(
                     "host": host_of(install) if install is not None else None,
                     "version_note": version_note(install) if install is not None else None,
                     "blocked_by_policy": policy_blocked,
+                    **_trust_fields(server),
                 }
             elif server is not None:
                 used_servers.add(server.name)

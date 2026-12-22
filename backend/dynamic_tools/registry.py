@@ -1,16 +1,23 @@
 """Finding public MCP servers in the official MCP Registry (Story 4.3a).
 
 Searching: each missing-capability keyword the planner named (sanitised to
-`[a-z0-9 -]`, at most 40 characters, at most 5 keywords) is searched at
-`https://registry.modelcontextprotocol.io/v0/servers?search=<keyword>`, all
-in parallel, 5 seconds per request and 10 seconds in all. Only the keywords
-are sent: never the intent, file names or code.
+`[a-z0-9 -]`, at most 40 characters, at most 5 keywords) is split into
+words (Story 4.3c: the registry matches one word against server names);
+words under 3 characters and stopwords are dropped, and each word is
+searched once, at most 8, at
+`https://registry.modelcontextprotocol.io/v0/servers?search=<word>`, all
+in parallel, 5 seconds per request and 10 seconds in all (the GitHub
+checks included). Only those words are sent: never the intent, file names
+or code.
 
 Kept: the latest version of each server, and only runnable ones -- an npm,
 pypi or oci package with stdio transport whose identifier and version pass
-strict patterns, or a streamable-http or sse remote at a plain https URL --
-at most 5 per keyword and 10 in all. Every text the registry returns is
-untrusted: cleaned and capped before it is stored or shown.
+strict patterns, or a streamable-http or sse remote at a plain https URL.
+Story 4.3c: each is ranked by how many of its keyword's words its name or
+description has, then by GitHub stars, and offered only if its GitHub
+repository passes the trust gate (`trust.py`): at most 5 per keyword and
+10 in all, after the gate. Every text the registry returns is untrusted:
+cleaned and capped before it is stored or shown.
 
 Running: a found server's `ServerConfig` is built here, at run time, from
 fixed templates only (`npx -y <pkg>@<ver>`, `uvx <pkg>==<ver>`,
@@ -35,6 +42,7 @@ import socket
 import threading
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -58,6 +66,7 @@ from .models import (
     ServerTool,
     SetupNeed,
 )
+from . import trust
 from .scrub import secret_parts
 
 logger = logging.getLogger(__name__)
@@ -392,6 +401,69 @@ def summary_of(entry: Any, capability: str) -> ServerSummary | None:
 
 # ---- searching -----------------------------------------------------------
 
+# Story 4.3c: the registry matches a search word against server names, so
+# each keyword is searched one word at a time. Words too short or too
+# common to find anything useful are dropped.
+MAX_SEARCHES = 8
+MIN_WORD_CHARS = 3
+STOPWORDS = frozenset(
+    """
+    the and for with from into onto that this these those over under about
+    any all are was were has have had not but you your our their its can
+    get set use using via per new api apis tool tools service services
+    server servers mcp app apps info information live real
+    to of in on at by an or is it as be
+    """.split()
+)
+# At most this many candidates per keyword, and in all, are checked on
+# GitHub (unauthenticated: 60 requests an hour). Candidates are checked in
+# order of how well they match; among equal matches, those already cached
+# first, then in the registry's order.
+MAX_CHECKED_PER_KEYWORD = 10
+MAX_CHECKED = 30
+
+# Redis is used from these threads only, never on the event loop; one that
+# hangs doesn't hold up the search (or `asyncio.run`'s shutdown).
+_redis_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="github-cache")
+
+
+def words_of(keyword: str) -> list[str]:
+    """A sanitised keyword's search words: split on spaces and hyphens,
+    at least 3 characters, no stopwords, each once. A keyword with only
+    shorter words (e.g. "qr", "s3") is searched by its first 2-character
+    word that isn't a stopword."""
+    out: list[str] = []
+    split = [w for w in re.split(r"[\s-]+", sanitize_keyword(keyword)) if w]
+    for word in split:
+        if len(word) >= MIN_WORD_CHARS and word not in STOPWORDS and word not in out:
+            out.append(word)
+    if not out and all(len(w) < MIN_WORD_CHARS for w in split):
+        short = [w for w in split if len(w) == 2 and w not in STOPWORDS]
+        out = short[:1]
+    return out
+
+
+def search_words(keywords: Iterable[str]) -> list[str]:
+    """Every keyword's words, each once, at most 8."""
+    out: list[str] = []
+    for keyword in keywords:
+        for word in words_of(keyword):
+            if word not in out and len(out) < MAX_SEARCHES:
+                out.append(word)
+    return out
+
+
+def _folded(text: str) -> str:
+    folded = unicodedata.normalize("NFKD", text)
+    return "".join(c for c in folded if not unicodedata.combining(c)).lower()
+
+
+def match_score(summary: ServerSummary, words: list[str]) -> int:
+    """How many of a keyword's words appear as whole words in a server's
+    name or description (case- and accent-insensitive)."""
+    text = _folded(f"{summary.name} {summary.description or ''}")
+    return sum(1 for word in words if re.search(rf"(?<![a-z0-9]){re.escape(word)}(?![a-z0-9])", text))
+
 
 @dataclass
 class SearchResult:
@@ -400,26 +472,50 @@ class SearchResult:
     unreachable: bool = False
     # Some searches failed, others answered.
     partial: bool = False
+    # Story 4.3c: per keyword, why servers found weren't offered.
+    notes: list[str] = field(default_factory=list)
 
 
-def _matches(data: Any, keyword: str) -> list[ServerSummary]:
+@dataclass
+class _Candidate:
+    summary: ServerSummary
+    score: int
+    repo: trust.GitHubRepo | None
+    # Its registry name's `io.github.<owner>` is the repository's owner.
+    owned: bool = False
+
+
+def _matches(data: Any, word: str) -> list[_Candidate]:
+    """Every runnable latest-version server in a registry reply, each once
+    (not yet ranked or checked)."""
     items = data.get("servers") if isinstance(data, dict) else None
-    found: list[ServerSummary] = []
+    found: list[_Candidate] = []
     seen: set[str] = set()
     for item in items if isinstance(items, list) else []:
-        summary = summary_of(item, keyword)
+        summary = summary_of(item, word)
         if summary is None or summary.name in seen:
             continue
         seen.add(summary.name)
-        found.append(summary)
-        if len(found) == MAX_PER_KEYWORD:
-            break
+        repo = _repo_of(item, summary)
+        owned = repo is not None and trust.owner_matches(summary.name, repo.owner)
+        found.append(_Candidate(summary, 0, repo, owned))
     return found
 
 
-async def _search_one(client: httpx.AsyncClient, keyword: str) -> list[ServerSummary]:
-    # Only the keyword is sent; the URL is built here, never taken from input.
-    url = f"{REGISTRY_URL}?search={quote(keyword, safe='')}"
+def _repo_of(item: Any, summary: ServerSummary) -> trust.GitHubRepo | None:
+    """The GitHub repository a registry entry names, flagged as a monorepo
+    when it points into a subfolder (in its URL or `subfolder` field)."""
+    repo = trust.github_repo(summary.repo_url)
+    if repo is None:
+        return None
+    server = item.get("server") if isinstance(item, dict) and isinstance(item.get("server"), dict) else item
+    repository = server.get("repository") if isinstance(server, dict) else None
+    return trust.with_subfolder(repo, repository.get("subfolder") if isinstance(repository, dict) else None)
+
+
+async def _search_one(client: httpx.AsyncClient, word: str) -> list[_Candidate]:
+    # Only the word is sent; the URL is built here, never taken from input.
+    url = f"{REGISTRY_URL}?search={quote(word, safe='')}"
     async with client.stream("GET", url, timeout=REQUEST_TIMEOUT_SECONDS) as response:
         response.raise_for_status()
         body = bytearray()
@@ -427,7 +523,7 @@ async def _search_one(client: httpx.AsyncClient, keyword: str) -> list[ServerSum
             body += chunk
             if len(body) > MAX_RESPONSE_BYTES:
                 raise ValueError("the registry's reply was too large")
-    return _matches(json.loads(bytes(body)), keyword)
+    return _matches(json.loads(bytes(body)), word)
 
 
 def _default_transport() -> httpx.AsyncBaseTransport | None:
@@ -436,48 +532,195 @@ def _default_transport() -> httpx.AsyncBaseTransport | None:
     return None
 
 
-async def search(keywords: list[str], transport: httpx.AsyncBaseTransport | None = None) -> SearchResult:
-    """Search the registry for each keyword (already sanitised)."""
+async def _wait(tasks: list[asyncio.Future], timeout: float) -> set[asyncio.Future]:
+    """Wait for `tasks` until `timeout`; cancel the rest. The done ones."""
+    if not tasks:
+        return set()
+    done, pending = await asyncio.wait(tasks, timeout=max(timeout, 0.0))
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+    return done
+
+
+async def _in_thread(fn: Callable[[], bool], timeout: float) -> bool:
+    """Run a blocking Redis call on the cache threads, waiting at most
+    `timeout`. False if it failed or took too long."""
+    if timeout <= 0:
+        return False
+    future = asyncio.get_running_loop().run_in_executor(_redis_pool, fn)
+    try:
+        return bool(await asyncio.wait_for(future, timeout))
+    except (TimeoutError, asyncio.TimeoutError):
+        logger.warning("The GitHub check cache was too slow; not using it for this search")
+        return False
+
+
+def _servers(count: int) -> str:
+    return "1 server" if count == 1 else f"{count} servers"
+
+
+@dataclass
+class _Tally:
+    """Per keyword: why candidates weren't offered."""
+
+    below: int = 0  # judged: no GitHub repo, owner mismatch, below the bar
+    unchecked: int = 0  # GitHub didn't answer (or rate-limited)
+    out_of_time: int = 0  # the budget ran out before the check was sent
+
+
+async def search(
+    keywords: list[str],
+    transport: httpx.AsyncBaseTransport | None = None,
+    github_transport: httpx.AsyncBaseTransport | None = None,
+    redis_client: Any | None = None,
+) -> SearchResult:
+    """Search the registry for each keyword's words, rank what is found by
+    how well it matches the keyword, and keep only servers that pass the
+    trust gate (`trust.py`), best match first, then most stars.
+    `redis_client` caches the GitHub checks."""
     keywords = sanitize_keywords(keywords)
     result = SearchResult()
-    if not keywords:
+    words = search_words(keywords)
+    searched_for = {kw: [w for w in words_of(kw) if w in words] for kw in keywords}
+    for keyword, own in searched_for.items():
+        if not own:
+            result.notes.append(f"Didn't search for {keyword} (too general)")
+    if not words:
         return result
+    started = time.monotonic()
+
+    def remaining() -> float:
+        return OVERALL_TIMEOUT_SECONDS - (time.monotonic() - started)
+
     transport = transport if transport is not None else _default_transport()
+    by_word: dict[str, list[_Candidate]] = {}
     async with httpx.AsyncClient(
         transport=transport,
         timeout=REQUEST_TIMEOUT_SECONDS,
         follow_redirects=False,
         headers={"Accept": "application/json", "User-Agent": "claude-wrapper"},
     ) as client:
-        tasks = [asyncio.ensure_future(_search_one(client, keyword)) for keyword in keywords]
-        done, pending = await asyncio.wait(tasks, timeout=OVERALL_TIMEOUT_SECONDS)
-        for task in pending:
-            task.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
-        failed = len(pending)
-        seen: set[str] = set()
-        for task in tasks:
-            if task not in done:
-                continue
-            exc = task.exception()
-            if exc is not None:
-                logger.warning("MCP Registry search failed: %s", type(exc).__name__)
+        tasks = {word: asyncio.ensure_future(_search_one(client, word)) for word in words}
+        done = await _wait(list(tasks.values()), OVERALL_TIMEOUT_SECONDS)
+        failed = 0
+        for word, task in tasks.items():
+            exc = task.exception() if task in done else None
+            if task not in done or exc is not None:
+                if exc is not None:
+                    logger.warning("MCP Registry search failed: %s", type(exc).__name__)
                 failed += 1
                 continue
-            for summary in task.result():
-                if summary.name in seen or len(result.servers) >= MAX_FOUND:
-                    continue
-                seen.add(summary.name)
-                result.servers.append(summary)
+            by_word[word] = task.result()
     result.unreachable = failed == len(tasks)
     result.partial = 0 < failed < len(tasks)
+
+    # Each keyword's candidates: from its words' searches, only those that
+    # match at least one of its words.
+    per_keyword: dict[str, list[_Candidate]] = {}
+    for keyword, own in searched_for.items():
+        seen: set[str] = set()
+        matched: list[_Candidate] = []
+        for word in own:
+            for candidate in by_word.get(word, []):
+                if candidate.summary.name in seen:
+                    continue
+                seen.add(candidate.summary.name)
+                summary = candidate.summary.model_copy(update={"capability": keyword})
+                score = match_score(summary, words_of(keyword))
+                if score > 0:
+                    matched.append(_Candidate(summary, score, candidate.repo, candidate.owned))
+        if matched:
+            per_keyword[keyword] = matched
+
+    # Cached answers first (Redis read once, off the event loop).
+    owned_keys = list(dict.fromkeys(c.repo.key for cs in per_keyword.values() for c in cs if c.owned and c.repo))
+    use_redis = redis_client is not None
+    if use_redis and owned_keys:
+        use_redis = await _in_thread(lambda: trust.read_redis(redis_client, owned_keys), remaining())
+
+    def is_cached(c: _Candidate) -> bool:
+        return c.repo is not None and trust.cached(c.repo.key) is not None
+
+    # Rank: best match, then already cached, then the registry's order.
+    for keyword, matched in per_keyword.items():
+        per_keyword[keyword] = sorted(matched, key=lambda c: (-c.score, not is_cached(c)))
+
+    # The repositories to check, within the caps; publishers who don't own
+    # their repository are never checked.
+    to_check: dict[str, trust.GitHubRepo] = {}
+    for matched in per_keyword.values():
+        for candidate in [c for c in matched if c.owned][:MAX_CHECKED_PER_KEYWORD]:
+            assert candidate.repo is not None
+            if candidate.repo.key not in to_check and len(to_check) < MAX_CHECKED:
+                to_check[candidate.repo.key] = candidate.repo
+    signals: dict[str, trust.RepoSignals | None] = {}
+    unsent: set[str] = set()
+    new: dict[str, trust.RepoSignals] = {}
+    if to_check:
+        cached_now = {key: trust.cached(key) for key in to_check}
+        signals.update({key: found for key, found in cached_now.items() if found is not None})
+        asking = {key: repo for key, repo in to_check.items() if key not in signals}
+        if asking and remaining() <= 0:
+            unsent.update(asking)
+        elif asking:
+            async with trust.client(github_transport) as github:
+                checks = {key: asyncio.ensure_future(trust.check(github, repo)) for key, repo in asking.items()}
+                done = await _wait(list(checks.values()), remaining())
+                for key, task in checks.items():
+                    ok = task in done and not task.cancelled() and task.exception() is None
+                    signals[key] = task.result() if ok else None
+                    if signals[key] is not None:
+                        new[key] = signals[key]
+    if use_redis and new:
+        await _in_thread(lambda: trust.write_redis(redis_client, new), remaining())
+
+    # The gate, then at most 5 per keyword and 10 in all, each once.
+    offered: set[str] = set()
+    for keyword, matched in per_keyword.items():
+        passed: list[tuple[int, int, ServerSummary]] = []
+        tally = _Tally()
+        for candidate in matched:
+            repo = candidate.repo
+            if repo is None or not candidate.owned:
+                tally.below += 1  # no GitHub repository, or not the publisher's
+                continue
+            if repo.key in unsent:
+                tally.out_of_time += 1
+                continue
+            if repo.key not in signals:
+                continue  # past the check caps: not judged
+            found = signals[repo.key]
+            if found is None:
+                tally.unchecked += 1
+            elif trust.passes(found) and trust.owner_matches(candidate.summary.name, found.slug.split("/", 1)[0]):
+                summary = candidate.summary.model_copy(update={"trust": trust.repo_trust(found, repo)})
+                passed.append((candidate.score, found.stars, summary))
+            else:
+                tally.below += 1
+        passed.sort(key=lambda p: (-p[0], -p[1]))
+        kept = 0
+        for _, _, summary in passed:
+            if kept == MAX_PER_KEYWORD or len(result.servers) >= MAX_FOUND:
+                break
+            if summary.name in offered:
+                continue
+            offered.add(summary.name)
+            result.servers.append(summary)
+            kept += 1
+        if not passed and tally.below:
+            result.notes.append(f"Found {_servers(tally.below)} for {keyword}, none well-established enough")
+        if tally.unchecked:
+            result.notes.append(f"Couldn't check {_servers(tally.unchecked)} for {keyword} (GitHub didn't answer)")
+        if tally.out_of_time:
+            result.notes.append(f"Ran out of time checking {_servers(tally.out_of_time)} for {keyword}")
     return result
 
 
-def search_sync(keywords: list[str]) -> SearchResult:
+def search_sync(keywords: list[str], redis_client: Any | None = None) -> SearchResult:
     """`search`, from a worker thread (never inside a running event loop)."""
-    return asyncio.run(search(keywords))
+    return asyncio.run(search(keywords, redis_client=redis_client))
 
 
 # ---- running -------------------------------------------------------------

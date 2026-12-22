@@ -407,10 +407,11 @@ def close_checkpointer() -> None:
 RegistrySearch = Callable[[list[str]], mcp_registry.SearchResult]
 
 
-def get_registry_search() -> RegistrySearch:
+def get_registry_search(redis_client: redis.Redis = Depends(get_redis)) -> RegistrySearch:
     """Story 4.3a: how planning searches the MCP Registry. Tests override
-    it, so they never reach the real registry."""
-    return mcp_registry.search_sync
+    it, so they never reach the real registry. Story 4.3c: GitHub trust
+    checks are cached in Redis."""
+    return lambda keywords: mcp_registry.search_sync(keywords, redis_client=redis_client)
 
 
 def get_run_launcher() -> Launcher:
@@ -775,7 +776,7 @@ def decompose(
         raise MetaPlannerValidationError("intent must not be blank")
     mcp_servers = _servers_for_planning(project_root)
     searching = app_settings.load().registry_search
-    outcome = {"searched": False, "off": False, "unreachable": False, "partial": False}
+    outcome: dict = {"searched": False, "off": False, "unreachable": False, "partial": False, "trust_notes": []}
     report: dict = {}
 
     def find_servers(keywords: list[str]) -> list[ServerSummary]:
@@ -795,6 +796,7 @@ def decompose(
             return []
         outcome["unreachable"] = result.unreachable
         outcome["partial"] = result.partial
+        outcome["trust_notes"] = list(result.notes)
         return result.servers
 
     try:
@@ -827,8 +829,13 @@ def _registry_notes(outcome: dict, report: dict) -> list[str]:
     if outcome["unreachable"]:
         return [REGISTRY_UNREACHABLE_NOTE]
     notes = [REGISTRY_PARTIAL_NOTE] if outcome["partial"] else []
+    # Story 4.3c: per keyword, servers found but not well-established
+    # enough, or that couldn't be checked.
+    trust_notes = list(outcome.get("trust_notes") or [])
+    notes.extend(trust_notes)
     if not report.get("found"):
-        notes.append(REGISTRY_NOTHING_NOTE)
+        if not trust_notes:
+            notes.append(REGISTRY_NOTHING_NOTE)
     elif report.get("second_pass") == "failed":
         notes.append(REGISTRY_PASS_FAILED_NOTE)
     elif not report.get("used_found"):

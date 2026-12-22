@@ -139,8 +139,9 @@ work.
     capability it covers and what this agent will use it for.
 - `missing_capabilities`: if the task needs a capability from an outside
   service that none of the developer's available MCP servers provides (for
-  example live prices, weather, or a third-party API), name each as a short
-  generic keyword of one to three words, at most 5 (e.g. "pokemon cards").
+  example live prices, weather, or a third-party API), name each as one
+  short generic word, at most 5 (e.g. "pokemon", "geolocation",
+  "payments").
   These keywords are searched for in a public registry, so never include
   project names, file names, people's names, code, or anything else from
   the intent or the project. Leave it empty when nothing is missing, and
@@ -604,7 +605,13 @@ def decompose_task(
     report["keywords"] = keywords
     if keywords and find_servers is not None:
         for server in find_servers(keywords):
-            if server.origin == "registry" and server.name not in available and server.name not in found:
+            # Story 4.3c: only servers that passed the trust gate.
+            if (
+                server.origin == "registry"
+                and server.trust is not None
+                and server.name not in available
+                and server.name not in found
+            ):
                 found[server.name] = server
     report["found"] = len(found)
     if found:
