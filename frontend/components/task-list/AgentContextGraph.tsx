@@ -112,7 +112,7 @@ function traversal(
 }
 
 const SOURCE_LABELS: Record<ContextGraphNode["source"], string> = {
-  // No MCP server is ever called yet (Epic 4), so say where the name comes from.
+  // Plans from before Story 4.1a could name a server that doesn't exist.
   mcp: "MCP server, named by the plan",
   local_docs: "Local docs",
   codebase_file: "Codebase file",
@@ -125,7 +125,8 @@ const SOURCE_LABELS: Record<ContextGraphNode["source"], string> = {
  * string if it's ever a value outside `SOURCE_LABELS` (e.g. a schema/backend
  * drift), rather than rendering `undefined`. */
 function sourceLabel(node: ContextGraphNode): ReactNode {
-  const label = SOURCE_LABELS[node.source] ?? node.source;
+  // Story 4.1a: a node with `mcp_server` uses one of the developer's own servers.
+  const label = node.source === "mcp" && node.mcp_server ? "Your MCP server" : (SOURCE_LABELS[node.source] ?? node.source);
   if (!node.source_ref) return label;
   return (
     <>

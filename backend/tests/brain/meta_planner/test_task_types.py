@@ -7,8 +7,17 @@ import pytest
 from anthropic import transform_schema
 from pydantic import ValidationError
 
-from brain.meta_planner.decompose import SYSTEM_PROMPT, MetaPlannerLLMError, decompose_task
-from brain.meta_planner.models import AgentSpec, DagBlueprint, PlannerOutput
+from brain.meta_planner.decompose import (
+    SYSTEM_PROMPT,
+    MetaPlannerLLMError,
+    decompose_task,
+)
+from brain.meta_planner.models import (
+    AgentSpec,
+    DagBlueprint,
+    PlannerOutput,
+    PlannerReply,
+)
 
 
 def _plan(**fields) -> dict:
@@ -45,7 +54,7 @@ def test_the_type_is_kept_in_the_plan(project_root, make_fake_client) -> None:
     plan = decompose_task("x", project_root, client, model="m")
 
     assert plan.agents[0].task_type == "coordinate"
-    assert client.messages.calls[0]["output_format"] is PlannerOutput
+    assert client.messages.calls[0]["output_format"] is PlannerReply
 
 
 def test_a_plan_in_the_wrong_form_is_a_planner_error(project_root, make_fake_client) -> None:
@@ -69,3 +78,13 @@ def test_the_planner_is_told_how_results_are_passed_on() -> None:
     assert "depends_on is the only way results are passed on" in prompt
     assert 'A "test" or "review" agent must depend on every agent whose work it tests or reviews' in prompt
     assert AgentSpec.model_fields["depends_on"].description.startswith("node_ids of other agents")
+
+
+def test_the_schema_says_mcp_nodes_name_a_listed_server() -> None:
+    """Story 4.1a: the Node schema is sent to Claude, so it must say mcp
+    nodes name a listed server, and that the server summary is ours."""
+    node = transform_schema(PlannerOutput)["$defs"]["Node"]["properties"]
+
+    assert "Your MCP servers" in node["source"]["description"]
+    assert "LLM-proposed" not in node["source"]["description"]
+    assert node["mcp_server"]["description"].startswith("Server-filled")

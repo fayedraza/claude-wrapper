@@ -326,6 +326,14 @@ def test_checklist_endpoint(api_client, mixed_blueprint, claude_dir, fake_redis)
         "required": True,
         "saved_grant": True,
         "pre_approved": True,
+        "configured_server": False,
+        "source_label": None,
+        "scope": None,
+        "status": None,
+        "tools": [],
+        "tools_truncated": False,
+        "uses_credentials": False,
+        "grant_name_only": False,
     }
 
 

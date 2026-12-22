@@ -162,9 +162,20 @@ class FakeClaude:
 
                 script = outer.script.get(agent_id)
                 if script:
-                    text(script.pop(0))
+                    step = script.pop(0)
+                    # Story 4.1b: a dict is a reply that uses tools,
+                    # {"text": ..., "tool_uses": [(id, name, input), ...]}.
+                    uses = step.get("tool_uses", []) if isinstance(step, dict) else []
+                    text(step.get("text", "") if isinstance(step, dict) else step)
                     self._event("content_block_stop", index=index)
-                    self._event("message_delta", delta={"stop_reason": "end_turn"}, usage={"output_tokens": 40})
+                    for n, (use_id, name, value) in enumerate(uses, start=index + 1):
+                        block = {"type": "tool_use", "id": use_id, "name": name, "input": {}}
+                        self._event("content_block_start", index=n, content_block=block)
+                        delta = {"type": "input_json_delta", "partial_json": json.dumps(value)}
+                        self._event("content_block_delta", index=n, delta=delta)
+                        self._event("content_block_stop", index=n)
+                    reason = "tool_use" if uses else "end_turn"
+                    self._event("message_delta", delta={"stop_reason": reason}, usage={"output_tokens": 40})
                     self._event("message_stop")
                     return
 
@@ -372,7 +383,8 @@ def test_stopping_a_finished_agent_changes_nothing(fake_redis, claude, start, pr
 
     before = get_run(fake_redis, run_id)
     assert before.status == "completed"
-    assert stop_agent(fake_redis, run_id, "b") == stop_run(fake_redis, run_id) == before
+    after_agent, after_run = stop_agent(fake_redis, run_id, "b"), stop_run(fake_redis, run_id)
+    assert after_agent.same_as(before) and after_run.same_as(before)
 
 
 def test_a_stop_saved_as_the_reply_arrives_wins_consistently(fake_redis, claude, start, project_root, monkeypatch) -> None:
@@ -645,7 +657,7 @@ def test_a_call_that_takes_too_long_puts_the_agent_in_trouble(fake_redis, claude
     _until(_in_trouble(fake_redis, run_id))
 
     view = _agents(fake_redis, run_id)["a"]
-    assert view.trouble_reason.startswith("Claude did not finish within")
+    assert view.trouble_reason.startswith("Claude did not finish one reply within")
     assert view.input_tokens == 500
     assert view.output_tokens >= len(PARTIAL.strip()) // 4
     assert view.tokens_estimated is True

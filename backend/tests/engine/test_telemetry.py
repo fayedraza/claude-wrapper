@@ -193,7 +193,7 @@ def test_estimates_are_saved_in_run_json_and_read_back(fake_redis, fake_agent_cl
 
     folder = project_root / save_run(fake_redis, run_id, project_root)
     saved = json.loads((folder / "run.json").read_text())
-    assert saved["version"] == 5
+    assert saved["version"] == 6
     assert [a["estimated_tokens"] for a in saved["agents"]] == [a.estimated_tokens for a in original]
 
     elsewhere = FakeRedis()

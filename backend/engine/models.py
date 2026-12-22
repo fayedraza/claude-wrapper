@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from brain.meta_planner.models import DagBlueprint, Node, TaskType
 from brain.meta_planner.preflight import PreflightDecision
@@ -80,6 +80,8 @@ class SavePreview(BaseModel):
     # With likely secrets hidden.
     files: list[SavedFile]
     secrets: list[SecretFinding]
+    # Plain notes about what the files hold (Story 4.1b: tool calls).
+    notes: list[str] = []
 
 
 class SaveRequest(BaseModel):
@@ -128,6 +130,53 @@ class EnteredNode(BaseModel):
     at: str
 
 
+# ok / error: it ran (or its server wasn't running). refused: never run (an
+# unknown tool, invalid input, over the limit), and not counted. cancelled:
+# stopped by you while it ran, so it may have run.
+ToolCallOutcome = Literal["ok", "error", "refused", "cancelled"]
+
+
+class ToolCallRecord(BaseModel):
+    """One MCP tool call an agent made (Story 4.1b). Summaries are short and
+    scrubbed of the server's configured secrets."""
+
+    # The server's name; empty when the agent named a tool it wasn't given.
+    server: str
+    tool: str
+    # As approved in Pre-Flight: the tool isn't declared read-only.
+    can_make_changes: bool = False
+    input_summary: str
+    outcome: ToolCallOutcome
+    result_summary: str
+    duration_seconds: float
+    at: str
+
+
+class ActiveToolCall(BaseModel):
+    """An MCP tool call running now (Story 4.1c). Live only: shown while
+    the agent executes, never saved in run files."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    server: str
+    tool: str
+    can_make_changes: bool = False
+    started_at: str
+
+
+# Why a server wasn't available to an agent's current or last call.
+UnavailableReason = Literal["failed_to_start", "not_configured", "moved_scope", "stopped"]
+
+
+class UnavailableServer(BaseModel):
+    """A server an agent's current or last call couldn't use (Story 4.1c).
+    The matching text is in `server_problems`."""
+
+    server: str
+    scope: str
+    reason_kind: UnavailableReason
+
+
 class RunAgentView(BaseModel):
     agent_id: str
     responsibility: str
@@ -145,6 +194,15 @@ class RunAgentView(BaseModel):
     # Every node it reported entering, in order, which may differ from the
     # plan (Story 3.4). Empty if it never reported.
     entered_nodes: list[EnteredNode] = []
+    # Every MCP tool call it made, in order (Story 4.1b), and its server
+    # problems (one that couldn't start, tools not offered), as plain text.
+    tool_calls: list[ToolCallRecord] = []
+    server_problems: list[str] = []
+    # The tool calls running now (Story 4.1c), while it executes; empty
+    # once it pauses or ends. Never saved in run files.
+    active_tool_calls: list[ActiveToolCall] = []
+    # The servers its current or last call couldn't use (Story 4.1c).
+    unavailable_servers: list[UnavailableServer] = []
     status: AgentStatus | None = None
     result: str | None = None
     error: str | None = None
@@ -210,4 +268,12 @@ class RunView(BaseModel):
     can_resume: bool = False
     # Why an unfinished run can't be resumed, when there is something to say.
     resume_note: str | None = None
+    # The backend's clock when this view was read (ISO 8601 UTC, Story
+    # 4.1c), so the page can time running calls by the backend's clock.
+    # Not part of what changed: compare views with `same_as`.
+    server_time: str | None = None
     agents: list[RunAgentView]
+
+    def same_as(self, other: RunView) -> bool:
+        """Equal apart from when each was read."""
+        return self.model_copy(update={"server_time": None}) == other.model_copy(update={"server_time": None})

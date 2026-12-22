@@ -42,6 +42,13 @@ const SOURCE_WORDS: Record<ContextGraphNode["source"], string> = {
   local_docs: "Local docs",
 };
 
+/** Story 4.1a: a node with `mcp_server` uses one of the developer's own
+ * servers; older plans' MCP nodes keep the plain label. */
+function sourceWords(node: ContextGraphNode): string {
+  if (node.source === "mcp" && node.mcp_server) return "Your MCP server";
+  return SOURCE_WORDS[node.source] ?? node.source;
+}
+
 interface DrawnNodeData extends Record<string, unknown> {
   node: ContextGraphNode;
   step: number | null;
@@ -111,7 +118,7 @@ function ContextNodeCard({ data }: NodeProps<DrawnNode>) {
         </span>
       )}
       <span className="truncate text-[9px] font-bold uppercase tracking-[0.04em] text-text2 dark:text-text2-dark" title={node.source_ref ?? undefined}>
-        {SOURCE_WORDS[node.source] ?? node.source}
+        {sourceWords(node)}
       </span>
       <span className="line-clamp-2 text-[12.5px] font-semibold leading-[1.3] text-text1 dark:text-text1-dark" title={node.topic}>
         {node.topic}
@@ -255,7 +262,7 @@ export default function ContextGraph({ agentId, nodes, flightPath, progress, tal
           ariaLabel: [
             step !== null ? `Route stop ${step}` : null,
             node.topic,
-            SOURCE_WORDS[node.source] ?? node.source,
+            sourceWords(node),
             // Words for what the plane shows: current and stopped are the
             // state itself.
             entry?.label,

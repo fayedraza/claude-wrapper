@@ -52,8 +52,9 @@ logger = logging.getLogger(__name__)
 
 OUTPUT_DIR_NAME = "claude-wrapper-output"
 # 2 added task types, 3 the flight path record, 4 each agent's approved
-# estimate, 5 each agent's pauses. Older files can still be read.
-FORMAT_VERSION = 5
+# estimate, 5 each agent's pauses, 6 each agent's MCP tool calls and server
+# problems. Older files can still be read.
+FORMAT_VERSION = 6
 MAX_RUN_FILE_BYTES = 20 * 1024 * 1024
 # Far beyond any real plan; they bound the work a hostile file can cause.
 MAX_AGENTS = 200
@@ -87,6 +88,28 @@ class SavedEnteredNode(_Strict):
 MAX_PAUSES = 1000
 
 
+# Far beyond any real run: the tool call limit is 50 per agent.
+MAX_TOOL_CALLS = 1000
+MAX_SERVER_PROBLEMS = 200
+
+
+class SavedToolCall(_Strict):
+    server: Annotated[str, Field(max_length=500)]
+    tool: Annotated[str, Field(max_length=500)]
+    can_make_changes: bool = False
+    input_summary: Annotated[str, Field(max_length=1000)]
+    outcome: Literal["ok", "error", "refused", "cancelled"]
+    result_summary: Annotated[str, Field(max_length=1000)]
+    duration_seconds: Seconds
+    at: Timestamp
+
+
+class SavedUnavailableServer(_Strict):
+    server: Annotated[str, Field(max_length=500)]
+    scope: Annotated[str, Field(max_length=50)]
+    reason_kind: Literal["failed_to_start", "not_configured", "moved_scope", "stopped"]
+
+
 class SavedAgent(_Strict):
     agent_id: AgentId
     responsibility: str
@@ -117,10 +140,17 @@ class SavedAgent(_Strict):
     # Format 5: each wait on the developer, [start, end]. Older files had
     # none recorded. A finished agent has no open pause.
     pauses: Annotated[list[tuple[Timestamp, Timestamp]], Field(max_length=MAX_PAUSES)] = []
+    # Format 6 (Story 4.1b): its MCP tool calls and server problems. Older
+    # files had none.
+    tool_calls: Annotated[list[SavedToolCall], Field(max_length=MAX_TOOL_CALLS)] = []
+    server_problems: Annotated[list[Annotated[str, Field(max_length=1000)]], Field(max_length=MAX_SERVER_PROBLEMS)] = []
+    # Also format 6 (Story 4.1c; format 6 was never released without it):
+    # the servers its last call couldn't use, as names, scopes and kinds.
+    unavailable_servers: Annotated[list[SavedUnavailableServer], Field(max_length=MAX_SERVER_PROBLEMS)] = []
 
 
 class SavedRun(_Strict):
-    version: Literal[1, 2, 3, 4, 5]
+    version: Literal[1, 2, 3, 4, 5, 6]
     run_id: RunId
     intent: str
     model: str
@@ -389,6 +419,7 @@ def preview_save(client: redis.Redis, run_id: str, project_root: Path) -> SavePr
         updating=updating,
         files=[SavedFile(path=path, bytes=len(text.encode())) for path, text in _render(hidden).items()],
         secrets=findings,
+        notes=[TOOL_CALLS_NOTE] if any(a.tool_calls for a in hidden.agents) else [],
     )
 
 
@@ -511,7 +542,8 @@ def _render(run: SavedRun) -> dict[str, str]:
         "",
         "---",
         "",
-        "Saved by Claude Wrapper. Agents only read files and replied with text; they changed nothing in the project.",
+        "Saved by Claude Wrapper. Agents read files, could use the MCP tools you approved, and replied with text; "
+        "they changed none of the project's files.",
         "To open or resume this run, open the project in Claude Wrapper and choose it under **Runs**.",
         "",
     ]
@@ -520,6 +552,18 @@ def _render(run: SavedRun) -> dict[str, str]:
         files[f"agents/{agent.agent_id}.md"] = _render_agent(run, agent)
     files["run.json"] = run.model_dump_json(indent=2) + "\n"
     return files
+
+
+def _tool_call_line(call: SavedToolCall) -> str:
+    name = _inline(f"{call.server}/{call.tool}" if call.server else call.tool)
+    changes = ", can make changes" if call.can_make_changes else ""
+    return (
+        f"- {_time(call.at)}: {name}{changes}: {call.outcome} ({call.duration_seconds:.1f} s). "
+        f"Input: {_inline(call.input_summary)}. Result: {_inline(call.result_summary)}"
+    )
+
+
+TOOL_CALLS_NOTE = "Includes summaries of tool calls to outside services."
 
 
 def _render_agent(run: SavedRun, agent: SavedAgent) -> str:
@@ -540,6 +584,17 @@ def _render_agent(run: SavedRun, agent: SavedAgent) -> str:
         lines.append("- **Files it could read:** " + ", ".join(_inline(f) for f in files))
     if agent.entered_nodes:
         lines.append("- **Context nodes entered:** " + " → ".join(_inline(e.node_id) for e in agent.entered_nodes))
+    if agent.server_problems:
+        lines += ["", "## MCP server problems", ""]
+        lines += [f"- {_inline(problem)}" for problem in agent.server_problems]
+    ran = [c for c in agent.tool_calls if c.outcome != "refused"]
+    refused = [c for c in agent.tool_calls if c.outcome == "refused"]
+    if ran:
+        lines += ["", "## Tool calls", ""]
+        lines += [_tool_call_line(c) for c in ran]
+    if refused:
+        lines += ["", "## Tool calls refused (not run)", ""]
+        lines += [_tool_call_line(c) for c in refused]
     if agent.error:
         lines += ["", "## Why it stopped", "", _inline(agent.error)]
     if agent.result:

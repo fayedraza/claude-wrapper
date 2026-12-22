@@ -24,6 +24,45 @@ export interface EnteredNode {
   at: string;
 }
 
+/** One MCP tool call an agent made (Story 4.1b). Summaries are short and
+ * scrubbed of the server's credentials. */
+export interface ToolCallRecord {
+  /** Empty when the agent named a tool it wasn't given. */
+  server: string;
+  tool: string;
+  /** As approved in Pre-Flight: the tool isn't declared read-only. */
+  can_make_changes?: boolean;
+  input_summary: string;
+  /** refused: never run (unknown tool, invalid input, over the limit).
+   * cancelled: stopped while it ran, so it may have run. */
+  outcome: "ok" | "error" | "refused" | "cancelled";
+  result_summary: string;
+  duration_seconds: number;
+  /** ISO 8601 UTC. */
+  at: string;
+}
+
+/** An MCP tool call running now (Story 4.1c). Live only: present while the
+ * agent executes, never saved. */
+export interface ActiveToolCall {
+  server: string;
+  tool: string;
+  can_make_changes: boolean;
+  /** ISO 8601 UTC. */
+  started_at: string;
+}
+
+/** Why a server wasn't available to an agent's current or last call. */
+export type UnavailableReason = "failed_to_start" | "not_configured" | "moved_scope" | "stopped";
+
+/** A server an agent's current or last call couldn't use (Story 4.1c). Its
+ * text is in `server_problems`. */
+export interface UnavailableServer {
+  server: string;
+  scope: string;
+  reason_kind: UnavailableReason;
+}
+
 export interface RunAgentView {
   agent_id: string;
   responsibility: string;
@@ -39,6 +78,15 @@ export interface RunAgentView {
   current_node?: string | null;
   /** Every node it reported entering, in order; may differ from the plan. */
   entered_nodes?: EnteredNode[];
+  /** Every MCP tool call it made, in order (Story 4.1b). Missing for older runs. */
+  tool_calls?: ToolCallRecord[];
+  /** Its MCP server problems, as plain text: one that couldn't start, tools not offered. */
+  server_problems?: string[];
+  /** The tool calls running now, in the order they started (Story 4.1c).
+   * Empty once it pauses or ends; missing for older runs. */
+  active_tool_calls?: ActiveToolCall[];
+  /** The servers its current or last call couldn't use (Story 4.1c). */
+  unavailable_servers?: UnavailableServer[];
   /** `null` until the agent starts; shown as "planned". */
   status: AgentStatus | null;
   result: string | null;
@@ -93,6 +141,9 @@ export interface RunView {
   finished_at: string | null;
   /** Why the run ended early when the engine ended it, e.g. a backend restart. */
   error?: string | null;
+  /** The backend's clock when this view was read (ISO 8601 UTC, Story
+   * 4.1c), so running calls are timed by the backend's clock. */
+  server_time?: string | null;
   /** The project's Git commit when the run started; null if unknown. */
   git_commit?: string | null;
   git_dirty?: boolean | null;
@@ -137,6 +188,8 @@ export interface SavePreview {
   files: { path: string; bytes: number }[];
   /** Text that looks like a credential; never the credential itself. */
   secrets: { kind: string; agent_id: string | null; starts_with: string }[];
+  /** Plain notes about what the files hold, e.g. tool call summaries (Story 4.1b). */
+  notes?: string[];
 }
 
 export interface ResumeAgent {

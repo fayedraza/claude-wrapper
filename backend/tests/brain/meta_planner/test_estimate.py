@@ -192,6 +192,24 @@ def test_non_file_nodes_cost_flat_and_mcp_adds_round_trips(make_node) -> None:
     assert after.flight_path == ["ctx", "tool", "docs"]
 
 
+def test_a_server_summary_on_an_mcp_node_costs_the_same_and_is_kept(make_node) -> None:
+    """Story 4.1a: the stored server summary doesn't change the estimate."""
+    from dynamic_tools.models import ServerSummary, ServerTool
+
+    summary = ServerSummary(name="github", scope="local", tools=[ServerTool(name="t", description="d" * 2000)])
+    plain = _agent("main", task_type="review").model_copy(
+        update={"nodes": [make_node("tool", required=True, source="mcp", source_ref="github")]}
+    )
+    with_summary = plain.model_copy(
+        update={"nodes": [plain.nodes[0].model_copy(update={"mcp_server": summary})]}
+    )
+
+    before, after = (estimate_plan(_plan(a), NOWHERE, MODEL).agents[0] for a in (plain, with_summary))
+
+    assert after.estimated_tokens == before.estimated_tokens
+    assert after.nodes[0].mcp_server == summary
+
+
 def test_codebase_file_and_resolving_local_docs_count_their_characters(tmp_path: Path, make_node) -> None:
     (tmp_path / "app.py").write_text("x" * 3000, encoding="utf-8")
     (tmp_path / "README.md").write_text("y" * 300, encoding="utf-8")

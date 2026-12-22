@@ -24,7 +24,9 @@ sets execution fields itself (AD-8).
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, create_model, model_validator
+
+from dynamic_tools.models import ServerSummary
 
 
 class Node(BaseModel):
@@ -54,15 +56,17 @@ class Node(BaseModel):
         description=(
             "Where this node's context comes from. 'codebase_file' only "
             "when the project snapshot shows real source files to cite -- "
-            "never invent a path for a new/empty codebase. 'mcp' is always "
-            "LLM-proposed (no real MCP registry exists yet)."
+            "never invent a path for a new/empty codebase. 'mcp' only for "
+            "an available server listed under 'Your MCP servers', named "
+            "exactly in source_ref."
         )
     )
     source_ref: str | None = Field(
         default=None,
         description=(
             "A concrete reference for this node's source, e.g. a real "
-            "relative file path when source='codebase_file'. May be null "
+            "relative file path when source='codebase_file', or the exact "
+            "name of an available listed MCP server when source='mcp'. May be null "
             "for sources with no single concrete reference."
         ),
     )
@@ -82,6 +86,12 @@ class Node(BaseModel):
             "unlike the computed flight-path/cost fields on AgentSpec, this "
             "value is used as-is, never overwritten server-side."
         ),
+    )
+
+    # Story 4.1a: the configured server an `mcp` node uses -- name, scope
+    # and tools, never its configuration. Always server-filled.
+    mcp_server: ServerSummary | None = Field(
+        default=None, description="Server-filled. Always null from the Meta-Planner."
     )
 
     # Execution/telemetry fields (AD-2): pre-provisioned, always unset by
@@ -226,3 +236,43 @@ class PlannedAgent(AgentSpec):
 
 class PlannerOutput(DagBlueprint):
     agents: list[PlannedAgent]
+
+
+# --- what Claude is asked to write ---------------------------------------------
+#
+# The planner reply schema holds only the fields the planner itself writes.
+# Every other field (estimates, flight paths, the MCP server summary, run
+# state) is filled in on the server afterwards. Sending the full models as the
+# structured-output schema made the compiled grammar too large for the API
+# ("The compiled grammar is too large"), and it would grow with every
+# server-side field. Field descriptions carry over from the models above.
+
+_NODE_FIELDS = ("node_id", "topic", "source", "source_ref", "neighbors", "required", "reason")
+_AGENT_FIELDS = ("node_id", "parent_id", "responsibility", "task_type", "depends_on", "nodes")
+_PLAN_FIELDS = ("intent", "agents", "missing_capabilities")
+
+
+def _reply_model(name: str, model: type[BaseModel], fields: tuple[str, ...], overrides: dict | None = None) -> type[BaseModel]:
+    """A model with only `fields` of `model` that it actually has, each with
+    its own annotation (or the override) and its Field info (description,
+    default)."""
+    overrides = overrides or {}
+    kept = {
+        field: (overrides.get(field, model.model_fields[field].annotation), model.model_fields[field])
+        for field in fields
+        if field in model.model_fields
+    }
+    return create_model(name, __doc__=model.__doc__, **kept)
+
+
+PlannerReplyNode = _reply_model("PlannerReplyNode", Node, _NODE_FIELDS)
+PlannerReplyAgent = _reply_model(
+    "PlannerReplyAgent", PlannedAgent, _AGENT_FIELDS, {"nodes": list[PlannerReplyNode]}
+)
+PlannerReply = _reply_model("PlannerReply", PlannerOutput, _PLAN_FIELDS, {"agents": list[PlannerReplyAgent]})
+
+
+def planner_output_from_reply(reply: BaseModel) -> "PlannerOutput":
+    """The full plan model from Claude's slim reply; server-filled fields take
+    their defaults and are set later."""
+    return PlannerOutput.model_validate(reply.model_dump())

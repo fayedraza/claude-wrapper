@@ -4,11 +4,13 @@ behaves per agent, and blueprint builders. Redis is the shared `fake_redis`
 
 from __future__ import annotations
 
+import copy
 import re
 import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+from dataclasses import dataclass, field
 from types import SimpleNamespace
 
 import pytest
@@ -25,6 +27,16 @@ def agent_id_of(kwargs: dict) -> str:
     return _AGENT_ID.search(kwargs["messages"][0]["content"]).group(1)
 
 
+@dataclass
+class ToolReply:
+    """A behavior's reply that uses tools (Story 4.1b): `uses` are
+    `(id, name, input)`; it may also write `text` first."""
+
+    uses: list[tuple[str, str, dict]] = field(default_factory=list)
+    text: str = ""
+    stop_reason: str = "tool_use"
+
+
 class FakeAgentClient:
     """`messages.create(**kwargs)` records kwargs, then runs the behavior
     registered for the calling agent: return a string (the reply text), a
@@ -39,11 +51,24 @@ class FakeAgentClient:
         self.messages = SimpleNamespace(create=self._create)
 
     def _create(self, **kwargs):
+        # The agent appends to its messages across tool rounds (Story 4.1b):
+        # record each call's own copy.
+        kwargs = {**kwargs, "messages": copy.deepcopy(kwargs["messages"])}
         with self._lock:
             self.calls.append(kwargs)
         agent_id = agent_id_of(kwargs)
         behavior = self.behaviors.get(agent_id, lambda _kw: f"{agent_id} done")
         reply = behavior(kwargs)
+        if isinstance(reply, ToolReply):
+            pieces = [reply.text] if reply.text else []
+            content = [SimpleNamespace(type="text", text=reply.text)] if reply.text else []
+            content += [SimpleNamespace(type="tool_use", id=i, name=n, input=v) for i, n, v in reply.uses]
+            return SimpleNamespace(
+                content=content,
+                usage=SimpleNamespace(input_tokens=11, output_tokens=7),
+                stop_reason=reply.stop_reason,
+                pieces=pieces,
+            )
         pieces = [reply] if isinstance(reply, str) else list(reply)
         return SimpleNamespace(
             content=[SimpleNamespace(type="text", text="".join(pieces))],
@@ -86,7 +111,10 @@ class _FakeStream:
     async def __aiter__(self):
         message = self._final()
         yield SimpleNamespace(type="message_start", message=SimpleNamespace(usage=message.usage))
-        for piece in getattr(message, "pieces", [block.text for block in message.content]):
+        pieces = getattr(message, "pieces", None)
+        if pieces is None:
+            pieces = [block.text for block in message.content]
+        for piece in pieces:
             self._sent.append(piece)
             yield SimpleNamespace(type="content_block_delta", delta=SimpleNamespace(type="text_delta", text=piece))
         yield SimpleNamespace(type="content_block_stop")

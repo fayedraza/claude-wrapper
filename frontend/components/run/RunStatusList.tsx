@@ -6,6 +6,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 
 import AgentContextGraph from "@/components/task-list/AgentContextGraph";
 import type { PlannedBlueprint } from "@/lib/meta-planner-api";
+import { activeCalls, callingText, toolCounts } from "@/lib/tool-activity";
 import {
   isRunFinished,
   runHref,
@@ -14,6 +15,7 @@ import {
   TERMINAL_STATUSES,
   type RunAgentView,
   type RunViewMode,
+  type ToolCallRecord,
 } from "@/lib/runs-api";
 import AgentGraphPanel from "./AgentGraphPanel";
 import ResumePanel from "./ResumePanel";
@@ -140,6 +142,8 @@ interface RunAgentRowProps {
   /** Open this agent's drawer (Stories 3.7 and 3.8), given the button to
    * return focus to. Its framing follows the agent's status. */
   onOpenDrawer?: (button: HTMLButtonElement) => void;
+  /** The backend's clock minus this browser's, in ms (`useRun`). */
+  clockOffset?: number;
 }
 
 // `key-task-list.html`: a live card that needs a decision gets a soft ring,
@@ -147,7 +151,62 @@ interface RunAgentRowProps {
 const TROUBLE_RING = "shadow-[0_2px_8px_rgba(0,0,0,.05),0_0_0_2px_rgba(255,140,66,.30)]";
 const QUESTION_RING = "shadow-[0_2px_8px_rgba(0,0,0,.05),0_0_0_2px_rgba(245,166,35,.32)]";
 
-function RunAgentRow({ runId, agent, runEnd, onViewGraph, onOpenDrawer }: RunAgentRowProps) {
+/** One recorded tool call, as plain text. */
+function toolCallText(call: ToolCallRecord): string {
+  const name = call.server ? `${call.server}/${call.tool}` : call.tool;
+  const changes = call.can_make_changes ? " (can make changes)" : "";
+  return `${name}${changes}: ${call.outcome}, ${call.duration_seconds.toFixed(1)} s. Input: ${call.input_summary}. Result: ${call.result_summary}`;
+}
+
+/** Story 4.1b: the agent's MCP tool calls -- those run and those refused,
+ * apart -- and its server problems, as plain text (the live view comes
+ * later). */
+function AgentToolActivity({ agent }: { agent: RunAgentView }) {
+  const calls = agent.tool_calls ?? [];
+  const ran = calls.filter((call) => call.outcome !== "refused");
+  const refused = calls.filter((call) => call.outcome === "refused");
+  const problems = agent.server_problems ?? [];
+  if (calls.length === 0 && problems.length === 0) return null;
+  const sections: { label: string; items: string[] }[] = [
+    { label: "MCP server problems", items: problems },
+    { label: `Tool calls (${ran.length})`, items: ran.map(toolCallText) },
+    { label: `Tool calls refused, not run (${refused.length})`, items: refused.map(toolCallText) },
+  ];
+  return (
+    <div className="mb-space-2 break-words text-small text-text1 dark:text-text1-dark">
+      {sections
+        .filter((section) => section.items.length > 0)
+        .map((section) => (
+          <div key={section.label} className="mb-space-2">
+            <p>{section.label}:</p>
+            <ul aria-label={`${section.label.replace(/ \(\d+\)$/, "")} of ${agent.agent_id}`} className="list-disc pl-space-4">
+              {section.items.map((item, index) => (
+                <li key={`${index}-${item}`}>{item}</li>
+              ))}
+            </ul>
+          </div>
+        ))}
+    </div>
+  );
+}
+
+/** Story 4.1c: the tool call it is making now (live), how many it has made
+ * and its server problems, as text on the row. Not a live region: nothing
+ * here is announced as it changes. */
+function AgentToolLine({ agent, clockOffset }: { agent: RunAgentView; clockOffset: number }) {
+  const calls = activeCalls(agent);
+  const now = useNow(calls.length > 0) + clockOffset;
+  const parts = [callingText(calls, now), ...toolCounts(agent)].filter((part): part is string => part !== null);
+  if (parts.length === 0) return null;
+  const text = parts.join(" · ");
+  return (
+    <p data-testid="agent-tools" title={text} className="mt-space-1 truncate text-label text-text2 dark:text-text2-dark">
+      {text}
+    </p>
+  );
+}
+
+function RunAgentRow({ runId, agent, runEnd, onViewGraph, onOpenDrawer, clockOffset = 0 }: RunAgentRowProps) {
   const [resultOpen, setResultOpen] = useState(false);
   // Always open on the canvas, which is where its details are shown.
   const [detailsOpen, setDetailsOpen] = useState(!onViewGraph);
@@ -282,6 +341,7 @@ function RunAgentRow({ runId, agent, runEnd, onViewGraph, onOpenDrawer }: RunAge
         >
           {summary}
         </p>
+        <AgentToolLine agent={agent} clockOffset={clockOffset} />
         {stop.error && !finished && (
           <p role="alert" className="mt-space-1 text-small text-status-failed dark:text-status-failed-dark">
             Not stopped. {stop.error}
@@ -315,6 +375,7 @@ function RunAgentRow({ runId, agent, runEnd, onViewGraph, onOpenDrawer }: RunAge
                 Uses results from: {agent.depends_on.join(", ")}
               </p>
             )}
+            <AgentToolActivity agent={agent} />
             <AgentContextGraph
               agentId={agent.agent_id}
               nodes={agent.nodes}
@@ -369,7 +430,7 @@ export default function RunStatusList({
   onResumePlan,
   currentProjectPath = null,
 }: RunStatusListProps) {
-  const { run, error, missing, reconnecting, retry, reload } = useRun(runId);
+  const { run, error, missing, reconnecting, retry, reload, clockOffset } = useRun(runId);
   const headingRef = useRef<HTMLHeadingElement>(null);
   // Read once, at mount: later renders must not steal focus.
   const focusOnOpenRef = useRef(focusOnOpen);
@@ -652,6 +713,7 @@ export default function RunStatusList({
                   runId={runId}
                   agent={agent}
                   runEnd={runEnd}
+                  clockOffset={clockOffset}
                   onViewGraph={(button) => {
                     graphOpenerRef.current = button;
                     setGraphAgentId(agent.agent_id);
@@ -692,6 +754,7 @@ export default function RunStatusList({
                 runId={runId}
                 agent={selected}
                 runEnd={runEnd}
+                clockOffset={clockOffset}
                 onOpenDrawer={(button) => openDrawer(selected.agent_id, button)}
               />
             </ul>

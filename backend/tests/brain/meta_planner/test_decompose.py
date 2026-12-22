@@ -8,12 +8,12 @@ import pytest
 from anthropic import APIConnectionError
 from pydantic import ValidationError
 
+from brain.claude_model import DEFAULT_MODEL
 from brain.meta_planner.decompose import (
     MetaPlannerLLMError,
     MetaPlannerValidationError,
     decompose_task,
 )
-from brain.claude_model import DEFAULT_MODEL
 from brain.meta_planner.estimate import OUTPUT_TOKENS, estimate_plan
 from brain.meta_planner.models import AgentSpec, DagBlueprint, Node
 
@@ -887,3 +887,7 @@ def test_decompose_task_rejects_three_agent_depends_on_cycle(project_root: Path,
 
     with pytest.raises(MetaPlannerLLMError, match="depends_on cycle: a -> b -> c -> a"):
         decompose_task("x", project_root, client)
+
+
+# ---- Story 4.1a: the developer's own MCP servers -------------------------
+

@@ -36,6 +36,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import anthropic
+import anyio.to_thread
 import redis
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -79,6 +80,10 @@ from brain.settings_router.models import (
 )
 from brain.settings_router.router import SettingsPathError, classify_request
 from brain.settings_router.summary import get_current_configuration
+from dynamic_tools import processes as mcp_processes
+from dynamic_tools.discovery import clean_text, discover_servers, known_servers
+from dynamic_tools.models import ConfiguredServer
+from dynamic_tools.scrub import scrub_known
 from engine.agent_call import AgentClientFactory
 from engine.errors import (
     AgentNotInTroubleError,
@@ -147,6 +152,13 @@ async def lifespan(app_: FastAPI) -> AsyncIterator[None]:
             logger.warning("Marked %d run(s) interrupted by a backend restart: %s", len(settled), ", ".join(settled))
     except Exception as exc:  # noqa: BLE001 -- startup must not depend on Redis
         logger.warning("Could not check for interrupted runs at startup: %s", exc)
+    try:
+        # Story 4.1b: MCP servers a previous process left running.
+        swept = await anyio.to_thread.run_sync(mcp_processes.sweep)
+        if swept:
+            logger.warning("Stopped %d MCP server process group(s) left by a restart", swept)
+    except Exception as exc:  # noqa: BLE001 -- startup must not depend on it
+        logger.warning("Could not stop MCP servers left by a restart: %s", exc)
     try:
         cleaned = git_ops.clean_up_after_restart()
         if cleaned:
@@ -637,6 +649,20 @@ def propose_settings(
         raise anthropic.AnthropicError(message) from exc
 
 
+def _servers_for_planning(project_root: Path) -> list[ConfiguredServer]:
+    """The project's MCP servers for the planner. Any failure to read or
+    start them means planning without servers, with a scrubbed warning,
+    never a 500."""
+    try:
+        return discover_servers(project_root)
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:  # noqa: BLE001 -- planning must not depend on MCP servers
+        detail = scrub_known(clean_text(str(exc)))[:200]
+        logger.warning("Planning without MCP servers: couldn't list them (%s: %s)", type(exc).__name__, detail)
+        return []
+
+
 @app.post("/api/meta-planner/decompose", response_model=PlannedBlueprint)
 def decompose(
     payload: DecomposeRequest,
@@ -649,16 +675,26 @@ def decompose(
     (main orchestrator + subagents). Story 3.1b: the blueprint is stored
     server-side (24 h) and returned with its `plan_id`.
 
-    No `.claude/` write and nothing executes. The project root is
+    No `.claude/` write and no agent runs. The project root is
     `claude_dir`'s parent -- the same repo root `get_claude_dir()` resolves
     relative to.
+
+    Story 4.1a: planning does start the project's approved configured MCP
+    servers (only those Claude Code would start, and the policy allows)
+    just to list their tools, then stops them, and gives the planner their
+    names and tools -- never their configuration. If that fails, planning
+    goes on without servers.
     """
     project_root = claude_dir.parent.resolve()
     # Check the plan store first, so a down Redis costs no Claude call.
     with redis_call():
         redis_client.ping()
+    # A blank intent is rejected before any server is started.
+    if not payload.intent.strip():
+        raise MetaPlannerValidationError("intent must not be blank")
+    mcp_servers = _servers_for_planning(project_root)
     try:
-        blueprint = decompose_task(payload.intent, project_root, client, model=model.model)
+        blueprint = decompose_task(payload.intent, project_root, client, model=model.model, mcp_servers=mcp_servers)
     except MetaPlannerLLMError as exc:
         message = model_rejection_message(exc.__cause__, model) if exc.__cause__ else None
         if message is None:
@@ -688,7 +724,13 @@ def preflight_checklist(
     project is current now."""
     plan = load_plan(redis_client, payload.plan_id)
     project_root = _plan_project(redis_client, payload.plan_id)
-    return build_checklist(agents_to_run(plan, load_resume_note(redis_client, payload.plan_id)), project_root / ".claude")
+    # Story 4.1a: servers from config and the discovery cache only --
+    # building the checklist never starts one.
+    return build_checklist(
+        agents_to_run(plan, load_resume_note(redis_client, payload.plan_id)),
+        project_root / ".claude",
+        known_servers(project_root),
+    )
 
 
 @app.post("/api/runs", response_model=StartRunResponse)
@@ -701,7 +743,8 @@ def create_run(
 ) -> StartRunResponse:
     """Story 3.1b: apply the Pre-Flight decisions to the stored plan, have
     the Engine provision the run, and dispatch its agents in the
-    background. Agents are read-only: no tools, no writes.
+    background. Agents never write project files; they may call the tools
+    of the MCP servers approved for them (Story 4.1b).
 
     Story 1.5a: the run works in the project its plan was made in, with
     that project's configured model, whatever project is current now."""

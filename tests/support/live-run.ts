@@ -214,3 +214,33 @@ export async function startRun(page: Page, first: unknown, options: StartOptions
   }
   return live;
 }
+
+// Story 4.1c: an approved MCP node for `server`, a call running now, and a
+// recorded call.
+export function mcpNode(server: string) {
+  return {
+    ...contextNodes[0],
+    node_id: `mcp-${server}`,
+    topic: `${server} server`,
+    source: 'mcp',
+    source_ref: server,
+    mcp_server: { name: server, scope: 'user', tools: [], uses_credentials: false },
+  };
+}
+
+export function activeCall(server: string, tool: string, startedAt: string, canMakeChanges = false) {
+  return { server, tool, can_make_changes: canMakeChanges, started_at: startedAt };
+}
+
+export function toolCall(server: string, tool: string, outcome: 'ok' | 'error' | 'refused' | 'cancelled') {
+  return {
+    server,
+    tool,
+    can_make_changes: false,
+    input_summary: '{"query": "login"}',
+    outcome,
+    result_summary: 'found: login',
+    duration_seconds: 1,
+    at: '2026-12-21T10:00:00Z',
+  };
+}

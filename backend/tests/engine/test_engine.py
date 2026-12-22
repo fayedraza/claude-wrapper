@@ -288,7 +288,11 @@ def test_agent_gets_approved_files_and_never_rejected_or_outside(fake_redis, fak
     assert "OPTIONAL_OPTED_IN" in prompt
     assert "x" * (MAX_FILE_CHARS + 1) not in prompt
     assert "truncated" in prompt
-    assert "github_bridge" in prompt and "not available in this version" in prompt
+    # Story 4.1b: a server that isn't one of the developer's own is named
+    # as unavailable; with no configured server, no tools are offered.
+    assert "- github_bridge: not available (it isn't one of the developer's configured MCP servers)" in prompt
+    assert "not available in this version" not in prompt
+    assert "tools" not in fake_agent_client.calls[0]
     assert "Overall intent:\nadd OAuth2 login" in prompt
     assert "a work" in prompt
     assert run.status == "completed"

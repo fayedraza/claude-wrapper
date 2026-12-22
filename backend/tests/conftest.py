@@ -220,6 +220,14 @@ def _isolate_claude_config(tmp_path_factory, monkeypatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _fresh_mcp_discovery() -> None:
+    """Story 4.1a: every test starts with no cached MCP tool lists."""
+    from dynamic_tools.discovery import clear_cache
+
+    clear_cache()
+
+
+@pytest.fixture(autouse=True)
 def fake_redis() -> FakeRedis:
     """Every gateway test gets an in-memory Redis instead of a real one."""
     fake = FakeRedis()

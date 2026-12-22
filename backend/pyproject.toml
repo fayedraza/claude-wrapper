@@ -8,6 +8,8 @@ dependencies = [
     "fastapi==0.141.1",
     "fastmcp>=3.4.5,<3.5.0",
     "langgraph==1.2.11",
+    "mcp>=1.29.1,<2",
+    "jsonschema>=4.26.0,<5",
     "langgraph-checkpoint-redis==0.7.0",
     "pydantic==2.13.5",
     "pyyaml==6.0.3",
