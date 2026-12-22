@@ -36,7 +36,14 @@ from dynamic_tools.models import ConfiguredServer, ServerSummary
 from dynamic_tools.registry import runs_on, sanitize_keywords
 
 from .estimate import estimate_plan
-from .models import AgentSpec, DagBlueprint, Node, PlannerOutput
+from .models import (
+    AgentSpec,
+    DagBlueprint,
+    Node,
+    PlannerOutput,
+    PlannerReply,
+    planner_output_from_reply,
+)
 from .secret_files import is_secret_path
 
 logger = logging.getLogger(__name__)
@@ -519,7 +526,7 @@ def _ask_planner(client: anthropic.Anthropic, model: str, user_content: str) -> 
             max_tokens=MAX_TOKENS,
             system=SYSTEM_PROMPT,
             messages=[{"role": "user", "content": user_content}],
-            output_format=PlannerOutput,
+            output_format=PlannerReply,
         )
     except TypeError as exc:
         # Mirrors classify_request: the SDK raises a bare TypeError (not an
@@ -537,6 +544,8 @@ def _ask_planner(client: anthropic.Anthropic, model: str, user_content: str) -> 
         # truncation, a refusal, or any response that isn't parseable text,
         # not just a type-checker artifact.
         raise MetaPlannerLLMError("Claude did not return structured output")
+    if isinstance(parsed, PlannerReply):
+        parsed = planner_output_from_reply(parsed)
     return parsed
 
 

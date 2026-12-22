@@ -7,8 +7,17 @@ import pytest
 from anthropic import transform_schema
 from pydantic import ValidationError
 
-from brain.meta_planner.decompose import SYSTEM_PROMPT, MetaPlannerLLMError, decompose_task
-from brain.meta_planner.models import AgentSpec, DagBlueprint, PlannerOutput
+from brain.meta_planner.decompose import (
+    SYSTEM_PROMPT,
+    MetaPlannerLLMError,
+    decompose_task,
+)
+from brain.meta_planner.models import (
+    AgentSpec,
+    DagBlueprint,
+    PlannerOutput,
+    PlannerReply,
+)
 
 
 def _plan(**fields) -> dict:
@@ -45,7 +54,7 @@ def test_the_type_is_kept_in_the_plan(project_root, make_fake_client) -> None:
     plan = decompose_task("x", project_root, client, model="m")
 
     assert plan.agents[0].task_type == "coordinate"
-    assert client.messages.calls[0]["output_format"] is PlannerOutput
+    assert client.messages.calls[0]["output_format"] is PlannerReply
 
 
 def test_a_plan_in_the_wrong_form_is_a_planner_error(project_root, make_fake_client) -> None:
