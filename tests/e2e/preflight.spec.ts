@@ -176,10 +176,6 @@ function foundRow() {
     host: null,
     version_note: 'Pins the package version; its dependencies may change.',
     blocked_by_policy: false,
-    // Story 4.3c: the GitHub signals it passed the trust gate with.
-    trust_line: '★ 1,234 · updated 3 weeks ago · MIT · github.com/ptcg/pokemon-tcg-mcp',
-    trust_repo: 'ptcg/pokemon-tcg-mcp',
-    part_of: null,
     setup_needs: [{ name: 'PTCG_API_KEY', description: 'API key from pokemontcg.io', kind: 'env' }],
     uses_credentials: true,
     tools: [],
@@ -297,46 +293,11 @@ test.describe('Pre-Flight checklist', () => {
     await expect(details).toContainText('Needed for: pokemon — auth-worker: Looks up card prices for the trade screen');
     await expect(details).toContainText('From the MCP Registry: Pokémon TCG card prices.');
     await expect(details).toContainText('Published by ptcg (GitHub) · version 1.2.0 · Runs on your machine (npm)');
-    await expect(details.getByTestId('found-server-trust')).toHaveText(
-      '★ 1,234 · updated 3 weeks ago · MIT · github.com/ptcg/pokemon-tcg-mcp',
-    );
     await expect(details.getByRole('link', { name: 'https://github.com/ptcg/pokemon-tcg-mcp' })).toBeVisible();
     await expect(details).toContainText('Its tools are listed when it starts. Approving lets the agent use any of them.');
     await expect(details).toContainText('Pins the package version; its dependencies may change.');
     await expect(details).toContainText('Runs third-party code on your machine with your permissions.');
     await expect(details).toContainText("⚠ Needs PTCG_API_KEY — API key from pokemontcg.io. You'll be asked for it during the run.");
-  });
-
-  test('[P1] a found server in a monorepo says which repository it is part of', async ({ page }) => {
-    // Story 4.3c: the repository's own signals apply.
-    const monorepo = {
-      ...foundRow(),
-      trust_line: '★ 71,234 · updated today · MIT · github.com/modelcontextprotocol/servers',
-      trust_repo: 'modelcontextprotocol/servers',
-      part_of: 'part of modelcontextprotocol/servers',
-    };
-    const dialog = await openChecklist(page, { list: withFound(monorepo), expectFooter: null });
-
-    await expect(dialog.getByTestId('found-server-trust')).toHaveText(
-      '★ 71,234 · updated today · MIT · github.com/modelcontextprotocol/servers · part of modelcontextprotocol/servers',
-    );
-  });
-
-  test('[P1] Pre-Flight says when found servers were not well-established or could not be checked', async ({ page }) => {
-    // Story 4.3c: servers below the bar are never offered.
-    const dialog = await openChecklist(page, {
-      list: {
-        ...checklist,
-        registry_notes: [
-          'Found 3 servers for pokemon, none well-established enough',
-          "Couldn't check 2 servers for geolocation (GitHub didn't answer)",
-        ],
-      },
-    });
-
-    const notes = dialog.getByRole('list', { name: 'MCP Registry search' });
-    await expect(notes).toContainText('Found 3 servers for pokemon, none well-established enough.');
-    await expect(notes).toContainText("Couldn't check 2 servers for geolocation (GitHub didn't answer).");
   });
 
   test('[P1] Pre-Flight says what the MCP Registry search came to', async ({ page }) => {

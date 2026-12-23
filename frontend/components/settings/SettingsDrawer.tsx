@@ -82,9 +82,9 @@ function RegistrySwitch() {
             Search the MCP Registry
           </p>
           <p id="registry-search-hint" className="mt-[2px] text-small leading-relaxed text-text2 dark:text-text2-dark">
-            When none of your own servers fits a task, planning searches the public MCP Registry. Only short
-            capability keywords are sent, never your task, files or code. Found servers are offered unticked in
-            Pre-Flight.
+            When none of your own servers fits a task, planning searches the public MCP Registry for companies&apos;
+            own servers. Only short service names are sent, never your task, files or code. The app&apos;s built-in
+            list of official servers is used either way, and community servers are never offered.
           </p>
         </div>
         <button

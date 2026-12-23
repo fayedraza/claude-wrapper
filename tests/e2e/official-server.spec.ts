@@ -5,7 +5,8 @@ import { test, expect, log } from '../support/merged-fixtures';
 // hosted on) is recommended and ticked in Pre-Flight, labelled
 // "official · hosted by <domain>", with the other servers for the same
 // capability collapsed under it; one that asks for a sign-in can't be
-// ticked. Example domains only. Every backend call is mocked with
+// ticked. Story 4.3e: the alternatives are other companies' own servers
+// (community servers are never offered). Example domains only. Every backend call is mocked with
 // page.route(): no real Claude call, registry or MCP server.
 
 const json = (body: unknown) => ({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
@@ -36,8 +37,8 @@ const plan = {
       depends_on: [],
       nodes: [
         mcpNode('notes', 'com.example/mcp', true),
-        mcpNode('notes_alt_2', 'io.github.ann/notes', false),
-        mcpNode('notes_alt_3', 'io.github.bob/notes', false),
+        mcpNode('notes_alt_2', 'com.ann/notes', false),
+        mcpNode('notes_alt_3', 'com.bob/notes', false),
       ],
       flight_path: ['notes'],
       estimated_tokens: 1000,
@@ -90,18 +91,17 @@ const officialRow = found('notes', 'com.example/mcp', {
   host: 'mcp.example.com',
   official: 'example.com',
   official_line: 'official · hosted by example.com',
-  trust_line: null,
   recommended: true,
   recommendation: "It is example.com's own server and has the note tools the step needs.",
 });
 
 const communityRow = (node_id: string, owner: string) =>
-  found(node_id, `io.github.${owner}/notes`, {
-    publisher: `${owner} (GitHub)`,
-    runs: 'Runs on your machine (npm)',
-    runs_locally: true,
-    trust_line: `★ 900 · updated 3 weeks ago · MIT · github.com/${owner}/notes`,
-    trust_repo: `${owner}/notes`,
+  found(node_id, `com.${owner}/notes`, {
+    publisher: `${owner}.com`,
+    runs: `Hosted at mcp.${owner}.com`,
+    host: `mcp.${owner}.com`,
+    official: `${owner}.com`,
+    official_line: `official · hosted by ${owner}.com`,
     alternative_of: 'notes',
   });
 
@@ -150,7 +150,6 @@ test.describe('Pre-Flight: official servers and recommendations', () => {
     await expect(dialog.getByTestId('found-server-recommended')).toHaveText('Recommended');
     const details = dialog.getByTestId('found-server-details').first();
     await expect(details.getByTestId('found-server-official')).toHaveText('official · hosted by example.com');
-    await expect(details.getByTestId('found-server-trust')).toHaveCount(0);
     await expect(details.getByTestId('found-server-recommendation')).toHaveText(
       "Recommended: It is example.com's own server and has the note tools the step needs.",
     );
@@ -161,15 +160,13 @@ test.describe('Pre-Flight: official servers and recommendations', () => {
 
     await log.step('The alternatives are collapsed, unticked, and can be ticked too');
     const alternatives = dialog.getByTestId('found-server-alternatives');
-    const ann = dialog.getByRole('checkbox', { name: /io\.github\.ann\/notes/ });
+    const ann = dialog.getByRole('checkbox', { name: /com\.ann\/notes/ });
     await expect(ann).toBeHidden();
-    await alternatives.getByText('2 other servers do this').click();
+    await alternatives.getByText('2 other services do this').click();
     await expect(ann).toBeVisible();
     await expect(ann).not.toBeChecked();
-    await expect(dialog.getByRole('checkbox', { name: /io\.github\.bob\/notes/ })).not.toBeChecked();
-    await expect(alternatives.getByTestId('found-server-trust').first()).toHaveText(
-      '★ 900 · updated 3 weeks ago · MIT · github.com/ann/notes',
-    );
+    await expect(dialog.getByRole('checkbox', { name: /com\.bob\/notes/ })).not.toBeChecked();
+    await expect(alternatives.getByTestId('found-server-official').first()).toHaveText('official · hosted by ann.com');
     await ann.check();
     await expect(official).toBeChecked();
 
@@ -201,12 +198,12 @@ test.describe('Pre-Flight: official servers and recommendations', () => {
     await expect(official).toBeDisabled();
   });
 
-  test('[P1] one alternative reads "1 other server does this"', async ({ page }) => {
+  test('[P1] one alternative reads "1 other service does this"', async ({ page }) => {
     const dialog = await open(page, [officialRow, communityRow('notes_alt_2', 'ann')], (route) =>
       route.fulfill(json(listedTools)),
     );
 
-    await expect(dialog.getByTestId('found-server-alternatives').locator('summary')).toHaveText('1 other server does this');
+    await expect(dialog.getByTestId('found-server-alternatives').locator('summary')).toHaveText('1 other service does this');
   });
 
   test('[P0] when the recommended server needs a sign-in, its alternatives open but none is ticked', async ({ page }) => {
@@ -222,8 +219,8 @@ test.describe('Pre-Flight: official servers and recommendations', () => {
     });
 
     const alternatives = dialog.getByTestId('found-server-alternatives');
-    await expect(alternatives.locator('summary')).toHaveText("Can't use the recommended server — 1 other server does this");
-    const ann = dialog.getByRole('checkbox', { name: /io\.github\.ann\/notes/ });
+    await expect(alternatives.locator('summary')).toHaveText("Can't use the recommended server — 1 other service does this");
+    const ann = dialog.getByRole('checkbox', { name: /com\.ann\/notes/ });
     await expect(ann).toBeVisible();
     await expect(ann).not.toBeChecked();
     await expect(dialog.getByRole('checkbox', { name: /com\.example\/mcp/ })).toBeDisabled();
@@ -263,7 +260,7 @@ test.describe('Pre-Flight: official servers and recommendations', () => {
 
     await expect(dialog.getByTestId('found-server-recommended')).toHaveText('Recommended');
     await expect(dialog.getByTestId('found-server-recommendation')).toHaveText('Recommended: Ranked first: most stars');
-    await expect(dialog.getByRole('checkbox', { name: /io\.github\.ann\/notes/ })).not.toBeChecked();
+    await expect(dialog.getByRole('checkbox', { name: /com\.ann\/notes/ })).not.toBeChecked();
     await expect(dialog.getByTestId('found-server-alternatives')).toHaveCount(0);
   });
 });

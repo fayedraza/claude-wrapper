@@ -1,31 +1,25 @@
-"""Finding public MCP servers in the official MCP Registry (Story 4.3a).
+"""Finding companies' own MCP servers in the official MCP Registry (Story 4.3a).
 
-Searching: each missing-capability keyword the planner named (sanitised to
-`[a-z0-9 -]`, at most 40 characters, at most 5 keywords) is split into
-words (Story 4.3c: the registry matches one word against server names);
-words under 3 characters and stopwords are dropped, and each word is
-searched once, at most 8, at
-`https://registry.modelcontextprotocol.io/v0/servers?search=<word>`, all
-in parallel, 5 seconds per request and 10 seconds in all (the GitHub
-checks included). Only those words are sent: never the intent, file names
-or code.
+Searching (Story 4.3e): each service word the planner named (sanitised to
+one lower-case word, at most 16 words) is searched on its own at
+`https://registry.modelcontextprotocol.io/v0/servers?search=<word>`, all in
+parallel, 5 seconds per request and 10 seconds in all. Only those words are
+sent: never the intent, file names or code. Words the app's built-in list
+(`official_list.py`) already knows are never searched.
 
-Kept: the latest version of each server, and only runnable ones -- an npm,
-pypi or oci package with stdio transport whose identifier and version pass
-strict patterns, or a streamable-http or sse remote at a plain https URL.
-Story 4.3c: each is ranked by how many of its keyword's words its name or
-description has, then by GitHub stars, and offered only if its GitHub
-repository passes the trust gate (`trust.py`): at most 5 per keyword and
-10 in all, after the gate. Story 4.3d: an official server (a two-label
-domain namespace hosted on that domain) skips the GitHub gate, runs only
-from its official remote, and is ranked first. Every text the registry
-returns is untrusted: cleaned and capped before it is stored or shown.
+Kept: per word, only that service's own official server (Story 4.3d): its
+registry name is a two-label domain namespace naming the word
+(`com.example/...` for "example"), and it is hosted on that domain; it runs
+only from that remote. Community servers are never offered, and no GitHub
+call is made. Every text the registry returns is untrusted: cleaned and
+capped before it is stored or shown.
 
 Running: a found server's `ServerConfig` is built here, at run time, from
-fixed templates only (`npx -y <pkg>@<ver>`, `uvx <pkg>==<ver>`,
-`docker run -i --rm -e VAR... <image>:<ver>`, or the remote URL), after
-checking the install spec against the same patterns again. Nothing here
-takes a command from Claude, the client or the registry.
+fixed templates only (the remote URL, or for a found server stored by an
+older plan, `npx -y <pkg>@<ver>`, `uvx <pkg>==<ver>` or
+`docker run -i --rm -e VAR... <image>:<ver>`), after checking the install
+spec against the same patterns again. Nothing here takes a command from
+Claude, the client or the registry.
 
 Tests point local packages at a stand-in server with
 `CLAUDE_WRAPPER_TEST_REGISTRY_COMMAND` (a JSON list: the command and its
@@ -44,7 +38,6 @@ import socket
 import threading
 import time
 import unicodedata
-from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -70,7 +63,7 @@ from .models import (
     ServerTool,
     SetupNeed,
 )
-from . import trust
+from . import official_list, trust
 from .scrub import secret_parts
 
 logger = logging.getLogger(__name__)
@@ -78,10 +71,7 @@ logger = logging.getLogger(__name__)
 REGISTRY_URL = "https://registry.modelcontextprotocol.io/v0/servers"
 REQUEST_TIMEOUT_SECONDS = 5.0
 OVERALL_TIMEOUT_SECONDS = 10.0
-MAX_KEYWORDS = 5
 MAX_KEYWORD_CHARS = 40
-MAX_PER_KEYWORD = 5
-MAX_FOUND = 10
 MAX_DESCRIPTION_CHARS = 300
 MAX_NEED_DESCRIPTION_CHARS = 200
 MAX_URL_CHARS = 300
@@ -119,20 +109,6 @@ def sanitize_keyword(text: str) -> str:
     folded = re.sub(r"[^a-z0-9 -]+", " ", folded)
     folded = " ".join(folded.split())[:MAX_KEYWORD_CHARS]
     return folded.strip(" -")
-
-
-def sanitize_keywords(keywords: Iterable[str]) -> list[str]:
-    """At most 5 distinct, non-empty sanitised keywords, in order."""
-    out: list[str] = []
-    for keyword in keywords:
-        if not isinstance(keyword, str):
-            continue
-        clean = sanitize_keyword(keyword)
-        if clean and clean not in out:
-            out.append(clean)
-        if len(out) == MAX_KEYWORDS:
-            break
-    return out
 
 
 def _text(value: Any, limit: int) -> str:
@@ -354,10 +330,10 @@ def _remote_spec(name: str, version: str, remote: Any) -> tuple[InstallSpec, lis
     return install, needs
 
 
-def summary_of(entry: Any, capability: str, allow_official: bool = True) -> ServerSummary | None:
+def summary_of(entry: Any, capability: str) -> ServerSummary | None:
     """A registry entry as the plan stores it, or None if it isn't the
-    latest version or can't be run. With `allow_official` False it is
-    never official (it goes through the GitHub gate instead)."""
+    latest version or can't be run. `official` is set only for a company's
+    own server (Story 4.3d); search keeps only those (Story 4.3e)."""
     if not isinstance(entry, dict):
         return None
     server = entry.get("server") if isinstance(entry.get("server"), dict) else entry
@@ -377,7 +353,7 @@ def summary_of(entry: Any, capability: str, allow_official: bool = True) -> Serv
     official: str | None = None
     # Story 4.3d: an official server runs only from its official remote,
     # never a package or another remote of the same entry.
-    found_official = trust.official_remotes(server) if allow_official else None
+    found_official = trust.official_remotes(server)
     for remote in found_official[1] if found_official is not None else []:
         spec = _remote_spec(name, version, remote)
         if spec is not None:
@@ -416,11 +392,12 @@ def summary_of(entry: Any, capability: str, allow_official: bool = True) -> Serv
 
 # ---- searching -----------------------------------------------------------
 
-# Story 4.3c: the registry matches a search word against server names, so
-# each keyword is searched one word at a time. Words too short or too
-# common to find anything useful are dropped.
-MAX_SEARCHES = 8
+# Story 4.3e: the planner names services ("notion", "slack"); each is one
+# word, searched on its own (the registry matches a word against server
+# names). Only that service's own official server is kept from the reply.
+MAX_SEARCHES = 16
 MIN_WORD_CHARS = 3
+# Too common to name a service.
 STOPWORDS = frozenset(
     """
     the and for with from into onto that this these those over under about
@@ -430,124 +407,83 @@ STOPWORDS = frozenset(
     to of in on at by an or is it as be
     """.split()
 )
-# At most this many candidates per keyword, and in all, are checked on
-# GitHub (unauthenticated: 60 requests an hour). Candidates are checked in
-# order of how well they match; among equal matches, those already cached
-# first, then in the registry's order.
-MAX_CHECKED_PER_KEYWORD = 10
-MAX_CHECKED = 30
-
-# Redis is used from these threads only, never on the event loop; one that
-# hangs doesn't hold up the search (or `asyncio.run`'s shutdown).
-_redis_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="github-cache")
+_SERVICE_WORD = re.compile(r"^[a-z0-9]{2,20}$")
 
 
-def words_of(keyword: str) -> list[str]:
-    """A sanitised keyword's search words: split on spaces and hyphens,
-    at least 3 characters, no stopwords, each once. A keyword with only
-    shorter words (e.g. "qr", "s3") is searched by its first 2-character
-    word that isn't a stopword."""
+MAX_SERVICE_TOKENS = 2
+
+
+def service_word(text: object) -> str:
+    """A service word as it may be looked up: the keyword sanitiser, then at
+    most 2 words joined ("Google Docs" is "googledocs"), 2 to 20 characters.
+    Anything longer is dropped, never truncated or squashed, so a phrase
+    from the intent can't become a search word."""
+    if not isinstance(text, str):
+        return ""
+    tokens = [t for t in re.split(r"[\s-]+", sanitize_keyword(text)) if t]
+    if not tokens or len(tokens) > MAX_SERVICE_TOKENS:
+        return ""
+    word = "".join(tokens)
+    return word if _SERVICE_WORD.match(word) else ""
+
+
+def searchable(word: str) -> bool:
+    """Whether a service word may be sent to the registry."""
+    return len(word) >= MIN_WORD_CHARS and word not in STOPWORDS
+
+
+def search_words(words: Iterable[str]) -> list[str]:
+    """The service words sent to the registry: sanitised, each once, at
+    least 3 characters, no stopwords, at most 16."""
     out: list[str] = []
-    split = [w for w in re.split(r"[\s-]+", sanitize_keyword(keyword)) if w]
-    for word in split:
-        if len(word) >= MIN_WORD_CHARS and word not in STOPWORDS and word not in out:
+    for raw in words:
+        word = service_word(raw)
+        if searchable(word) and word not in out:
             out.append(word)
-    if not out and all(len(w) < MIN_WORD_CHARS for w in split):
-        short = [w for w in split if len(w) == 2 and w not in STOPWORDS]
-        out = short[:1]
+        if len(out) == MAX_SEARCHES:
+            break
     return out
-
-
-def search_words(keywords: Iterable[str]) -> list[str]:
-    """Every keyword's words, each once, at most 8."""
-    out: list[str] = []
-    for keyword in keywords:
-        for word in words_of(keyword):
-            if word not in out and len(out) < MAX_SEARCHES:
-                out.append(word)
-    return out
-
-
-def _folded(text: str) -> str:
-    folded = unicodedata.normalize("NFKD", text)
-    return "".join(c for c in folded if not unicodedata.combining(c)).lower()
-
-
-def match_score(summary: ServerSummary, words: list[str]) -> int:
-    """How many of a keyword's words appear as whole words in a server's
-    name or description (case- and accent-insensitive)."""
-    text = _folded(f"{summary.name} {summary.description or ''}")
-    return sum(1 for word in words if re.search(rf"(?<![a-z0-9]){re.escape(word)}(?![a-z0-9])", text))
 
 
 @dataclass
 class SearchResult:
+    # Per service word searched, its own official server (capability and
+    # service are the word), in the order searched.
     servers: list[ServerSummary] = field(default_factory=list)
     # Every search failed (timeout, connection, 5xx, bad reply).
     unreachable: bool = False
     # Some searches failed, others answered.
     partial: bool = False
-    # Story 4.3c: per keyword, why servers found weren't offered.
-    notes: list[str] = field(default_factory=list)
+    # The words the registry answered (with or without a server).
+    answered: list[str] = field(default_factory=list)
 
 
-@dataclass
-class _Candidate:
-    summary: ServerSummary
-    score: int
-    repo: trust.GitHubRepo | None
-    # Its registry name's `io.github.<owner>` is the repository's owner.
-    owned: bool = False
-    # Its place in the registry's reply (official servers are ranked by it).
-    order: int = 0
-
-    @property
-    def official(self) -> bool:
-        return self.summary.official is not None
-
-
-def _matches(data: Any, word: str) -> list[_Candidate]:
-    """Every runnable latest-version server in a registry reply, each once
-    (not yet ranked or checked)."""
+def _official_of(data: Any, word: str) -> ServerSummary | None:
+    """The first runnable, latest-version official server in a registry
+    reply that is the searched service's own: its two-label domain
+    namespace names the word (`com.slack/...` for "slack") and it is hosted
+    on that domain. A company hosting a server for another service
+    (`ai.waystation/slack`) and every community server are never kept."""
     items = data.get("servers") if isinstance(data, dict) else None
-    found: list[_Candidate] = []
-    seen: set[str] = set()
     for item in items if isinstance(items, list) else []:
-        # An official server must be the searched service's own: the domain
-        # `waystation.ai` hosting a Slack server is not Slack's (`slack`).
-        summary = summary_of(item, word, allow_official=_is_service_of(item, word))
-        if summary is None or summary.name in seen:
+        if not _is_service_of(item, word):
             continue
-        seen.add(summary.name)
-        repo = _repo_of(item, summary)
-        # Story 4.3d: an official server needs no GitHub check.
-        owned = summary.official is None and repo is not None and trust.owner_matches(summary.name, repo.owner)
-        found.append(_Candidate(summary, 0, repo, owned))
-    return found
+        summary = summary_of(item, word)
+        if summary is not None and summary.official is not None:
+            return summary.model_copy(update={"service": word})
+    return None
 
 
 def _is_service_of(item: Any, word: str) -> bool:
     """Whether a registry entry's domain namespace names the searched word
-    itself (`com.slack/...` for "slack"), so an official server is that
-    service's own and not a third party hosting one for it."""
+    itself (`com.slack/...` for "slack")."""
     server = item.get("server") if isinstance(item, dict) and isinstance(item.get("server"), dict) else item
     name = server.get("name") if isinstance(server, dict) else None
     domain = trust.namespace_domain(name) if isinstance(name, str) else None
     return domain is not None and domain.split(".", 1)[0].casefold() == word.casefold()
 
 
-def _repo_of(item: Any, summary: ServerSummary) -> trust.GitHubRepo | None:
-    """The GitHub repository a registry entry names, flagged as a monorepo
-    when it points into a subfolder (in its URL or `subfolder` field)."""
-    repo = trust.github_repo(summary.repo_url)
-    if repo is None:
-        return None
-    server = item.get("server") if isinstance(item, dict) and isinstance(item.get("server"), dict) else item
-    repository = server.get("repository") if isinstance(server, dict) else None
-    return trust.with_subfolder(repo, repository.get("subfolder") if isinstance(repository, dict) else None)
-
-
-async def _search_one(client: httpx.AsyncClient, word: str) -> list[_Candidate]:
+async def _search_one(client: httpx.AsyncClient, word: str) -> ServerSummary | None:
     # Only the word is sent; the URL is built here, never taken from input.
     url = f"{REGISTRY_URL}?search={quote(word, safe='')}"
     async with client.stream("GET", url, timeout=REQUEST_TIMEOUT_SECONDS) as response:
@@ -557,7 +493,7 @@ async def _search_one(client: httpx.AsyncClient, word: str) -> list[_Candidate]:
             body += chunk
             if len(body) > MAX_RESPONSE_BYTES:
                 raise ValueError("the registry's reply was too large")
-    return _matches(json.loads(bytes(body)), word)
+    return _official_of(json.loads(bytes(body)), word)
 
 
 def _default_transport() -> httpx.AsyncBaseTransport | None:
@@ -578,58 +514,15 @@ async def _wait(tasks: list[asyncio.Future], timeout: float) -> set[asyncio.Futu
     return done
 
 
-async def _in_thread(fn: Callable[[], bool], timeout: float) -> bool:
-    """Run a blocking Redis call on the cache threads, waiting at most
-    `timeout`. False if it failed or took too long."""
-    if timeout <= 0:
-        return False
-    future = asyncio.get_running_loop().run_in_executor(_redis_pool, fn)
-    try:
-        return bool(await asyncio.wait_for(future, timeout))
-    except (TimeoutError, asyncio.TimeoutError):
-        logger.warning("The GitHub check cache was too slow; not using it for this search")
-        return False
-
-
-def _servers(count: int) -> str:
-    return "1 server" if count == 1 else f"{count} servers"
-
-
-@dataclass
-class _Tally:
-    """Per keyword: why candidates weren't offered."""
-
-    below: int = 0  # judged: no GitHub repo, owner mismatch, below the bar
-    unchecked: int = 0  # GitHub didn't answer (or rate-limited)
-    out_of_time: int = 0  # the budget ran out before the check was sent
-
-
-async def search(
-    keywords: list[str],
-    transport: httpx.AsyncBaseTransport | None = None,
-    github_transport: httpx.AsyncBaseTransport | None = None,
-    redis_client: Any | None = None,
-) -> SearchResult:
-    """Search the registry for each keyword's words, rank what is found by
-    how well it matches the keyword, and keep only servers that pass the
-    trust gate (`trust.py`), best match first, then most stars.
-    `redis_client` caches the GitHub checks."""
-    keywords = sanitize_keywords(keywords)
+async def search(words: list[str], transport: httpx.AsyncBaseTransport | None = None) -> SearchResult:
+    """Search the registry for each service word, in parallel (5 seconds per
+    request, 10 in all), and keep each service's own official server, if
+    it has one. Only the sanitised words are sent."""
     result = SearchResult()
-    words = search_words(keywords)
-    searched_for = {kw: [w for w in words_of(kw) if w in words] for kw in keywords}
-    for keyword, own in searched_for.items():
-        if not own:
-            result.notes.append(f"Didn't search for {keyword} (too general)")
+    words = search_words(words)
     if not words:
         return result
-    started = time.monotonic()
-
-    def remaining() -> float:
-        return OVERALL_TIMEOUT_SECONDS - (time.monotonic() - started)
-
     transport = transport if transport is not None else _default_transport()
-    by_word: dict[str, list[_Candidate]] = {}
     async with httpx.AsyncClient(
         transport=transport,
         timeout=REQUEST_TIMEOUT_SECONDS,
@@ -640,126 +533,24 @@ async def search(
         done = await _wait(list(tasks.values()), OVERALL_TIMEOUT_SECONDS)
         failed = 0
         for word, task in tasks.items():
-            exc = task.exception() if task in done else None
-            if task not in done or exc is not None:
+            exc = task.exception() if task in done and not task.cancelled() else None
+            if task not in done or task.cancelled() or exc is not None:
                 if exc is not None:
                     logger.warning("MCP Registry search failed: %s", type(exc).__name__)
                 failed += 1
                 continue
-            by_word[word] = task.result()
+            result.answered.append(word)
+            found = task.result()
+            if found is not None and found.name not in {s.name for s in result.servers}:
+                result.servers.append(found)
     result.unreachable = failed == len(tasks)
     result.partial = 0 < failed < len(tasks)
-
-    # Each keyword's candidates: from its words' searches, only those that
-    # match at least one of its words.
-    per_keyword: dict[str, list[_Candidate]] = {}
-    for keyword, own in searched_for.items():
-        seen: set[str] = set()
-        matched: list[_Candidate] = []
-        for word in own:
-            for candidate in by_word.get(word, []):
-                if candidate.summary.name in seen:
-                    continue
-                seen.add(candidate.summary.name)
-                summary = candidate.summary.model_copy(update={"capability": keyword})
-                score = match_score(summary, words_of(keyword))
-                if score > 0:
-                    matched.append(_Candidate(summary, score, candidate.repo, candidate.owned, len(matched)))
-        if matched:
-            per_keyword[keyword] = matched
-
-    # Cached answers first (Redis read once, off the event loop).
-    owned_keys = list(dict.fromkeys(c.repo.key for cs in per_keyword.values() for c in cs if c.owned and c.repo))
-    use_redis = redis_client is not None
-    if use_redis and owned_keys:
-        use_redis = await _in_thread(lambda: trust.read_redis(redis_client, owned_keys), remaining())
-
-    def is_cached(c: _Candidate) -> bool:
-        return c.repo is not None and trust.cached(c.repo.key) is not None
-
-    # Rank: best match, then already cached, then the registry's order.
-    for keyword, matched in per_keyword.items():
-        per_keyword[keyword] = sorted(matched, key=lambda c: (-c.score, not is_cached(c)))
-
-    # The repositories to check, within the caps; publishers who don't own
-    # their repository are never checked.
-    to_check: dict[str, trust.GitHubRepo] = {}
-    for matched in per_keyword.values():
-        for candidate in [c for c in matched if c.owned][:MAX_CHECKED_PER_KEYWORD]:
-            assert candidate.repo is not None
-            if candidate.repo.key not in to_check and len(to_check) < MAX_CHECKED:
-                to_check[candidate.repo.key] = candidate.repo
-    signals: dict[str, trust.RepoSignals | None] = {}
-    unsent: set[str] = set()
-    new: dict[str, trust.RepoSignals] = {}
-    if to_check:
-        cached_now = {key: trust.cached(key) for key in to_check}
-        signals.update({key: found for key, found in cached_now.items() if found is not None})
-        asking = {key: repo for key, repo in to_check.items() if key not in signals}
-        if asking and remaining() <= 0:
-            unsent.update(asking)
-        elif asking:
-            async with trust.client(github_transport) as github:
-                checks = {key: asyncio.ensure_future(trust.check(github, repo)) for key, repo in asking.items()}
-                done = await _wait(list(checks.values()), remaining())
-                for key, task in checks.items():
-                    ok = task in done and not task.cancelled() and task.exception() is None
-                    signals[key] = task.result() if ok else None
-                    if signals[key] is not None:
-                        new[key] = signals[key]
-    if use_redis and new:
-        await _in_thread(lambda: trust.write_redis(redis_client, new), remaining())
-
-    # The gate, then at most 5 per keyword and 10 in all, each once.
-    # Story 4.3d: ranked official first (in registry order), then by how
-    # well it matches, stars, and the most recent push.
-    offered: set[str] = set()
-    for keyword, matched in per_keyword.items():
-        passed: list[tuple[tuple, ServerSummary]] = []
-        tally = _Tally()
-        for candidate in matched:
-            if candidate.official:
-                passed.append(((0, candidate.order, 0, 0.0), candidate.summary))
-                continue
-            repo = candidate.repo
-            if repo is None or not candidate.owned:
-                tally.below += 1  # no GitHub repository, or not the publisher's
-                continue
-            if repo.key in unsent:
-                tally.out_of_time += 1
-                continue
-            if repo.key not in signals:
-                continue  # past the check caps: not judged
-            found = signals[repo.key]
-            if found is None:
-                tally.unchecked += 1
-            elif trust.passes(found) and trust.owner_matches(candidate.summary.name, found.slug.split("/", 1)[0]):
-                summary = candidate.summary.model_copy(update={"trust": trust.repo_trust(found, repo)})
-                passed.append(((1, -candidate.score, -found.stars, -trust.pushed_timestamp(found)), summary))
-            else:
-                tally.below += 1
-        passed.sort(key=lambda p: p[0])
-        kept = 0
-        for _, summary in passed:
-            if kept == MAX_PER_KEYWORD or len(result.servers) >= MAX_FOUND:
-                break
-            if summary.name in offered:
-                continue
-            offered.add(summary.name)
-            result.servers.append(summary)
-            kept += 1
-        if not passed and tally.below:
-            result.notes.append(f"Found {_servers(tally.below)} for {keyword}, none well-established enough")
-        if tally.unchecked:
-            result.notes.append(f"Couldn't check {_servers(tally.unchecked)} for {keyword} (GitHub didn't answer)")
-        if tally.out_of_time:
-            result.notes.append(f"Ran out of time checking {_servers(tally.out_of_time)} for {keyword}")
     return result
 
 
-def search_sync(keywords: list[str], redis_client: Any | None = None) -> SearchResult:
+def search_sync(words: list[str]) -> SearchResult:
     """`search`, from a worker thread (never inside a running event loop)."""
-    return asyncio.run(search(keywords, redis_client=redis_client))
+    return asyncio.run(search(words))
 
 
 # ---- running -------------------------------------------------------------
@@ -843,6 +634,9 @@ def _build(
     """Apply the fixed templates. `values` are the credentials (name ->
     value, or a `${VAR}` reference for a saved entry); `fixed` may replace
     a declared value (e.g. a declared-secret one by a reference)."""
+    if not offered(summary):
+        # Story 4.3e: a plan from before may hold a community server.
+        raise InvalidInstallSpec(NOT_OFFERED)
     install = check_install(summary.install)
     values = dict(values or {})
     given_env = [(n.name, values[n.name]) for n in summary.setup_needs if n.kind == "env" and n.name in values]
@@ -997,6 +791,23 @@ def asks_for_sign_in(exc: BaseException) -> bool:
     return False
 
 
+NOT_OFFERED = "No longer offered: not the service's own server"
+
+
+def offered(summary: ServerSummary) -> bool:
+    """Story 4.3e: whether a found server may still be used: a company's own
+    (from the list, or official in the registry). A community server a plan
+    from before holds never runs."""
+    return summary.origin != "registry" or summary.listed or summary.official is not None
+
+
+def signs_in_first(summary: ServerSummary) -> bool:
+    """Story 4.3e: a server from the built-in list that needs a sign-in, an
+    app's client ID or a token. Until Story 4.3f it is never contacted
+    before the run (its tools aren't listed) and can't be approved."""
+    return summary.listed and summary.auth is not None and summary.auth != "none"
+
+
 def clear_listings() -> None:
     with _listings_lock:
         _listings.clear()
@@ -1015,6 +826,11 @@ async def list_found_tools(
     cached = cached_listing(plan_id, summary.name)
     if cached is not None:
         return cached
+    if signs_in_first(summary) and summary.official is not None:
+        # Never contacted: its sign-in isn't something this app can do yet.
+        listing = FoundListing([], reason=official_list.blocked_note(summary), needs_sign_in=True)
+        _remember(plan_id, summary.name, listing)
+        return listing
     try:
         config = server_config(summary, None, project_root, blocks)
     except InvalidInstallSpec as exc:

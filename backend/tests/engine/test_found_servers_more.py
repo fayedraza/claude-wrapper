@@ -109,6 +109,7 @@ def hosted_server(url: str) -> ServerSummary:
         name=HOSTED,
         scope="run",
         origin="registry",
+        official="example.com",  # Story 4.3e: only a company's own server runs
         install=InstallSpec(registry_name=HOSTED, version="2.0.0", remote_url=url, remote_type="http"),
         setup_needs=[SetupNeed(name="Authorization", description="Bearer token", kind="header")],
         uses_credentials=True,

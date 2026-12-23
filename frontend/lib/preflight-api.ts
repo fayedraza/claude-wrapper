@@ -113,13 +113,6 @@ export interface PreflightItem {
   version_note?: string | null;
   /** The organisation's policy denies it: it can't be ticked. */
   blocked_by_policy?: boolean;
-  /** Story 4.3c: the GitHub signals it passed the trust gate with:
-   * "★ <stars> · updated <when> · <licence> · github.com/<owner>/<repo>". */
-  trust_line?: string | null;
-  /** Its GitHub repository, "owner/repo". */
-  trust_repo?: string | null;
-  /** In a subfolder of a repository (a monorepo): "part of <owner/repo>". */
-  part_of?: string | null;
   /** Story 4.3d: an official server (its registry namespace is the domain
    * it is hosted on): the domain, and "official · hosted by <domain>",
    * shown in place of the trust line. */
@@ -136,6 +129,39 @@ export interface PreflightItem {
    * ticked. `sign_in_note` says so. */
   needs_sign_in?: boolean;
   sign_in_note?: string | null;
+  /** Story 4.3e, a server from the app's built-in list: what it needs from
+   * you ("Needs a Slack sign-in"), and where to sign up (https, from the
+   * list). */
+  access_need?: string | null;
+  signup_url?: string | null;
+  /** The other services considered for this capability that have no
+   * official MCP server (`checked` false: that couldn't be checked). */
+  without_official?: OtherService[];
+  /** A community server a plan from before holds: it can't be ticked. */
+  not_offered?: boolean;
+  not_offered_note?: string | null;
+}
+
+/** Story 4.3e: a service considered that has no official MCP server. */
+export interface OtherService {
+  title: string;
+  /** False when whether it has one couldn't be checked. */
+  checked: boolean;
+}
+
+/** Story 4.3e: a capability with no official MCP server. A custom FastMCP
+ * server will be built for its API (Story 4.4); it can't be ticked. */
+export interface CustomServer {
+  need: string;
+  service: string;
+  title: string;
+  named: boolean;
+  /** "custom: <Title or service>". */
+  label: string;
+  note: string;
+  reason: string;
+  /** The other services considered, which have no official server either. */
+  without_official: OtherService[];
 }
 
 export interface PreflightAgentGroup {
@@ -149,6 +175,8 @@ export interface PreflightChecklist {
   other_servers?: OtherServer[];
   /** Story 4.3a: what planning's MCP Registry search came to. */
   registry_notes?: string[];
+  /** Story 4.3e: capabilities with no official server (placeholders). */
+  custom_servers?: CustomServer[];
 }
 
 export interface PreflightDecision {

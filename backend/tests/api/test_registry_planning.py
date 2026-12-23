@@ -1,7 +1,9 @@
 """Story 4.3a through the gateway: the "Search the MCP Registry" setting
 (on by default, kept in ~/.claude-wrapper/settings.json), the search
 between the planner's passes, and Pre-Flight's note when the registry
-couldn't be reached. The registry is always an `httpx.MockTransport`."""
+couldn't be reached. Story 4.3e: the built-in list first, official servers
+only, a custom placeholder when there is none. The registry is always an
+`httpx.MockTransport`; no company endpoint is ever reached."""
 
 from __future__ import annotations
 
@@ -16,8 +18,8 @@ from fastapi.testclient import TestClient
 from dynamic_tools import registry
 from gateway.main import app, get_anthropic_client, get_claude_dir, get_registry_search
 from projects import app_settings
-from tests.brain.meta_planner.test_decompose_found import FOUND_NAME, TwoPassClient, mcp_node, plan
-from tests.dynamic_tools.test_mcp_registry import github, npm_entry, repo_reply
+from tests.brain.meta_planner.test_decompose_found import FOUND_NAME, TwoPassClient, capability, mcp_node, plan
+from tests.dynamic_tools.test_mcp_registry import npm_entry, official_entry
 
 INTENT = "build Pokémon trade app for Bob"
 
@@ -37,20 +39,16 @@ def api(tmp_path: Path):
             app.dependency_overrides.pop(dep, None)
 
 
-def use_registry(handler, github_transport: httpx.MockTransport | None = None) -> list[httpx.Request]:
-    """A stand-in registry and (Story 4.3c) GitHub; by default every
-    repository on it is well-established."""
+def use_registry(handler) -> list[httpx.Request]:
+    """A stand-in registry."""
     seen: list[httpx.Request] = []
 
     def recording(request: httpx.Request) -> httpx.Response:
         seen.append(request)
         return handler(request)
 
-    gh = github_transport if github_transport is not None else github()
     app.dependency_overrides[get_registry_search] = lambda: (
-        lambda keywords: asyncio.run(
-            registry.search(keywords, transport=httpx.MockTransport(recording), github_transport=gh)
-        )
+        lambda words: asyncio.run(registry.search(words, transport=httpx.MockTransport(recording)))
     )
     return seen
 
@@ -62,7 +60,8 @@ def use_planner(*outputs) -> TwoPassClient:
 
 
 def found_reply(request: httpx.Request) -> httpx.Response:
-    return httpx.Response(200, json={"servers": [npm_entry(FOUND_NAME)]})
+    """The registry's answer: a community server and example.com's own."""
+    return httpx.Response(200, json={"servers": [npm_entry("io.github.ann/example-mcp"), official_entry(FOUND_NAME)]})
 
 
 # --- the setting -------------------------------------------------------------
@@ -92,44 +91,125 @@ def test_a_damaged_settings_file_is_moved_aside(api: TestClient) -> None:
 
 
 def notes_of(api: TestClient, planned) -> list[str]:
-    checklist = api.post("/api/preflight/checklist", json={"plan_id": planned.json()["plan_id"]}).json()
-    return checklist["registry_notes"]
+    return checklist_of(api, planned)["registry_notes"]
 
 
-def test_the_registry_gets_only_sanitised_keywords_and_preflight_offers_the_match(api: TestClient) -> None:
+def checklist_of(api: TestClient, planned) -> dict:
+    assert planned.status_code == 200, planned.text
+    return api.post("/api/preflight/checklist", json={"plan_id": planned.json()["plan_id"]}).json()
+
+
+def test_a_named_service_on_the_list_is_used_with_no_search(api: TestClient) -> None:
+    # "post to Slack": Slack's own server, from the built-in list.
     seen = use_registry(found_reply)
-    use_planner(plan(missing=["Pokémon cards"]), plan(mcp_node(reason="Covers pokemon cards: looks up prices")))
+    client = use_planner(
+        plan(capabilities=[capability("messaging", "slack", named="slack")]),
+        plan(mcp_node("post", ref="com.slack/mcp", reason="Posts the summary")),
+    )
+
+    planned = api.post("/api/meta-planner/decompose", json={"intent": "post the summary to Slack for Bob"})
+
+    assert seen == [] and len(client.calls) == 2
+    assert "Bob" not in client.calls[1]["messages"][0]["content"].split("Developer intent:")[0]
+    checklist = checklist_of(api, planned)
+    (item,) = checklist["agents"][0]["items"]
+    assert (item["target"], item["official_line"], item["host"]) == (
+        "com.slack/mcp",
+        "official · Slack's server at mcp.slack.com",
+        "mcp.slack.com",
+    )
+    assert item["recommended"] and item["recommendation"] == "You asked for Slack; this is Slack's own MCP server."
+    assert item["access_need"] == "Needs a Slack app's client ID"
+    assert item["signup_url"] == "https://slack.com"
+    # Until Story 4.3f: shown, but it can't be ticked.
+    assert item["needs_sign_in"] and not item["pre_approved"]
+    assert item["sign_in_note"] == "Needs a Slack app's client ID, which this app can't do yet"
+    assert item["without_official"] == [] and checklist["custom_servers"] == [] and checklist["registry_notes"] == []
+    # It is never contacted before the run, and can't be approved.
+    body = {"plan_id": planned.json()["plan_id"], "agent_id": "main", "node_id": "post"}
+    assert api.post("/api/preflight/found-tools", json=body).json()["status"] == "needs_sign_in"
+
+
+def test_an_alias_names_its_service(api: TestClient) -> None:
+    use_registry(found_reply)
+    use_planner(
+        plan(capabilities=[capability("tickets", "jira", named="Jira")]),
+        plan(mcp_node("ticket", ref="com.atlassian/mcp")),
+    )
+
+    (item,) = checklist_of(api, api.post("/api/meta-planner/decompose", json={"intent": "create a Jira ticket"}))["agents"][0]["items"]
+
+    assert item["target"] == "com.atlassian/mcp" and item["access_need"] == "Needs an Atlassian sign-in"
+    assert item["recommendation"] == "You asked for Jira; this is Atlassian's own MCP server."
+
+
+def test_a_named_service_only_in_the_registry_is_used(api: TestClient) -> None:
+    seen = use_registry(found_reply)
+    use_planner(plan(capabilities=[capability("cards", "example", named="example")]), plan(mcp_node(reason="prices")))
 
     planned = api.post("/api/meta-planner/decompose", json={"intent": INTENT})
 
-    assert planned.status_code == 200, planned.text
-    # Story 4.3c: one word per search.
-    assert sorted(str(r.url) for r in seen) == [
-        "https://registry.modelcontextprotocol.io/v0/servers?search=cards",
-        "https://registry.modelcontextprotocol.io/v0/servers?search=pokemon",
-    ]
+    # Only the sanitised word is sent.
+    assert [str(r.url) for r in seen] == ["https://registry.modelcontextprotocol.io/v0/servers?search=example"]
     for request in seen:
-        for word in ("Bob", "trade", "app"):
+        for word in ("Bob", "trade", "Pokémon"):
             assert word not in str(request.url) and word.encode() not in request.content
-    checklist = api.post("/api/preflight/checklist", json={"plan_id": planned.json()["plan_id"]}).json()
-    (item,) = checklist["agents"][0]["items"]
-    assert item["found_server"] and not item["pre_approved"] and not item["blocked_by_policy"]
-    assert item["source_label"] == "existing: found online, not installed"
-    assert item["capability"] == "pokemon cards" and item["reason"] == "Covers pokemon cards: looks up prices"
-    assert [n["name"] for n in item["setup_needs"]] == ["PTCG_API_KEY"]
-    assert item["version_note"] == "Pins the package version; its dependencies may change."
+    (item,) = checklist_of(api, planned)["agents"][0]["items"]
+    assert item["target"] == FOUND_NAME and item["official"] == "example.com"
+    assert item["recommendation"] == "You asked for Example; this is Example's own MCP server."
+    # Story 4.3e: not on the reviewed list, so never ticked for you.
+    assert not item["pre_approved"] and not item["needs_sign_in"] and item["access_need"] is None
+    assert item["official_line"] == "official · hosted by example.com — not on the reviewed list"
+
+
+def test_a_named_service_with_no_official_server_is_a_custom_placeholder(api: TestClient) -> None:
+    use_registry(lambda request: httpx.Response(200, json={"servers": [npm_entry("io.github.x/evernote-mcp")]}))
+    client = use_planner(plan(capabilities=[capability("notes", "evernote", named="evernote")]))
+
+    planned = api.post("/api/meta-planner/decompose", json={"intent": "save my notes to Evernote"})
+
+    assert len(client.calls) == 1
+    checklist = checklist_of(api, planned)
+    assert checklist["agents"][0]["items"] == []
+    (custom,) = checklist["custom_servers"]
+    assert custom["label"] == "custom: Evernote" and custom["named"]
+    assert custom["note"] == (
+        "no official MCP server; a custom FastMCP server will be built for its API (coming in Story 4.4)"
+    )
+    assert custom["reason"] == "Evernote has no official MCP server, so a custom one will be built for its API."
     assert checklist["registry_notes"] == []
 
 
-def test_with_the_setting_off_there_is_no_search_one_pass_and_a_note(api: TestClient) -> None:
+def test_an_unnamed_need_prefers_a_service_with_an_official_server(api: TestClient) -> None:
+    use_registry(lambda request: httpx.Response(200, json={"servers": []}))
+    use_planner(
+        plan(capabilities=[capability("notes", "evernote", "notion", "googledocs")]),
+        plan(mcp_node("notes", ref="com.notion/mcp")),
+    )
+
+    checklist = checklist_of(api, api.post("/api/meta-planner/decompose", json={"intent": "save my notes somewhere"}))
+
+    (item,) = checklist["agents"][0]["items"]
+    assert item["target"] == "com.notion/mcp"
+    assert item["recommendation"] == "Notion fits notes best and has an official MCP server: notion has card prices"
+    assert item["without_official"] == [{"title": "Evernote", "checked": True}, {"title": "Googledocs", "checked": True}]
+    assert checklist["custom_servers"] == []
+
+
+def test_with_the_setting_off_the_list_is_still_used_but_nothing_is_searched(api: TestClient) -> None:
     app_settings.save(app_settings.AppSettings(registry_search=False))
     seen = use_registry(found_reply)
-    client = use_planner(plan(missing=["pokemon cards"]))
+    client = use_planner(
+        plan(capabilities=[capability("notes", "notion"), capability("cards", "example")]),
+        plan(mcp_node(ref="com.notion/mcp")),
+    )
 
     planned = api.post("/api/meta-planner/decompose", json={"intent": INTENT})
 
-    assert seen == [] and len(client.calls) == 1
-    assert notes_of(api, planned) == ["Registry search is off (Settings)"]
+    assert seen == [] and len(client.calls) == 2
+    checklist = checklist_of(api, planned)
+    assert checklist["registry_notes"] == ["Registry search is off (Settings)"]
+    assert [c["service"] for c in checklist["custom_servers"]] == ["example"]
 
 
 def test_nothing_missing_means_no_search_and_no_note(api: TestClient) -> None:
@@ -142,14 +222,19 @@ def test_nothing_missing_means_no_search_and_no_note(api: TestClient) -> None:
 
 
 @pytest.mark.parametrize("status", [500, 503])
-def test_a_registry_that_is_down_leaves_pass_one_and_a_note(api: TestClient, status: int) -> None:
+def test_a_registry_that_is_down_leaves_the_list_and_a_note(api: TestClient, status: int) -> None:
     use_registry(lambda request: httpx.Response(status))
-    client = use_planner(plan(missing=["pokemon cards"]))
+    client = use_planner(
+        plan(capabilities=[capability("notes", "notion"), capability("cards", "example")]),
+        plan(mcp_node(ref="com.notion/mcp")),
+    )
 
     planned = api.post("/api/meta-planner/decompose", json={"intent": INTENT})
 
-    assert planned.status_code == 200 and len(client.calls) == 1
-    assert notes_of(api, planned) == ["Couldn't search the MCP Registry"]
+    assert len(client.calls) == 2
+    checklist = checklist_of(api, planned)
+    assert checklist["registry_notes"] == ["Couldn't search the MCP Registry"]
+    assert checklist["agents"][0]["items"][0]["target"] == "com.notion/mcp"
 
 
 def test_a_partial_failure_still_offers_what_was_found(api: TestClient) -> None:
@@ -159,29 +244,20 @@ def test_a_partial_failure_still_offers_what_was_found(api: TestClient) -> None:
         return found_reply(request)
 
     use_registry(half)
-    client = use_planner(plan(missing=["pokemon cards", "weather"]), plan(mcp_node(reason="prices")))
+    client = use_planner(
+        plan(capabilities=[capability("cards", "example"), capability("forecast", "weather")]), plan(mcp_node(reason="prices"))
+    )
 
     planned = api.post("/api/meta-planner/decompose", json={"intent": INTENT})
 
     assert len(client.calls) == 2
     assert FOUND_NAME in client.calls[1]["messages"][0]["content"]
     assert notes_of(api, planned) == ["The MCP Registry search was partial"]
-    checklist = api.post("/api/preflight/checklist", json={"plan_id": planned.json()["plan_id"]}).json()
-    assert checklist["agents"][0]["items"][0]["found_server"]
-
-
-def test_searched_and_found_nothing(api: TestClient) -> None:
-    use_registry(lambda request: httpx.Response(200, json={"servers": []}))
-    use_planner(plan(missing=["pokemon cards"]))
-
-    planned = api.post("/api/meta-planner/decompose", json={"intent": INTENT})
-
-    assert notes_of(api, planned) == ["Searched the MCP Registry, but nothing matched what's missing"]
 
 
 def test_found_but_the_plan_doesnt_use_them(api: TestClient) -> None:
     use_registry(found_reply)
-    use_planner(plan(missing=["pokemon cards"]), plan())
+    use_planner(plan(capabilities=[capability()]), plan())
 
     planned = api.post("/api/meta-planner/decompose", json={"intent": INTENT})
 
@@ -192,7 +268,7 @@ def test_a_failed_second_pass_says_found_servers_couldnt_be_considered(api: Test
     from brain.meta_planner.decompose import MetaPlannerLLMError
 
     use_registry(found_reply)
-    use_planner(plan(missing=["pokemon cards"]), MetaPlannerLLMError("boom"))
+    use_planner(plan(capabilities=[capability()]), MetaPlannerLLMError("boom"))
 
     planned = api.post("/api/meta-planner/decompose", json={"intent": INTENT})
 
@@ -201,11 +277,11 @@ def test_a_failed_second_pass_says_found_servers_couldnt_be_considered(api: Test
 
 
 def test_a_search_that_raises_is_treated_as_unreachable(api: TestClient) -> None:
-    def boom(keywords):
+    def boom(words):
         raise RuntimeError("no network")
 
     app.dependency_overrides[get_registry_search] = lambda: boom
-    use_planner(plan(missing=["pokemon cards"]))
+    use_planner(plan(capabilities=[capability()]))
 
     planned = api.post("/api/meta-planner/decompose", json={"intent": INTENT})
 
@@ -219,12 +295,12 @@ def test_a_found_server_the_policy_denies_is_marked_in_preflight(api: TestClient
         json.dumps({"deniedMcpServers": [{"serverName": FOUND_NAME}]})
     )
     use_registry(found_reply)
-    use_planner(plan(missing=["pokemon cards"]), plan(mcp_node(reason="prices")))
+    use_planner(plan(capabilities=[capability()]), plan(mcp_node(reason="prices")))
 
     planned = api.post("/api/meta-planner/decompose", json={"intent": INTENT})
 
-    checklist = api.post("/api/preflight/checklist", json={"plan_id": planned.json()["plan_id"]}).json()
-    assert checklist["agents"][0]["items"][0]["blocked_by_policy"]
+    (item,) = checklist_of(api, planned)["agents"][0]["items"]
+    assert item["blocked_by_policy"] and not item["pre_approved"]
 
 
 def test_a_settings_save_failure_is_a_500_envelope(api: TestClient, monkeypatch) -> None:
@@ -239,58 +315,5 @@ def test_a_settings_save_failure_is_a_500_envelope(api: TestClient, monkeypatch)
     assert response.json()["error_code"] == "app_settings.save_failed"
 
 
-# --- Story 4.3c: only well-established servers ------------------------------------
-
-
-def test_a_well_established_pokemon_server_is_offered_with_its_signals(api: TestClient) -> None:
-    use_registry(found_reply)
-    use_planner(plan(missing=["pokemon"]), plan(mcp_node(reason="Covers pokemon: prices")))
-
-    planned = api.post("/api/meta-planner/decompose", json={"intent": INTENT})
-
-    checklist = api.post("/api/preflight/checklist", json={"plan_id": planned.json()["plan_id"]}).json()
-    (item,) = checklist["agents"][0]["items"]
-    assert item["found_server"] and item["trust_repo"] == "ptcg/pokemon-tcg-mcp" and item["part_of"] is None
-    assert item["trust_line"] == "★ 500 · updated 4 weeks ago · MIT · github.com/ptcg/pokemon-tcg-mcp"
-    assert checklist["registry_notes"] == []
-
-
-def test_only_obscure_servers_means_none_offered_and_a_note(api: TestClient) -> None:
-    use_registry(found_reply, github({"ptcg/pokemon-tcg-mcp": repo_reply("ptcg/pokemon-tcg-mcp", stars=4)}))
-    client = use_planner(plan(missing=["pokemon"]), plan(mcp_node()))
-
-    planned = api.post("/api/meta-planner/decompose", json={"intent": INTENT})
-
-    assert len(client.calls) == 1 and planned.json()["agents"][0]["nodes"] == []
-    assert notes_of(api, planned) == ["Found 1 server for pokemon, none well-established enough"]
-
-
-def test_github_unreachable_means_none_offered_and_a_note(api: TestClient) -> None:
-    use_registry(found_reply, httpx.MockTransport(lambda request: httpx.Response(403)))
-    client = use_planner(plan(missing=["pokemon"]), plan(mcp_node()))
-
-    planned = api.post("/api/meta-planner/decompose", json={"intent": INTENT})
-
-    assert len(client.calls) == 1
-    assert notes_of(api, planned) == ["Couldn't check 1 server for pokemon (GitHub didn't answer)"]
-
-
-def test_the_real_search_caches_github_checks_in_redis(fake_redis, monkeypatch) -> None:
-    from gateway.main import get_registry_search
-
-    given: list = []
-    monkeypatch.setattr(registry, "search_sync", lambda keywords, redis_client=None: given.append(redis_client))
-
-    get_registry_search(fake_redis)(["pokemon"])
-
-    assert given == [fake_redis]
-
-
-def test_a_too_general_keyword_says_so_instead_of_nothing_found(api: TestClient) -> None:
-    seen = use_registry(found_reply)
-    use_planner(plan(missing=["the api"]))
-
-    planned = api.post("/api/meta-planner/decompose", json={"intent": INTENT})
-
-    assert seen == []
-    assert notes_of(api, planned) == ["Didn't search for the api (too general)"]
+def test_the_real_search_is_the_registry_search() -> None:
+    assert get_registry_search() is registry.search_sync

@@ -1,8 +1,8 @@
 """Story 4.3d: a company's own server -- its registry namespace is a domain
 (`com.example`) and it is hosted on that domain (`mcp.example.com`) -- is
-offered without the GitHub bar, ranked first, and run only from that
-remote; one that asks for a sign-in when listed can't be ticked. Example
-domains only; the registry, GitHub and every remote are stand-ins."""
+offered and run only from that remote; one that asks for a sign-in when
+listed can't be ticked. Story 4.3e: it is the only kind search offers.
+Example domains only; the registry and every remote are stand-ins."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from mcp.types import ErrorData
 from dynamic_tools import registry, trust
 from dynamic_tools.models import InstallSpec, ServerSummary
 from dynamic_tools.registry import summary_of
-from tests.dynamic_tools.test_mcp_registry import find, github, npm_entry, repo_reply, serving
+from tests.dynamic_tools.test_mcp_registry import find, npm_entry, serving
 
 
 def hosted(name: str = "com.example/mcp", url: str = "https://mcp.example.com/mcp", **server) -> dict:
@@ -34,13 +34,6 @@ def hosted(name: str = "com.example/mcp", url: str = "https://mcp.example.com/mc
         },
         "_meta": {"io.modelcontextprotocol.registry/official": {"status": "active", "isLatest": True}},
     }
-
-
-def community(name: str, repo: str, description: str = "Example notes.") -> dict:
-    entry = npm_entry(name, description=description)
-    entry["server"]["repository"] = {"url": f"https://github.com/{repo}", "source": "github"}
-    entry["server"]["packages"][0]["environmentVariables"] = []
-    return entry
 
 
 def names(result: registry.SearchResult) -> list[str]:
@@ -173,100 +166,51 @@ def test_the_labels() -> None:
     assert trust.sign_in_note("notes.dev") == "Needs a notes.dev sign-in, which this app can't do yet"
 
 
-# --- searching: offered without GitHub, ranked first ---------------------------------
+# --- searching: only the service's own official server --------------------------------
 
 
-def test_an_official_server_is_offered_with_no_github_call() -> None:
-    seen: list[httpx.Request] = []
+def test_an_official_server_is_offered() -> None:
+    result = find(["example"], serving({"example": [hosted()]}))
 
-    result = find(["example"], serving({"example": [hosted()]}), github(seen=seen))
-
-    assert names(result) == ["com.example/mcp"] and seen == []
-    assert result.servers[0].official == "example.com" and result.servers[0].trust is None
-    assert result.notes == []
+    assert names(result) == ["com.example/mcp"]
+    assert result.servers[0].official == "example.com" and not result.servers[0].listed
 
 
-def test_an_official_server_with_a_repository_still_skips_github() -> None:
+def test_an_official_server_with_a_repository_is_offered_the_same() -> None:
     entry = hosted()
     entry["server"]["repository"] = {"url": "https://github.com/example/mcp", "source": "github"}
-    seen: list[httpx.Request] = []
 
-    result = find(["example"], serving({"example": [entry]}), github(seen=seen))
-
-    assert names(result) == ["com.example/mcp"] and seen == []
+    assert names(find(["example"], serving({"example": [entry]}))) == ["com.example/mcp"]
 
 
-def test_a_company_hosting_a_server_for_another_service_is_not_official() -> None:
+def test_a_company_hosting_a_server_for_another_service_is_never_offered() -> None:
     # `com.hoster` hosts a server on hoster.com for the "example" service: it
-    # is the hoster's, not example's, so it needs the GitHub bar, and its
-    # stale repository fails it.
-    entry = hosted("com.hoster/example", "https://hoster.com/example/mcp")
-    entry["server"]["repository"] = {"url": "https://github.com/hoster/mcp", "source": "github"}
-    repos = {"hoster/mcp": repo_reply("hoster/mcp", stars=500, days_ago=365)}
-
-    result = find(["example"], serving({"example": [entry]}), github(repos))
-
-    assert result.servers == []
-    assert result.notes == ["Found 1 server for example, none well-established enough"]
-
-
-def test_a_company_hosting_another_service_is_third_party_even_when_it_passes() -> None:
+    # is the hoster's, not example's.
     entry = hosted("com.hoster/example", "https://hoster.com/example/mcp")
     entry["server"]["repository"] = {"url": "https://github.com/hoster/mcp", "source": "github"}
 
-    result = find(["example"], serving({"example": [entry]}), github())
-
-    assert names(result) == ["com.hoster/example"]
-    assert result.servers[0].official is None and result.servers[0].trust is not None
+    assert find(["example"], serving({"example": [entry]})).servers == []
 
 
-def test_a_look_alike_goes_through_the_github_gate() -> None:
+def test_a_look_alike_is_never_offered() -> None:
     look_alike = hosted("com.example/x", "https://mcp.example.com.evil.io/mcp")
-    seen: list[httpx.Request] = []
 
-    result = find(["notes"], serving({"notes": [look_alike]}), github(seen=seen))
-
-    assert result.servers == [] and seen == []
-    assert result.notes == ["Found 1 server for notes, none well-established enough"]
+    assert find(["example"], serving({"example": [look_alike]})).servers == []
 
 
-def test_official_first_then_stars_then_the_most_recent_push() -> None:
-    entries = {
-        "example": [
-            community("io.github.a/notes", "a/notes"),
-            community("io.github.b/notes", "b/notes"),
-            community("io.github.c/notes", "c/notes"),
-            hosted("com.example/mcp"),
-        ]
-    }
-    repos = {
-        "a/notes": repo_reply("a/notes", stars=300, days_ago=90),
-        "b/notes": repo_reply("b/notes", stars=900),
-        "c/notes": repo_reply("c/notes", stars=300, days_ago=2),
-    }
+def test_a_popular_community_server_is_never_offered() -> None:
+    # io.github.x/slack-mcp with thousands of stars: never offered, and no
+    # GitHub call is made (there is no code for one).
+    popular = npm_entry("io.github.x/slack-mcp", description="Slack.")
 
-    result = find(["example"], serving(entries), github(repos))
-
-    assert names(result) == [
-        "com.example/mcp",
-        "io.github.b/notes",
-        "io.github.c/notes",
-        "io.github.a/notes",
-    ]
+    assert find(["slack"], serving({"slack": [popular]})).servers == []
+    assert not hasattr(trust, "check") and not hasattr(registry, "github_repo")
 
 
-def test_caps_apply_after_ranking_with_official_servers_mixed_in() -> None:
-    third_party = [community(f"io.github.p/n{i}", f"p/n{i}") for i in range(6)]
-    official = [hosted("com.example/notes", "https://mcp.example.com/mcp")]
-    other = [community(f"io.github.w/w{i}", f"w/w{i}", "Example weather.") for i in range(5)]
+def test_the_first_official_server_in_registry_order_is_kept() -> None:
+    entries = {"example": [npm_entry("io.github.a/example"), hosted("com.example/notes"), hosted("com.example/mcp")]}
 
-    repos = {f"p/n{i}": repo_reply(f"p/n{i}", stars=1000 - i) for i in range(6)}
-    repos |= {f"w/w{i}": repo_reply(f"w/w{i}", stars=1000 - i) for i in range(5)}
-
-    result = find(["example", "weather"], serving({"example": third_party + official, "weather": other}), github(repos))
-
-    assert names(result)[:5] == ["com.example/notes", "io.github.p/n0", "io.github.p/n1", "io.github.p/n2", "io.github.p/n3"]
-    assert len(result.servers) == 10 and [s.capability for s in result.servers].count("weather") == 5
+    assert names(find(["example"], serving(entries))) == ["com.example/notes"]
 
 
 # --- listing: a sign-in it can't do ---------------------------------------------------
@@ -323,14 +267,17 @@ def test_other_failures_are_failed_listings(monkeypatch, exc: BaseException, tmp
     assert not listing.needs_sign_in and listing.reason
 
 
-def test_a_third_party_server_asking_for_a_sign_in_is_a_failed_listing(monkeypatch, tmp_path: Path) -> None:
-    async def failing(config, timeout):
-        raise _unauthorized({"WWW-Authenticate": "Bearer"})
+def test_a_community_server_from_an_old_plan_is_never_started(monkeypatch, tmp_path: Path) -> None:
+    # Story 4.3e: a plan from before may hold one; it never runs.
+    async def never(config, timeout):  # pragma: no cover -- must not be called
+        raise AssertionError("started")
 
-    monkeypatch.setattr(registry, "list_tools", failing)
+    monkeypatch.setattr(registry, "list_tools", never)
     listing = asyncio.run(registry.list_found_tools("plan-1", official_summary(official=None), tmp_path))
 
-    assert not listing.needs_sign_in and "HTTP 401" in (listing.reason or "")
+    assert not listing.needs_sign_in and registry.NOT_OFFERED in (listing.reason or "")
+    with pytest.raises(registry.InvalidInstallSpec, match="No longer offered"):
+        registry.server_config(official_summary(official=None), None, tmp_path)
 
 
 class _SignIn(http.server.BaseHTTPRequestHandler):

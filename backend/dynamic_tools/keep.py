@@ -213,11 +213,17 @@ class KeepPreview(BaseModel):
 # ---- names and variables -----------------------------------------------------
 
 
-def config_name(registry_name: str) -> str:
+def config_name(registry_name: str, service: str | None = None) -> str:
     """The name a found server gets in the config by default: the part after
-    the registry namespace, e.g. `io.github.ann/pokemon-tcg` -> `pokemon-tcg`."""
-    short = registry_name.rsplit("/", 1)[-1]
+    the registry namespace, e.g. `io.github.ann/pokemon-tcg` -> `pokemon-tcg`.
+    Story 4.3e: a server from the built-in list is named after its service
+    (`huggingface`), not `mcp`."""
+    short = service or registry_name.rsplit("/", 1)[-1]
     return _NAME_UNSAFE.sub("-", short).strip("-")[:100] or "server"
+
+
+def _default_name(summary: ServerSummary) -> str:
+    return config_name(summary.name, summary.service if summary.listed else None)
 
 
 def _as_var(name: str) -> str:
@@ -363,7 +369,7 @@ def kept_message(place: Place, name: str) -> str:
 
 def _offer(run_id: str, candidate: _Candidate, names: set[str], states: dict[str, dict]) -> KeepOffer:
     summary = candidate.summary
-    name = config_name(summary.name)
+    name = _default_name(summary)
     state = states.get(_field(candidate.key), {})
     base: dict[str, Any] = {
         "server": summary.name,
@@ -425,7 +431,7 @@ def dismiss(client: Any, run: Any, project_root: Path, server: str, scope: str =
 
 
 def _chosen_name(summary: ServerSummary, name: str | None, project_root: Path) -> str:
-    chosen = config_name(summary.name) if name is None else name.strip()
+    chosen = _default_name(summary) if name is None else name.strip()
     if not NAME_PATTERN.match(chosen):
         raise KeepNameError("Use letters, digits, - and _ only, at most 100 characters.")
     if chosen in configured_names(project_root):

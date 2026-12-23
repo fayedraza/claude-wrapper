@@ -81,10 +81,8 @@ class Node(BaseModel):
     required: bool = Field(
         description=(
             "Whether this agent actually needs this node to do its work "
-            "(true) or the node is merely supplementary/nice-to-have "
-            "(false). This is a semantic judgment call left to you -- "
-            "unlike the computed flight-path/cost fields on AgentSpec, this "
-            "value is used as-is, never overwritten server-side."
+            "(true) or it is merely supplementary (false). A judgment call "
+            "per node; used as-is."
         ),
     )
 
@@ -94,10 +92,9 @@ class Node(BaseModel):
     reason: str | None = Field(
         default=None,
         description=(
-            "Only for an mcp node using a server listed under 'Servers found "
-            "online': one short sentence (at most 200 characters) saying which "
-            "missing capability it covers and what this agent will use it for. "
-            "Null on every other node."
+            "Only for an mcp node using a server under 'Servers found online': one "
+            "short sentence on the capability it covers and what this agent uses it "
+            "for. Null otherwise."
         ),
     )
 
@@ -245,6 +242,10 @@ class DagBlueprint(BaseModel):
             "Always overwritten by `estimate.estimate_plan` -- never trust the LLM for this field."
         ),
     )
+    # Story 4.3e: the service chosen per missing capability. Server-filled.
+    service_choices: list["ServiceChoice"] = Field(
+        default_factory=list, description="Server-filled. Always empty from the Meta-Planner."
+    )
 
 
 class PlannedAgent(AgentSpec):
@@ -253,37 +254,65 @@ class PlannedAgent(AgentSpec):
     task_type: TaskType = Field(description="The kind of work this agent does.")
 
 
-class Recommendation(BaseModel):
-    """Story 4.3d: the planner's pick among the servers found online for one
-    capability. Checked server-side: an unknown name is ignored."""
+class ServiceCandidate(BaseModel):
+    """Story 4.3e: one service that could provide a missing capability."""
 
-    capability: str = Field(description="A capability under 'Servers found online'.")
-    recommended: str = Field(description="The exact name of the listed server that fits best.")
-    reason: str = Field(description="One sentence: why it fits what the step needs.")
+    service: str = Field(description="The service's name as one lower-case word, e.g. 'notion'.")
+    reason: str = Field(default="", description="One short line: why it fits.")
+
+
+class MissingCapability(BaseModel):
+    """Story 4.3e: a capability the task needs from an outside service that
+    none of the developer's servers provides. Sanitised server-side; only
+    these words are ever looked up."""
+
+    need: str = Field(description="One generic word, e.g. 'notes', 'messaging'.")
+    named_service: str | None = Field(
+        default=None, description="The service the developer named for it, as one word; else null."
+    )
+    candidates: list[ServiceCandidate] = Field(
+        default_factory=list,
+        description="Up to 4 services that could do it, best first. Only the named service when one is named.",
+    )
+
+
+class ServiceMention(BaseModel):
+    """A service the plan considered: its word and its title. `checked` is
+    False when no one could say whether it has an official server (the
+    registry was off, down, or the word too short to search)."""
+
+    service: str
+    title: str
+    checked: bool = True
+
+
+class ServiceChoice(BaseModel):
+    """Story 4.3e, server-filled: for one missing capability, the service
+    chosen and why. `server` is the name of its official server, or None:
+    then a custom FastMCP server will be built for its API (Story 4.4),
+    and Pre-Flight shows a placeholder row. `without_official` are the
+    other services considered that have no official server."""
+
+    need: str
+    service: str
+    title: str
+    named: bool = False
+    server: str | None = None
+    reason: str
+    without_official: list[ServiceMention] = Field(default_factory=list)
 
 
 class PlannerOutput(DagBlueprint):
     agents: list[PlannedAgent]
-    # Story 4.3a: capabilities the task needs that none of the developer's
-    # MCP servers provides, as single-word keywords for a registry search
-    # (Story 4.3c).
-    # Sanitised server-side; never stored with the plan.
-    missing_capabilities: list[str] = Field(
+    # Story 4.3e: per capability the task needs from an outside service, the
+    # services that could provide it. Sanitised server-side; never stored
+    # with the plan.
+    capabilities: list[MissingCapability] = Field(
         default_factory=list,
         description=(
-            "Capabilities the task needs from an outside service that none of "
-            "the listed MCP servers provides, each one short generic word "
-            "(e.g. 'pokemon', 'geolocation', 'payments'), plus the name of a "
-            "well-known service that provides it (e.g. 'stripe'), at most 5 in all. "
-            "Never a project name, file name, person, or code. Empty when "
-            "nothing is missing."
+            "Only for what the task needs from an outside service that none of the listed MCP "
+            "servers provides, at most 4. Words only: never a project, file, person or code."
         ),
-    )
-    # Story 4.3d: per capability, the found server the planner recommends.
-    # Validated server-side; never stored with the plan.
-    recommendations: list[Recommendation] = Field(
-        default_factory=list,
-        description="Only when 'Servers found online' are listed: one per capability.",
     )
 
 
@@ -298,7 +327,7 @@ class PlannerOutput(DagBlueprint):
 
 _NODE_FIELDS = ("node_id", "topic", "source", "source_ref", "neighbors", "required", "reason")
 _AGENT_FIELDS = ("node_id", "parent_id", "responsibility", "task_type", "depends_on", "nodes")
-_PLAN_FIELDS = ("intent", "agents", "missing_capabilities", "recommendations")
+_PLAN_FIELDS = ("intent", "agents", "capabilities")
 
 
 def _reply_model(
@@ -322,15 +351,22 @@ PlannerReplyNode = _reply_model("PlannerReplyNode", Node, _NODE_FIELDS, "One sub
 PlannerReplyAgent = _reply_model(
     "PlannerReplyAgent", PlannedAgent, _AGENT_FIELDS, "One agent of the plan.", {"nodes": list[PlannerReplyNode]}
 )
-PlannerReplyRecommendation = _reply_model(
-    "PlannerReplyRecommendation", Recommendation, ("capability", "recommended", "reason"), "A pick per capability."
+PlannerReplyCandidate = _reply_model(
+    "PlannerReplyCandidate", ServiceCandidate, ("service", "reason"), "A service that could do it."
+)
+PlannerReplyCapability = _reply_model(
+    "PlannerReplyCapability",
+    MissingCapability,
+    ("need", "named_service", "candidates"),
+    "A missing capability.",
+    {"candidates": list[PlannerReplyCandidate]},
 )
 PlannerReply = _reply_model(
     "PlannerReply",
     PlannerOutput,
     _PLAN_FIELDS,
     "The plan.",
-    {"agents": list[PlannerReplyAgent], "recommendations": list[PlannerReplyRecommendation]},
+    {"agents": list[PlannerReplyAgent], "capabilities": list[PlannerReplyCapability]},
 )
 
 
@@ -338,3 +374,7 @@ def planner_output_from_reply(reply: BaseModel) -> "PlannerOutput":
     """The full plan model from Claude's slim reply; server-filled fields take
     their defaults and are set later."""
     return PlannerOutput.model_validate(reply.model_dump())
+
+
+DagBlueprint.model_rebuild()
+PlannerOutput.model_rebuild()

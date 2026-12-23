@@ -8,6 +8,8 @@ import {
   getPreflightChecklist,
   listFoundTools,
   type FoundTools,
+  type CustomServer,
+  type OtherService,
   type PreflightChecklist as PreflightChecklistData,
   type OtherServer,
   type PreflightItem,
@@ -55,9 +57,9 @@ function isAlternative(item: PreflightItem, items: PreflightItem[]): boolean {
   return Boolean(item.alternative_of) && items.some((other) => other.node_id === item.alternative_of);
 }
 
-/** "N other servers do this", led by why when the row above can't be used. */
+/** "N other services do this", led by why when the row above can't be used. */
 function alternativesLine(item: PreflightItem, count: number, unusable: boolean): string {
-  const others = count === 1 ? "1 other server does this" : `${count} other servers do this`;
+  const others = count === 1 ? "1 other service does this" : `${count} other services do this`;
   if (!unusable) return others;
   return `${item.recommended ? "Can't use the recommended server" : "Can't use this server"} — ${others}`;
 }
@@ -77,6 +79,63 @@ type Listing =
 
 const POLICY_NOTE = "Blocked by your organisation's policy";
 
+/** Story 4.3e: only an https link (from the app's built-in list) is shown. */
+function isHttps(url: string | null | undefined): url is string {
+  if (!url) return false;
+  try {
+    return new URL(url).protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+/** Story 4.3e: a service considered that has no official MCP server. */
+function NoOfficialServer({ service }: { service: OtherService }) {
+  return (
+    <p data-testid="no-official-server" className="px-space-2 py-space-1 text-label text-text2 dark:text-text2-dark">
+      <span className="font-semibold text-text1 dark:text-text1-dark">{service.title}</span> —{" "}
+      {service.checked ? "no official server" : "not checked"}
+    </p>
+  );
+}
+
+/** Story 4.3e: a capability with no official MCP server: a custom FastMCP
+ * server will be built for its API (Story 4.4). Not tickable, and nothing is
+ * given to an agent for it. */
+function CustomServers({ servers }: { servers: CustomServer[] }) {
+  return (
+    <section aria-labelledby="preflight-custom-servers" className="border-t border-black/5 py-space-4 dark:border-white/10">
+      <h3 id="preflight-custom-servers" className="text-small font-bold text-text1 dark:text-text1-dark">
+        No official MCP server
+      </h3>
+      <ul className="mt-space-2 flex flex-col gap-space-2">
+        {servers.map((server) => (
+          <li key={`${server.need}\u0000${server.service}`} data-testid="custom-server" className="text-label">
+            <p className="text-text1 dark:text-text1-dark">
+              <span className="font-mono text-[13px] font-semibold">{server.label}</span> — {server.note}
+            </p>
+            <p className="text-text2 dark:text-text2-dark">
+              Needed for: {server.need} — {server.reason}
+            </p>
+            {server.without_official.length > 0 && (
+              <details className="mt-space-1 rounded-md border border-black/10 dark:border-white/10">
+                <summary className="cursor-pointer rounded-sm px-space-2 py-space-1 font-semibold text-text1 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 dark:text-text1-dark">
+                  {server.without_official.length === 1
+                    ? "1 other service does this"
+                    : `${server.without_official.length} other services do this`}
+                </summary>
+                {server.without_official.map((other) => (
+                  <NoOfficialServer key={other.title} service={other} />
+                ))}
+              </details>
+            )}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 /** Story 4.3d: the sign-in an official server asked for, from the checklist
  * or from listing it; null if it didn't. */
 function signInNote(item: PreflightItem, listing: Listing | undefined): string | null {
@@ -90,7 +149,7 @@ function signInNote(item: PreflightItem, listing: Listing | undefined): string |
 /** A found server that can't be ticked: the policy denies it, or it needs
  * a sign-in this app can't do yet. */
 function cantTick(item: PreflightItem, listing: Listing | undefined): boolean {
-  return item.blocked_by_policy === true || signInNote(item, listing) !== null;
+  return item.blocked_by_policy === true || item.not_offered === true || signInNote(item, listing) !== null;
 }
 
 /** Story 4.3a: why a found server is offered, what it says it does, who
@@ -134,10 +193,24 @@ function FoundServerDetails({
           {item.official_line}
         </p>
       )}
-      {!item.official_line && item.trust_line && (
-        <p data-testid="found-server-trust">
-          {item.trust_line}
-          {item.part_of ? ` · ${item.part_of}` : ""}
+      {/* Story 4.3e: shown on its own only when the sign-in note doesn't
+          already say it. */}
+      {item.access_need && !signIn?.startsWith(item.access_need) && (
+        <p data-testid="found-server-access-need" className="font-semibold text-text1 dark:text-text1-dark">
+          {item.access_need}
+        </p>
+      )}
+      {isHttps(item.signup_url) && (
+        <p data-testid="found-server-signup">
+          No account? Sign up at{" "}
+          <a
+            href={item.signup_url ?? undefined}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="break-all text-accent underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+          >
+            {item.signup_url}
+          </a>
         </p>
       )}
       {item.version_note && <p>{item.version_note}</p>}
@@ -156,6 +229,11 @@ function FoundServerDetails({
       )}
       {item.blocked_by_policy && (
         <p className="font-semibold text-status-trouble dark:text-status-trouble-dark">{POLICY_NOTE}</p>
+      )}
+      {item.not_offered && (
+        <p data-testid="found-server-not-offered" className="font-semibold text-status-trouble dark:text-status-trouble-dark">
+          {item.not_offered_note ?? "No longer offered: not the service's own server"}
+        </p>
       )}
       {signIn && (
         <p data-testid="found-server-sign-in" className="font-semibold text-status-trouble dark:text-status-trouble-dark">
@@ -176,7 +254,7 @@ function FoundServerDetails({
           {need.description ? ` — ${need.description}` : ""}. You&apos;ll be asked for it during the run.
         </p>
       ))}
-      {(needs.length > 0 || !listing) && !item.blocked_by_policy && !signIn && <p>{FOUND_TOOLS_NOTE}</p>}
+      {(needs.length > 0 || !listing) && !item.blocked_by_policy && !item.not_offered && !signIn && <p>{FOUND_TOOLS_NOTE}</p>}
       {listing?.phase === "listing" && <p role="status">Starting it to list its tools…</p>}
       {listing?.phase === "error" && (
         <p role="alert" className="font-semibold text-status-failed dark:text-status-failed-dark">
@@ -471,7 +549,9 @@ export default function PreflightChecklist({
         // recommended one) lists its tools straight away, as if ticked.
         for (const item of ticked) {
           const keyless = (item.setup_needs ?? []).length === 0;
-          if (isFoundServer(item) && keyless && !item.blocked_by_policy && !item.needs_sign_in) listTools(item);
+          if (isFoundServer(item) && keyless && !item.blocked_by_policy && !item.needs_sign_in && !item.not_offered) {
+            listTools(item);
+          }
         }
       })
       .catch((error: unknown) => {
@@ -489,6 +569,7 @@ export default function PreflightChecklist({
   const groups = checklistState.phase === "loaded" ? checklistState.checklist.agents : [];
   const otherServers = checklistState.phase === "loaded" ? (checklistState.checklist.other_servers ?? []) : [];
   const registryNotes = checklistState.phase === "loaded" ? (checklistState.checklist.registry_notes ?? []) : [];
+  const customServers = checklistState.phase === "loaded" ? (checklistState.checklist.custom_servers ?? []) : [];
   const listingNow = Object.values(listings).some((listing) => listing.phase === "listing");
   const allItems = groups.flatMap((group) => group.items);
   const approvedCount = allItems.filter((item) => approved.has(itemKey(item))).length;
@@ -589,6 +670,9 @@ export default function PreflightChecklist({
     const configured = isConfiguredServer(item);
     const foundOnline = isFoundServer(item);
     const leadUnusable = foundOnline && cantTick(item, listings[key]);
+    // Story 4.3e: the services considered that have no official server.
+    const withoutOfficial = foundOnline ? (item.without_official ?? []) : [];
+    const otherCount = alternatives.length + withoutOfficial.length;
     return (
       <div key={key}>
         <label
@@ -678,18 +762,23 @@ export default function PreflightChecklist({
             onToggleTool={(tool, on) => toggleTool(item, tool, on)}
           />
         )}
-        {alternatives.length > 0 && (
+        {otherCount > 0 && (
           <details
             data-testid="found-server-alternatives"
             // Story 4.3d: when this row can't be used, the others are shown
             // straight away (none is ticked for you).
-            open={leadUnusable}
+            open={leadUnusable && alternatives.length > 0}
             className="mb-space-2 ml-[38px] rounded-md border border-black/10 dark:border-white/10"
           >
             <summary className="cursor-pointer rounded-sm px-space-2 py-space-1 text-label font-semibold text-text1 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 dark:text-text1-dark">
-              {alternativesLine(item, alternatives.length, leadUnusable)}
+              {alternativesLine(item, otherCount, leadUnusable && alternatives.length > 0)}
             </summary>
-            <div className="flex flex-col gap-[2px]">{alternatives.map((alternative) => renderItem(alternative))}</div>
+            <div className="flex flex-col gap-[2px]">
+              {alternatives.map((alternative) => renderItem(alternative))}
+              {withoutOfficial.map((other) => (
+                <NoOfficialServer key={other.title} service={other} />
+              ))}
+            </div>
           </details>
         )}
       </div>
@@ -807,6 +896,8 @@ export default function PreflightChecklist({
               </section>
             );
           })}
+
+          {customServers.length > 0 && <CustomServers servers={customServers} />}
 
           {otherServers.length > 0 && <OtherServers servers={otherServers} />}
         </div>

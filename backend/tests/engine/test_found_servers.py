@@ -107,6 +107,7 @@ def found(needs: bool = True, **install) -> ServerSummary:
         name=NAME,
         scope="run",
         origin="registry",
+        official="example.com",  # Story 4.3e: only a company's own server runs
         install=InstallSpec(
             registry_name=NAME,
             version="1.2.0",
@@ -368,6 +369,7 @@ def hosted_server(url: str, needs: bool) -> ServerSummary:
         name="com.example/cards",
         scope="run",
         origin="registry",
+        official="example.com",  # Story 4.3e: only a company's own server runs
         install=InstallSpec(registry_name="com.example/cards", version="2.0.0", remote_url=url, remote_type="http"),
         setup_needs=[SetupNeed(name="Authorization", description="Bearer token", kind="header")] if needs else [],
         uses_credentials=needs,

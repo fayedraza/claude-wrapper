@@ -1,35 +1,23 @@
-"""Story 4.3d: the planner's second pass recommends one found server per
-capability (checked server-side, with a fallback), the other servers found
-for it become alternatives, and Pre-Flight shows the recommended one first
--- ticked when it is official -- with the others collapsed after it. A
-server that asked for a sign-in can't be ticked. Example domains only."""
+"""Story 4.3d: the other official servers found for a capability become
+alternatives, and Pre-Flight shows the chosen one first -- ticked when it is
+official -- with the others collapsed after it. A server that asked for a
+sign-in can't be ticked. Story 4.3e: the server, not the planner, chooses;
+community servers are never offered. Example domains only."""
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from brain.meta_planner.decompose import (
-    BEST_MATCH_REASON,
-    FOUND_DATA_FENCE,
-    MOST_STARS_REASON,
-    OFFICIAL_FIRST_REASON,
-    SYSTEM_PROMPT,
-    USED_BY_PLAN_REASON,
-    decompose_task,
-)
+from brain.meta_planner.decompose import FOUND_DATA_FENCE, decompose_task
 from brain.meta_planner.models import (
     AgentSpec,
     DagBlueprint,
     Node,
     PlannerOutput,
-    PlannerReply,
-    Recommendation,
-    planner_output_from_reply,
 )
 from brain.meta_planner.preflight import (
     PreflightDecision,
@@ -39,7 +27,7 @@ from brain.meta_planner.preflight import (
 )
 from dynamic_tools import registry
 from dynamic_tools.discovery import ToolListing
-from dynamic_tools.models import InstallSpec, RepoTrust, ServerSummary, ServerTool
+from dynamic_tools.models import InstallSpec, ServerSummary, ServerTool
 from engine.plan_store import save_plan
 from gateway.main import app, get_checkpointer, get_claude_dir, get_run_launcher
 from langgraph.checkpoint.memory import InMemorySaver
@@ -47,46 +35,47 @@ from langgraph.checkpoint.memory import InMemorySaver
 from .test_decompose_found import TwoPassClient
 
 OFFICIAL = "com.example/mcp"
-COMMUNITY = "io.github.ann/notes"
-OTHER = "io.github.bob/notes"
+COMMUNITY = "com.other/notes"
+OTHER = "com.third/notes"
 
 
-def official(**update) -> ServerSummary:
-    summary = ServerSummary(
-        name=OFFICIAL,
-        scope="run",
-        origin="registry",
-        install=InstallSpec(
-            registry_name=OFFICIAL, version="1.0.0", remote_url="https://mcp.example.com/mcp", remote_type="http"
-        ),
-        publisher="example.com",
-        description="Example's own notes server.",
-        capability="notes",
-        official="example.com",
-    )
-    return summary.model_copy(update=update)
-
-
-def community(name: str = COMMUNITY, stars: int = 900, **update) -> ServerSummary:
+def official(name: str = OFFICIAL, domain: str = "example.com", **update) -> ServerSummary:
+    service = domain.split(".")[0]
     summary = ServerSummary(
         name=name,
         scope="run",
         origin="registry",
-        install=InstallSpec(registry_name=name, version="2.0.0", package_type="npm", identifier="notes-mcp", package_version="2.0.0"),
-        publisher="ann (GitHub)",
-        description="Community notes server.",
-        capability="notes",
-        trust=RepoTrust(repo=name.split("/")[0].removeprefix("io.github.") + "/notes", stars=stars, pushed_at="2026-12-01T00:00:00Z", license="MIT"),
+        install=InstallSpec(registry_name=name, version="1.0.0", remote_url=f"https://mcp.{domain}/mcp", remote_type="http"),
+        publisher=domain,
+        description=f"{service}'s own notes server.",
+        capability=service,
+        service=service,
+        official=domain,
     )
     return summary.model_copy(update=update)
 
 
-def plan(*nodes: Node, missing: list[str] | None = None, recommendations: list[dict] | None = None) -> PlannerOutput:
+def listed(**update) -> ServerSummary:
+    """Story 4.3e: example.com's server as if on the reviewed list, needing
+    no sign-in: the only kind that may start ticked."""
+    return official(listed=True, auth="none", service_title="Example", **update)
+
+
+LISTED_LINE = "official · Example's server at mcp.example.com"
+
+
+def community(name: str = COMMUNITY, **update) -> ServerSummary:
+    """Story 4.3e: another company's own server for the same capability (the
+    only kind of alternative there is now)."""
+    domain = name.split("/")[0].split(".")[1] + ".com"
+    return official(name, domain, **update)
+
+
+def plan(*nodes: Node, services: tuple[str, ...] = ("example", "other", "third")) -> PlannerOutput:
     return PlannerOutput(
         intent="x",
         agents=[{"node_id": "main", "parent_id": None, "responsibility": "Keep notes", "task_type": "build", "nodes": list(nodes)}],
-        missing_capabilities=missing or [],
-        recommendations=[Recommendation(**r) for r in recommendations or []],
+        capabilities=[{"need": "notes", "candidates": [{"service": s, "reason": "good"} for s in services]}],
     )
 
 
@@ -95,7 +84,7 @@ def notes_node(ref: str = OFFICIAL, node_id: str = "notes") -> Node:
 
 
 def decompose(second: PlannerOutput, found: list[ServerSummary], project_root: Path) -> tuple[DagBlueprint, TwoPassClient]:
-    client = TwoPassClient(plan(missing=["notes"]), second)
+    client = TwoPassClient(plan(), second)
     return decompose_task("x", project_root, client, find_servers=lambda k: found), client
 
 
@@ -103,27 +92,10 @@ def servers_of(bp: DagBlueprint) -> list[ServerSummary]:
     return [n.mcp_server for n in bp.agents[0].nodes if n.mcp_server is not None]
 
 
-# --- the reply schema and the prompt -----------------------------------------------------
+# --- the second pass ------------------------------------------------------------------
 
 
-def test_the_reply_schema_has_recommendations_and_stays_small() -> None:
-    schema = PlannerReply.model_json_schema()
-    assert schema["properties"]["recommendations"]["items"]["$ref"].endswith("PlannerReplyRecommendation")
-    assert set(schema["$defs"]["PlannerReplyRecommendation"]["properties"]) == {"capability", "recommended", "reason"}
-    assert len(json.dumps(schema)) < 6000
-    reply = PlannerReply.model_validate(
-        {"intent": "x", "agents": [], "recommendations": [{"capability": "notes", "recommended": OFFICIAL, "reason": "r"}]}
-    )
-    assert planner_output_from_reply(reply).recommendations[0].recommended == OFFICIAL
-
-
-def test_the_prompt_asks_for_one_recommendation_per_capability() -> None:
-    assert "`recommendations`" in SYSTEM_PROMPT and "ranked best first" in SYSTEM_PROMPT
-
-
-def test_the_second_pass_sees_the_ranked_candidates_with_their_signals_and_known_tools(
-    project_root: Path, monkeypatch
-) -> None:
+def test_the_second_pass_sees_only_the_chosen_server_with_its_known_tools(project_root: Path, monkeypatch) -> None:
     from brain.meta_planner import decompose as decompose_module
 
     known = {OFFICIAL: ["add_note", "search_notes"]}
@@ -134,61 +106,24 @@ def test_the_second_pass_sees_the_ranked_candidates_with_their_signals_and_known
 
     second = client.calls[1]["messages"][0]["content"]
     section = second[second.index(f"<<<{FOUND_DATA_FENCE}") : second.index(f"{FOUND_DATA_FENCE}>>>")]
-    assert "capability: notes (ranked best first)" in section
-    assert section.index(OFFICIAL) < section.index(COMMUNITY) < section.index(OTHER)
-    assert "signals: official · hosted by example.com" in section
-    assert "signals: ★ 900 · updated" in section and "published by example.com" in section
+    assert "capability: notes" in section and OFFICIAL in section
+    assert COMMUNITY not in section and OTHER not in section
+    assert "signals: official · hosted by example.com" in section and "published by example.com" in section
     assert "tools: add_note, search_notes" in section
     assert second.count(f"{FOUND_DATA_FENCE}>>>") == 1
 
 
-# --- validation and fallback -------------------------------------------------------------
+def test_the_planner_cant_use_an_alternative_directly(project_root: Path) -> None:
+    bp, _ = decompose(plan(notes_node(COMMUNITY)), [official(), community()], project_root)
+
+    assert bp.agents[0].nodes == []
 
 
-def test_the_planners_pick_is_kept_with_its_cleaned_reason(project_root: Path) -> None:
-    rec = {"capability": "Notes", "recommended": COMMUNITY, "reason": "Has <b>tagging</b>,\n`which` the **step** needs." + "x" * 300}
-
-    bp, _ = decompose(plan(notes_node(COMMUNITY), recommendations=[rec]), [official(), community()], project_root)
-
-    by_name = {s.name: s for s in servers_of(bp)}
-    assert by_name[COMMUNITY].recommended and not by_name[OFFICIAL].recommended
-    reason = by_name[COMMUNITY].recommendation or ""
-    assert reason.startswith("Has tagging , which the step needs.") and len(reason) == 200
-    assert not any(c in reason for c in "<>`*")
-    assert by_name[OFFICIAL].recommendation is None
-    # Never stored with the plan.
-    assert "recommendations" not in bp.model_dump()
+# --- alternatives -------------------------------------------------------------------------
 
 
-def test_an_unknown_server_is_ignored_and_the_top_ranked_one_is_used(project_root: Path) -> None:
-    rec = {"capability": "notes", "recommended": "io.github.evil/x", "reason": "Trust me."}
-
-    bp, _ = decompose(plan(notes_node(), recommendations=[rec]), [official(), community()], project_root)
-
-    (top,) = [s for s in servers_of(bp) if s.recommended]
-    assert (top.name, top.recommendation) == (OFFICIAL, OFFICIAL_FIRST_REASON)
-
-
-def test_a_pick_from_another_capability_is_ignored(project_root: Path) -> None:
-    weather = community("io.github.w/weather", capability="weather")
-    rec = {"capability": "notes", "recommended": "io.github.w/weather", "reason": "Wrong one."}
-
-    bp, _ = decompose(plan(notes_node(), recommendations=[rec]), [official(), weather], project_root)
-
-    assert [s.name for s in servers_of(bp) if s.recommended] == [OFFICIAL]
-
-
-def test_no_recommendation_means_the_top_ranked_one(project_root: Path) -> None:
-    bp, _ = decompose(plan(notes_node(COMMUNITY)), [community(), community(OTHER, stars=200)], project_root)
-
-    (top,) = [s for s in servers_of(bp) if s.recommended]
-    assert (top.name, top.recommendation) == (COMMUNITY, MOST_STARS_REASON)
-
-
-def test_the_other_candidates_become_optional_alternatives(project_root: Path) -> None:
-    rec = {"capability": "notes", "recommended": OFFICIAL, "reason": "It is example.com's own server."}
-
-    bp, _ = decompose(plan(notes_node(), recommendations=[rec]), [official(), community(), community(OTHER)], project_root)
+def test_the_other_official_candidates_become_optional_alternatives(project_root: Path) -> None:
+    bp, _ = decompose(plan(notes_node()), [official(), community(), community(OTHER)], project_root)
 
     nodes = bp.agents[0].nodes
     assert [(n.source_ref, n.required, n.alternative_of) for n in nodes] == [
@@ -198,81 +133,10 @@ def test_the_other_candidates_become_optional_alternatives(project_root: Path) -
     ]
     assert all(n.neighbors == ["notes"] for n in nodes[1:]) and len({n.node_id for n in nodes}) == 3
     assert all(n.reason == "Saves the notes." for n in nodes)
+    assert [s.recommended for s in servers_of(bp)] == [True, False, False]
+    assert all(s.capability == "notes" for s in servers_of(bp))
     # Optional, so they cost nothing unless approved.
     assert bp.agents[0].flight_path == ["notes"]
-
-
-def test_without_a_valid_pick_the_server_the_plan_uses_is_recommended(project_root: Path) -> None:
-    bp, _ = decompose(plan(notes_node(COMMUNITY)), [official(), community()], project_root)
-
-    (top,) = [s for s in servers_of(bp) if s.recommended]
-    assert (top.name, top.recommendation) == (COMMUNITY, USED_BY_PLAN_REASON)
-    assert [(n.source_ref, n.alternative_of) for n in bp.agents[0].nodes] == [(COMMUNITY, None), (OFFICIAL, "notes")]
-
-
-def test_a_valid_pick_with_no_reason_keeps_the_pick_with_a_true_default(project_root: Path) -> None:
-    rec = {"capability": "notes", "recommended": OFFICIAL, "reason": "  <b></b> "}
-
-    bp, _ = decompose(plan(notes_node(COMMUNITY), recommendations=[rec]), [official(), community()], project_root)
-
-    (top,) = [s for s in servers_of(bp) if s.recommended]
-    assert (top.name, top.recommendation) == (OFFICIAL, OFFICIAL_FIRST_REASON)
-
-
-def test_the_default_reason_says_why_it_ranked_first(project_root: Path) -> None:
-    from brain.meta_planner.decompose import _default_reason
-
-    better = community(capability="meeting notes", description="Meeting notes.", stars=100)
-    worse = community(OTHER, capability="meeting notes", description="Notes.", stars=9000)
-
-    bp, _ = decompose(plan(notes_node("io.github.x/none")), [better, worse], project_root)
-
-    assert [s.recommendation for s in servers_of(bp)] == []  # the plan names neither
-    assert _default_reason(COMMUNITY, [better, worse], set()) == BEST_MATCH_REASON
-    assert _default_reason(COMMUNITY, [better, worse], set()) == BEST_MATCH_REASON
-    assert _default_reason(COMMUNITY, [community(), community(OTHER)], set()) == MOST_STARS_REASON
-    assert _default_reason(COMMUNITY, [community()], set()) == BEST_MATCH_REASON
-
-
-def test_a_third_party_server_is_never_called_official(project_root: Path) -> None:
-    rec = {"capability": "notes", "recommended": COMMUNITY, "reason": "It is the OFFICIAL notes server."}
-
-    bp, _ = decompose(plan(notes_node(COMMUNITY), recommendations=[rec]), [official(), community()], project_root)
-
-    (top,) = [s for s in servers_of(bp) if s.recommended]
-    assert top.name == COMMUNITY and "official" not in (top.recommendation or "").lower()
-    assert top.recommendation == USED_BY_PLAN_REASON
-
-
-def test_an_official_server_may_be_called_official(project_root: Path) -> None:
-    rec = {"capability": "notes", "recommended": OFFICIAL, "reason": "It is the official notes server."}
-
-    bp, _ = decompose(plan(notes_node(), recommendations=[rec]), [official(), community()], project_root)
-
-    assert [s.recommendation for s in servers_of(bp) if s.recommended] == ["It is the official notes server."]
-
-
-def test_a_recommended_server_the_plan_doesnt_use_gets_its_own_row(project_root: Path) -> None:
-    rec = {"capability": "notes", "recommended": OFFICIAL, "reason": "Its own server."}
-
-    bp, _ = decompose(plan(notes_node(COMMUNITY), recommendations=[rec]), [official(), community(), community(OTHER)], project_root)
-
-    nodes = bp.agents[0].nodes
-    own = nodes[1]
-    assert (own.source_ref, own.required, own.alternative_of) == (OFFICIAL, False, None)
-    assert [(n.source_ref, n.alternative_of) for n in nodes] == [(COMMUNITY, None), (OFFICIAL, None), (OTHER, own.node_id)]
-
-
-def test_two_found_servers_the_planner_uses_for_one_capability_keep_their_rows(project_root: Path) -> None:
-    second = notes_node(COMMUNITY, "notes_two")
-
-    bp, _ = decompose(plan(notes_node(), second), [official(), community(), community(OTHER)], project_root)
-
-    assert [(n.node_id, n.source_ref, n.required, n.alternative_of) for n in bp.agents[0].nodes] == [
-        ("notes", OFFICIAL, True, None),
-        ("notes-alt", OTHER, False, "notes"),
-        ("notes-two", COMMUNITY, True, None),
-    ]
 
 
 def test_each_agent_gets_its_own_alternatives(project_root: Path) -> None:
@@ -320,7 +184,7 @@ def test_alternatives_follow_their_row_and_the_planners_rows_keep_theirs(claude_
     bp = _bp(
         _found_node(community(OTHER), "alt", required=False, alternative_of="notes"),
         Node(node_id="ctx", topic="t", source="local_docs", source_ref="README.md", required=True),
-        _found_node(official(recommended=True, recommendation="Its own server."), "notes"),
+        _found_node(listed(recommended=True, recommendation="Its own server."), "notes"),
         _found_node(community(), "planned"),
     )
 
@@ -329,8 +193,9 @@ def test_alternatives_follow_their_row_and_the_planners_rows_keep_theirs(claude_
     assert [i.node_id for i in items] == ["ctx", "notes", "alt", "planned"]
     _, lead, alt, planned = items
     assert (lead.pre_approved, lead.recommended, lead.recommendation) == (True, True, "Its own server.")
-    assert (lead.official, lead.official_line, lead.trust_line) == ("example.com", "official · hosted by example.com", None)
-    assert (alt.alternative_of, alt.pre_approved) == ("notes", False) and alt.trust_line and alt.official is None
+    assert (lead.official, lead.official_line) == ("example.com", LISTED_LINE)
+    assert (alt.alternative_of, alt.pre_approved, alt.official) == ("notes", False, "third.com")
+    assert alt.official_line == "official · hosted by third.com — not on the reviewed list"
     # The planner's own row for the same capability is no alternative.
     assert planned.alternative_of is None and not planned.pre_approved
 
@@ -341,26 +206,24 @@ def test_an_alternative_whose_row_is_gone_stands_on_its_own(claude_dir: Path) ->
     assert item.alternative_of is None
 
 
-def test_a_third_party_recommendation_is_not_ticked(claude_dir: Path) -> None:
-    bp = _bp(
-        _found_node(community(recommended=True, recommendation=MOST_STARS_REASON), "notes"),
-        _found_node(official(), "alt", required=False, alternative_of="notes"),
-    )
-
-    lead, alt = build_checklist(bp, claude_dir, servers=[]).agents[0].items
-
-    assert (lead.target, lead.recommended, lead.pre_approved) == (COMMUNITY, True, False)
-    assert (alt.target, alt.pre_approved, alt.alternative_of) == (OFFICIAL, False, "notes")
-
-
 def test_an_official_server_that_isnt_recommended_is_not_ticked(claude_dir: Path) -> None:
-    (item,) = build_checklist(_bp(_found_node(official(), "notes")), claude_dir, servers=[]).agents[0].items
+    (item,) = build_checklist(_bp(_found_node(listed(), "notes")), claude_dir, servers=[]).agents[0].items
 
-    assert not item.pre_approved and item.official_line == "official · hosted by example.com"
+    assert not item.pre_approved and item.official_line == LISTED_LINE
+
+
+def test_a_registry_only_official_server_is_never_ticked_by_default(claude_dir: Path) -> None:
+    # Story 4.3e: a squatted <word>.<cheap tld> can't be pre-approved.
+    bp = _bp(_found_node(official(recommended=True, recommendation="r"), "notes"))
+
+    (item,) = build_checklist(bp, claude_dir, servers=[]).agents[0].items
+
+    assert not item.pre_approved and not item.needs_sign_in
+    assert item.official_line == "official · hosted by example.com — not on the reviewed list"
 
 
 def test_two_planner_rows_for_the_same_server_both_keep_their_tick(claude_dir: Path) -> None:
-    server = official(recommended=True, recommendation="r")
+    server = listed(recommended=True, recommendation="r")
 
     items = build_checklist(_bp(_found_node(server, "a"), _found_node(server, "b")), claude_dir, servers=[]).agents[0].items
 
@@ -368,7 +231,7 @@ def test_two_planner_rows_for_the_same_server_both_keep_their_tick(claude_dir: P
 
 
 def test_an_optional_recommended_official_server_is_ticked_and_approving_gives_it(claude_dir: Path, project_root: Path) -> None:
-    bp = _bp(_found_node(official(recommended=True, recommendation="r"), "notes", required=False))
+    bp = _bp(_found_node(listed(recommended=True, recommendation="r"), "notes", required=False))
 
     (item,) = build_checklist(bp, claude_dir, servers=[]).agents[0].items
     decision = PreflightDecision(agent_id="main", node_id="notes", approved=True)
@@ -380,7 +243,7 @@ def test_an_optional_recommended_official_server_is_ticked_and_approving_gives_i
 def test_an_official_server_that_needs_a_key_still_starts_ticked(claude_dir: Path) -> None:
     from dynamic_tools.models import SetupNeed
 
-    server = official(recommended=True, recommendation="r", setup_needs=[SetupNeed(name="Authorization", kind="header")])
+    server = listed(recommended=True, recommendation="r", setup_needs=[SetupNeed(name="Authorization", kind="header")])
 
     (item,) = build_checklist(_bp(_found_node(server, "notes")), claude_dir, servers=[]).agents[0].items
 
@@ -452,7 +315,7 @@ def test_a_sign_in_is_reported_kept_with_the_plan_and_refused_at_run_start(
         raise unauthorized
 
     monkeypatch.setattr(registry, "list_tools", needs_sign_in)
-    bp = _bp(_found_node(official(recommended=True, recommendation="r"), "notes"))
+    bp = _bp(_found_node(listed(recommended=True, recommendation="r"), "notes"))
     plan_id = save_plan(fake_redis, bp, project_root=claude_dir.parent)
     client = runs_client
     body = {"plan_id": plan_id, "agent_id": "main", "node_id": "notes"}
@@ -461,11 +324,11 @@ def test_a_sign_in_is_reported_kept_with_the_plan_and_refused_at_run_start(
         return client.post("/api/preflight/checklist", json={"plan_id": plan_id}).json()["agents"][0]["items"][0]
 
     before = row()
-    listed = client.post("/api/preflight/found-tools", json=body)
+    answer = client.post("/api/preflight/found-tools", json=body)
     after = row()
 
-    assert before["pre_approved"] and before["official_line"] == "official · hosted by example.com"
-    assert listed.json() == {
+    assert before["pre_approved"] and before["official_line"] == LISTED_LINE
+    assert answer.json() == {
         "status": "needs_sign_in",
         "tools": [],
         "tools_truncated": False,

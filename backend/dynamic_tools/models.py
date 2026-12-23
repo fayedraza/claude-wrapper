@@ -94,22 +94,6 @@ class InstallSpec(BaseModel):
         return self.package_type is not None
 
 
-class RepoTrust(BaseModel):
-    """Story 4.3c: the public GitHub signals a found server passed the
-    trust gate with (`trust.py`)."""
-
-    # `owner/repo`, as GitHub names it.
-    repo: str
-    stars: int
-    # When the repository was last pushed to (ISO 8601, from GitHub).
-    pushed_at: str
-    # Its licence: the SPDX id, or GitHub's name for it.
-    license: str
-    # The registry points into a subfolder of the repository (a monorepo):
-    # the signals are the whole repository's.
-    monorepo: bool = False
-
-
 class ServerSummary(BaseModel):
     """What the plan stores about the server an MCP node uses: never its
     configuration."""
@@ -132,17 +116,25 @@ class ServerSummary(BaseModel):
     website_url: str | None = None
     description: str | None = None
     capability: str | None = None
-    # Story 4.3c: the GitHub signals it passed the trust gate with. A found
-    # server without them is never offered.
-    trust: RepoTrust | None = None
     # Story 4.3d: the domain an official server is hosted on (its registry
-    # namespace is that domain, and its remote is on it). Offered without
-    # the GitHub bar; it runs only from that remote.
+    # namespace is that domain, and its remote is on it), or (Story 4.3e)
+    # the domain of a built-in list entry. It runs only from that remote.
+    # Story 4.3e: only official servers are ever offered.
     official: str | None = None
-    # The planner's pick among the servers found for its capability, with
-    # its one-sentence reason (cleaned server-side).
+    # The server chosen for its capability (Story 4.3e: by the server, not
+    # the planner), with the reason Pre-Flight shows.
     recommended: bool = False
     recommendation: str | None = None
+    # Story 4.3e: from the app's built-in list of official servers (not the
+    # registry): the service word it was chosen for and its title, how you
+    # sign in ("oauth", "oauth-client", "token" or "none"), and where to
+    # sign up. None for a registry server (its sign-in is found by
+    # listing it).
+    listed: bool = False
+    service: str | None = None
+    service_title: str | None = None
+    auth: Literal["oauth", "oauth-client", "token", "none"] | None = None
+    signup_url: str | None = None
     # A found server listed in Pre-Flight: `tools` are the ones ticked
     # there, and only those are offered (Story 4.3a). False: every tool
     # it lists when it starts is offered.

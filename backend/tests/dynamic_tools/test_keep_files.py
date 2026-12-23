@@ -73,6 +73,7 @@ def remote() -> ServerSummary:
         name="com.example/cards",
         scope="run",
         origin="registry",
+        official="example.com",  # Story 4.3e: only a company's own server runs
         install=InstallSpec(
             registry_name="com.example/cards",
             version="1.0.0",
@@ -112,6 +113,7 @@ def test_declared_secret_values_are_references_in_the_project_and_masked_in_the_
         name="io.github.x/srv",
         scope="run",
         origin="registry",
+        official="example.com",  # Story 4.3e: only a company's own server runs
         install=InstallSpec(
             registry_name="io.github.x/srv",
             version="2.0.0",
@@ -180,6 +182,7 @@ def test_a_declared_secret_fixed_header_is_a_reference_and_colliding_variables_g
         name="com.example/cards",
         scope="run",
         origin="registry",
+        official="example.com",  # Story 4.3e: only a company's own server runs
         install=InstallSpec(
             registry_name="com.example/cards",
             version="1.0.0",

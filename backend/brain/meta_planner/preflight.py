@@ -29,6 +29,13 @@ Story 4.3d: per agent and capability, the found server the planner
 recommends comes first and starts checked when it is official; the others
 follow it as alternatives, unchecked. One that asked for a sign-in this app
 can't do can't be checked.
+
+Story 4.3e: a server from the built-in list says what it needs from you (a
+sign-in, an app's client ID or a token) and where to sign up; until Story
+4.3f one that needs any of those can't be checked or approved. A
+capability with no official server is a "custom" placeholder row
+(`custom_servers`), which can't be checked; the services considered that
+have no official server are listed with the chosen row.
 """
 
 from __future__ import annotations
@@ -52,11 +59,11 @@ from dynamic_tools.models import (
     ServerTool,
     SetupNeed,
 )
+from dynamic_tools.official_list import access_need, blocked_note, official_label
 from dynamic_tools.registry import host_of, runs_on, version_note
-from dynamic_tools.trust import official_line, sign_in_note, trust_line
 
 from .estimate import estimate_plan
-from .models import AgentSpec, DagBlueprint, Node
+from .models import AgentSpec, DagBlueprint, Node, ServiceChoice
 from .secret_files import is_secret_path
 
 PreflightItemKind = Literal["file", "mcp"]
@@ -72,10 +79,13 @@ NO_REASON_GIVEN = "No further reason given"
 REGISTRY_UNREACHABLE_NOTE = "Couldn't search the MCP Registry"
 REGISTRY_PARTIAL_NOTE = "The MCP Registry search was partial"
 REGISTRY_OFF_NOTE = "Registry search is off (Settings)"
-REGISTRY_NOTHING_NOTE = "Searched the MCP Registry, but nothing matched what's missing"
 REGISTRY_UNUSED_NOTE = "Servers were found online, but the plan doesn't use them"
 REGISTRY_PASS_FAILED_NOTE = "Found servers couldn't be considered"
 POLICY_BLOCKED_NOTE = "Blocked by your organisation's policy"
+# Story 4.3e: the placeholder row for a capability with no official server.
+CUSTOM_SERVER_NOTE = (
+    "no official MCP server; a custom FastMCP server will be built for its API (coming in Story 4.4)"
+)
 # A saved MCP grant pre-approves a server by name only from these scopes:
 # a project's `.mcp.json` could reuse the name of a server you trust.
 GRANT_SCOPES = frozenset({"user", "local"})
@@ -142,13 +152,6 @@ class PreflightItem(BaseModel):
     version_note: str | None = None
     # The organisation's policy denies it: it can't be ticked.
     blocked_by_policy: bool = False
-    # Story 4.3c: the GitHub signals it passed the trust gate with, as
-    # "★ <stars> · updated <when> · <licence> · github.com/<owner>/<repo>",
-    # its `owner/repo`, and for a server in a subfolder of a repository
-    # (a monorepo), "part of <owner/repo>".
-    trust_line: str | None = None
-    trust_repo: str | None = None
-    part_of: str | None = None
     # Story 4.3d: an official server (its registry namespace is the domain
     # it is hosted on): the domain, and "official · hosted by <domain>",
     # shown in place of the trust line.
@@ -165,6 +168,43 @@ class PreflightItem(BaseModel):
     # it can't be ticked. `sign_in_note` says so.
     needs_sign_in: bool = False
     sign_in_note: str | None = None
+    # Story 4.3e, a server from the built-in list: what it needs from you,
+    # from how it signs you in ("Needs a Slack sign-in"; none for a server
+    # that needs no sign-in), and where to sign up (https, from the list).
+    access_need: str | None = None
+    signup_url: str | None = None
+    # The other services the planner considered for this capability that
+    # have no official MCP server (or couldn't be checked).
+    without_official: list["OtherService"] = []
+    # Story 4.3e: a community server a plan from before holds: it can't be
+    # ticked or approved, and never runs.
+    not_offered: bool = False
+    not_offered_note: str | None = None
+
+
+class OtherService(BaseModel):
+    """A service considered that has no official server; `checked` is False
+    when that couldn't be checked."""
+
+    title: str
+    checked: bool = True
+
+
+class CustomServer(BaseModel):
+    """Story 4.3e: a capability with no official MCP server. A custom
+    FastMCP server will be built for its API (Story 4.4); until then the
+    row can't be ticked and nothing is given to an agent for it."""
+
+    need: str
+    service: str
+    title: str
+    named: bool = False
+    # "custom: <Title or service>".
+    label: str
+    note: str = ""
+    reason: str
+    # The other services considered, which have no official server either.
+    without_official: list[OtherService] = []
 
 
 class PreflightAgentGroup(BaseModel):
@@ -188,6 +228,8 @@ class PreflightChecklist(BaseModel):
     # Story 4.3a: what planning's MCP Registry search came to, e.g.
     # "Couldn't search the MCP Registry".
     registry_notes: list[str] = []
+    # Story 4.3e: capabilities with no official server (placeholders).
+    custom_servers: list[CustomServer] = []
 
 
 class PreflightDecision(BaseModel):
@@ -290,15 +332,36 @@ def _policy_blocks(server: ServerSummary) -> bool:
     return policy.blocks(server.name, None, install.remote_url)
 
 
-def _trust_fields(server: ServerSummary) -> dict:
-    """Story 4.3c: how Pre-Flight shows a found server's GitHub signals."""
-    if server.trust is None:
-        return {}
-    return {
-        "trust_line": trust_line(server.trust),
-        "trust_repo": server.trust.repo,
-        "part_of": f"part of {server.trust.repo}" if server.trust.monorepo else None,
-    }
+def custom_servers(choices: list[ServiceChoice]) -> list[CustomServer]:
+    """Story 4.3e: a placeholder row per capability with no official server."""
+    return [
+        CustomServer(
+            need=choice.need,
+            service=choice.service,
+            title=choice.title,
+            named=choice.named,
+            label=f"custom: {choice.title}",
+            note=CUSTOM_SERVER_NOTE,
+            reason=choice.reason,
+            without_official=_others(choice.without_official),
+        )
+        for choice in choices
+        if choice.server is None
+    ]
+
+
+def _others(mentions) -> list[OtherService]:
+    return [OtherService(title=m.title, checked=m.checked) for m in mentions]
+
+
+def _without_official(server: ServerSummary, choices: list[ServiceChoice]) -> list[OtherService]:
+    """The services with no official server considered with the one a row's
+    server was chosen for, across every need it was chosen for."""
+    out: list[OtherService] = []
+    for choice in choices:
+        if choice.server == server.name:
+            out.extend(o for o in _others(choice.without_official) if o not in out)
+    return out
 
 
 def _official_fields(server: ServerSummary, node: Node, signed_out: bool) -> dict:
@@ -311,9 +374,16 @@ def _official_fields(server: ServerSummary, node: Node, signed_out: bool) -> dic
         "alternative_of": node.alternative_of,
     }
     if server.official:
-        fields |= {"official": server.official, "official_line": official_line(server.official), "trust_line": None}
-    if server.official and signed_out:
-        fields |= {"needs_sign_in": True, "sign_in_note": sign_in_note(server.official)}
+        fields |= {"official": server.official, "official_line": official_label(server)}
+    # Story 4.3e: until Story 4.3f, a listed server that signs you in is
+    # shown but can't be ticked, and is never contacted before the run.
+    if server.official and (signed_out or registry.signs_in_first(server)):
+        fields |= {"needs_sign_in": True, "sign_in_note": blocked_note(server)}
+    if not registry.offered(server):
+        # A plan from before 4.3e may hold a community server.
+        fields |= {"not_offered": True, "not_offered_note": registry.NOT_OFFERED}
+    if server.listed:
+        fields |= {"access_need": access_need(server), "signup_url": server.signup_url}
     return fields
 
 
@@ -407,9 +477,15 @@ def build_checklist(
                 install = server.install
                 policy_blocked = install is not None and _policy_blocks(server)
                 official = _official_fields(server, node, server.name in (needs_sign_in or ()))
-                # Story 4.3d: an official recommended server starts ticked.
+                # Story 4.3d/4.3e: only a chosen server from the reviewed
+                # list starts ticked; a registry-only one never does.
                 blocked_item = not (
-                    server.recommended and server.official and not policy_blocked and not official.get("needs_sign_in")
+                    server.recommended
+                    and server.listed
+                    and server.official
+                    and not policy_blocked
+                    and not official.get("needs_sign_in")
+                    and not official.get("not_offered")
                 )
                 server_fields = {
                     "found_server": True,
@@ -420,7 +496,8 @@ def build_checklist(
                     "description": server.description,
                     "publisher": server.publisher,
                     "repo_url": server.repo_url,
-                    "version": install.version if install is not None else None,
+                    # A listed server's "version" is the date it was checked.
+                    "version": install.version if install is not None and not server.listed else None,
                     "runs": runs_on(install) if install is not None else None,
                     "runs_locally": install.local if install is not None else None,
                     "setup_needs": server.setup_needs,
@@ -428,8 +505,10 @@ def build_checklist(
                     "host": host_of(install) if install is not None else None,
                     "version_note": version_note(install) if install is not None else None,
                     "blocked_by_policy": policy_blocked,
-                    **_trust_fields(server),
                     **official,
+                    "without_official": _without_official(server, blueprint.service_choices)
+                    if server.recommended
+                    else [],
                 }
             elif server is not None:
                 used_servers.add(server.name)
@@ -477,7 +556,7 @@ def build_checklist(
         for server in servers
         if server.name not in used_servers
     ]
-    return PreflightChecklist(agents=groups, other_servers=others)
+    return PreflightChecklist(agents=groups, other_servers=others, custom_servers=custom_servers(blueprint.service_choices))
 
 
 def _item_keys(blueprint: DagBlueprint) -> set[tuple[str, str]]:
@@ -585,7 +664,11 @@ def apply_decisions(
             rejected_by_agent.setdefault(decision.agent_id, set()).add(decision.node_id)
             continue
         server = nodes_by_key[key].mcp_server
-        if server is not None and server.origin == "registry" and server.name in (needs_sign_in or ()):
+        if server is not None and not registry.offered(server):
+            raise PreflightValidationError(f"{server.name}: {registry.NOT_OFFERED}, so it can't be approved")
+        if server is not None and server.origin == "registry" and (
+            server.name in (needs_sign_in or ()) or registry.signs_in_first(server)
+        ):
             # Story 4.3d: it asked for a sign-in this app can't do yet.
             raise PreflightValidationError(
                 f"{server.name} needs a sign-in this app can't do yet, so it can't be approved"
@@ -631,3 +714,6 @@ def apply_decisions(
         kept_results,
         planned=planned or blueprint,
     )
+
+
+PreflightItem.model_rebuild()

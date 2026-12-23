@@ -57,7 +57,6 @@ from brain.meta_planner.decompose import (
     decompose_task,
 )
 from brain.meta_planner.preflight import (
-    REGISTRY_NOTHING_NOTE,
     REGISTRY_OFF_NOTE,
     REGISTRY_PARTIAL_NOTE,
     REGISTRY_PASS_FAILED_NOTE,
@@ -91,12 +90,12 @@ from brain.settings_router.summary import get_current_configuration
 from dynamic_tools import credentials as mcp_credentials
 from dynamic_tools import keep as mcp_keep
 from dynamic_tools import processes as mcp_processes
+from dynamic_tools import official_list
 from dynamic_tools import registry as mcp_registry
 from dynamic_tools.config import current_policy
 from dynamic_tools.discovery import clean_text, discover_servers, known_servers
-from dynamic_tools.models import ConfiguredServer, ServerSummary, ServerTool
+from dynamic_tools.models import ConfiguredServer, ServerTool
 from dynamic_tools.scrub import scrub_known
-from dynamic_tools.trust import sign_in_note
 from engine.agent_call import AgentClientFactory
 from engine.errors import (
     AgentNotInTroubleError,
@@ -196,6 +195,11 @@ async def lifespan(app_: FastAPI) -> AsyncIterator[None]:
             logger.warning("Removed %d unfinished clone(s) left by a restart: %s", len(cleaned), ", ".join(cleaned))
     except Exception as exc:  # noqa: BLE001 -- startup must not depend on it
         logger.warning("Could not clean up unfinished clones at startup: %s", exc)
+    # Story 4.3e: the built-in list of official servers, checked now: an
+    # invalid one is logged loudly and treated as empty.
+    listed = official_list.servers()
+    if not listed:
+        logger.error("No built-in official MCP servers are loaded: check dynamic_tools/official_servers.json")
     if mcp_registry.local_urls_allowed():
         logger.warning(
             "Test mode: %s=1, so servers found online may be at a local http URL. Never set it outside tests.",
@@ -410,11 +414,11 @@ def close_checkpointer() -> None:
 RegistrySearch = Callable[[list[str]], mcp_registry.SearchResult]
 
 
-def get_registry_search(redis_client: redis.Redis = Depends(get_redis)) -> RegistrySearch:
+def get_registry_search() -> RegistrySearch:
     """Story 4.3a: how planning searches the MCP Registry. Tests override
-    it, so they never reach the real registry. Story 4.3c: GitHub trust
-    checks are cached in Redis."""
-    return lambda keywords: mcp_registry.search_sync(keywords, redis_client=redis_client)
+    it, so they never reach the real registry. Story 4.3e: only service
+    words are searched, and only official servers are kept."""
+    return mcp_registry.search_sync
 
 
 def get_run_launcher() -> Launcher:
@@ -767,8 +771,10 @@ def decompose(
 
     Story 4.3a: when the planner names capabilities none of them provides
     and registry search is on (Settings), the MCP Registry is searched for
-    those keywords only, between the planner's two passes. If it can't be
-    reached, the first plan is used and Pre-Flight says so.
+    those words only, between the planner's two passes. If it can't be
+    reached, Pre-Flight says so. Story 4.3e: services the built-in list of
+    official servers knows are never searched (the list is used even with
+    registry search off), and only official servers are offered.
     """
     project_root = claude_dir.parent.resolve()
     # Check the plan store first, so a down Redis costs no Claude call.
@@ -779,28 +785,29 @@ def decompose(
         raise MetaPlannerValidationError("intent must not be blank")
     mcp_servers = _servers_for_planning(project_root)
     searching = app_settings.load().registry_search
-    outcome: dict = {"searched": False, "off": False, "unreachable": False, "partial": False, "trust_notes": []}
+    outcome: dict = {"searched": False, "off": False, "unreachable": False, "partial": False}
     report: dict = {}
 
-    def find_servers(keywords: list[str]) -> list[ServerSummary]:
-        if not keywords:
-            return []
+    def find_servers(words: list[str]) -> mcp_registry.SearchResult:
+        # Story 4.3e: `answered` says which words were really checked; the
+        # others' placeholders say so.
+        if not words:
+            return mcp_registry.SearchResult()
         if not searching:
             outcome["off"] = True
-            return []
+            return mcp_registry.SearchResult()
         outcome["searched"] = True
         try:
-            result = registry_search(keywords)
+            result = registry_search(words)
         except (KeyboardInterrupt, SystemExit):
             raise
         except BaseException as exc:  # noqa: BLE001 -- planning must not depend on the registry
             logger.warning("Couldn't search the MCP Registry: %s", type(exc).__name__)
             outcome["unreachable"] = True
-            return []
+            return mcp_registry.SearchResult(unreachable=True)
         outcome["unreachable"] = result.unreachable
         outcome["partial"] = result.partial
-        outcome["trust_notes"] = list(result.notes)
-        return result.servers
+        return result
 
     try:
         blueprint = decompose_task(
@@ -824,25 +831,22 @@ def decompose(
 
 
 def _registry_notes(outcome: dict, report: dict) -> list[str]:
-    """What Pre-Flight says about planning's MCP Registry search."""
+    """What Pre-Flight says about how planning looked for official servers.
+    Story 4.3e: the built-in list is used whatever the registry did; a
+    capability with no official server gets a placeholder row instead of a
+    note."""
+    notes: list[str] = []
     if outcome["off"]:
-        return [REGISTRY_OFF_NOTE]
-    if not outcome["searched"]:
-        return []
-    if outcome["unreachable"]:
-        return [REGISTRY_UNREACHABLE_NOTE]
-    notes = [REGISTRY_PARTIAL_NOTE] if outcome["partial"] else []
-    # Story 4.3c: per keyword, servers found but not well-established
-    # enough, or that couldn't be checked.
-    trust_notes = list(outcome.get("trust_notes") or [])
-    notes.extend(trust_notes)
-    if not report.get("found"):
-        if not trust_notes:
-            notes.append(REGISTRY_NOTHING_NOTE)
-    elif report.get("second_pass") == "failed":
-        notes.append(REGISTRY_PASS_FAILED_NOTE)
-    elif not report.get("used_found"):
-        notes.append(REGISTRY_UNUSED_NOTE)
+        notes.append(REGISTRY_OFF_NOTE)
+    elif outcome["searched"] and outcome["unreachable"]:
+        notes.append(REGISTRY_UNREACHABLE_NOTE)
+    elif outcome["searched"] and outcome["partial"]:
+        notes.append(REGISTRY_PARTIAL_NOTE)
+    if report.get("found"):
+        if report.get("second_pass") == "failed":
+            notes.append(REGISTRY_PASS_FAILED_NOTE)
+        elif not report.get("used_found"):
+            notes.append(REGISTRY_UNUSED_NOTE)
     return notes
 
 
@@ -935,7 +939,7 @@ async def preflight_found_tools(
     if server.official and server.name in await anyio.to_thread.run_sync(
         lambda: load_sign_in_needed(redis_client, payload.plan_id)
     ):
-        return FoundTools(status="needs_sign_in", reason=sign_in_note(server.official))
+        return FoundTools(status="needs_sign_in", reason=official_list.blocked_note(server))
     policy = current_policy()
     listing_task = asyncio.ensure_future(
         mcp_registry.list_found_tools(payload.plan_id, server, project_root, policy.blocks)
