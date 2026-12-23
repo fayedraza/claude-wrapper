@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict
 
 from brain.meta_planner.models import DagBlueprint, Node, TaskType
 from brain.meta_planner.preflight import PreflightDecision
+from dynamic_tools.models import SetupNeed
 
 from .secret_scan import SecretFinding
 
@@ -165,7 +166,8 @@ class ActiveToolCall(BaseModel):
 
 
 # Why a server wasn't available to an agent's current or last call.
-UnavailableReason = Literal["failed_to_start", "not_configured", "moved_scope", "stopped"]
+# Story 4.3a: `skipped`, a found server the developer chose to go on without.
+UnavailableReason = Literal["failed_to_start", "not_configured", "moved_scope", "stopped", "skipped"]
 
 
 class UnavailableServer(BaseModel):
@@ -175,6 +177,38 @@ class UnavailableServer(BaseModel):
     server: str
     scope: str
     reason_kind: UnavailableReason
+
+
+# Story 4.3f: what the setup pause asks for. keys: a found server's
+# credentials (4.3a). token: a personal token. oauth-client: an app's
+# client ID (and secret), then a sign-in. oauth: a sign-in.
+SetupKind = Literal["keys", "token", "oauth-client", "oauth"]
+
+
+class AgentSetup(BaseModel):
+    """A found MCP server an agent waits on credentials for (Story 4.3a):
+    which credentials (names and descriptions, never values) and where to
+    get them. `error` says why the last ones were rejected.
+
+    Story 4.3f: a company's own hosted server may instead need a token, an
+    app's client ID, or a sign-in in the browser (`kind`). `sign_in_url`
+    is this app's own link that sends the browser on to the company's
+    sign-in page (never that page's URL, which carries the sign-in's
+    `state`), once known; `redirect_uri` is the address to add to your own
+    app. Never a value, a code or a token."""
+
+    server: str
+    scope: str
+    needs: list[SetupNeed]
+    repo_url: str | None = None
+    website_url: str | None = None
+    error: str | None = None
+    kind: SetupKind = "keys"
+    title: str | None = None
+    sign_in_url: str | None = None
+    redirect_uri: str | None = None
+    signup_url: str | None = None
+    docs_url: str | None = None
 
 
 class RunAgentView(BaseModel):
@@ -216,6 +250,9 @@ class RunAgentView(BaseModel):
     # What the agent wrote just before asking, shown with the question, while
     # `waiting_input`. None otherwise. Never saved in run files.
     question_context: str | None = None
+    # The found server it waits on credentials for (Story 4.3a), while
+    # `waiting_input` with no question. None otherwise. Never saved.
+    setup: AgentSetup | None = None
     # Claude's newest summarized thinking, at most about 4,000 characters
     # (Story 3.7). Never saved in run files.
     thinking: str | None = None

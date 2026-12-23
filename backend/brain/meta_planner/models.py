@@ -81,16 +81,32 @@ class Node(BaseModel):
     required: bool = Field(
         description=(
             "Whether this agent actually needs this node to do its work "
-            "(true) or the node is merely supplementary/nice-to-have "
-            "(false). This is a semantic judgment call left to you -- "
-            "unlike the computed flight-path/cost fields on AgentSpec, this "
-            "value is used as-is, never overwritten server-side."
+            "(true) or it is merely supplementary (false). A judgment call "
+            "per node; used as-is."
+        ),
+    )
+
+    # Story 4.3a: why an mcp node's server is needed, in the planner's own
+    # words: which missing capability it covers and what the agent will use
+    # it for. Cleaned and capped server-side; None on other nodes.
+    reason: str | None = Field(
+        default=None,
+        description=(
+            "Only for an mcp node using a server under 'Servers found online': one "
+            "short sentence on the capability it covers and what this agent uses it "
+            "for. Null otherwise."
         ),
     )
 
     # Story 4.1a: the configured server an `mcp` node uses -- name, scope
     # and tools, never its configuration. Always server-filled.
     mcp_server: ServerSummary | None = Field(
+        default=None, description="Server-filled. Always null from the Meta-Planner."
+    )
+    # Story 4.3d: an optional node the server added for another server
+    # found for the same capability: the node_id of the recommended
+    # server's row it is an alternative to. Never from the planner.
+    alternative_of: str | None = Field(
         default=None, description="Server-filled. Always null from the Meta-Planner."
     )
 
@@ -226,6 +242,10 @@ class DagBlueprint(BaseModel):
             "Always overwritten by `estimate.estimate_plan` -- never trust the LLM for this field."
         ),
     )
+    # Story 4.3e: the service chosen per missing capability. Server-filled.
+    service_choices: list["ServiceChoice"] = Field(
+        default_factory=list, description="Server-filled. Always empty from the Meta-Planner."
+    )
 
 
 class PlannedAgent(AgentSpec):
@@ -234,8 +254,66 @@ class PlannedAgent(AgentSpec):
     task_type: TaskType = Field(description="The kind of work this agent does.")
 
 
+class ServiceCandidate(BaseModel):
+    """Story 4.3e: one service that could provide a missing capability."""
+
+    service: str = Field(description="The service's name as one lower-case word, e.g. 'notion'.")
+    reason: str = Field(default="", description="One short line: why it fits.")
+
+
+class MissingCapability(BaseModel):
+    """Story 4.3e: a capability the task needs from an outside service that
+    none of the developer's servers provides. Sanitised server-side; only
+    these words are ever looked up."""
+
+    need: str = Field(description="One generic word, e.g. 'notes', 'messaging'.")
+    named_service: str | None = Field(
+        default=None, description="The service the developer named for it, as one word; else null."
+    )
+    candidates: list[ServiceCandidate] = Field(
+        default_factory=list,
+        description="Up to 4 services that could do it, best first. Only the named service when one is named.",
+    )
+
+
+class ServiceMention(BaseModel):
+    """A service the plan considered: its word and its title. `checked` is
+    False when no one could say whether it has an official server (the
+    registry was off, down, or the word too short to search)."""
+
+    service: str
+    title: str
+    checked: bool = True
+
+
+class ServiceChoice(BaseModel):
+    """Story 4.3e, server-filled: for one missing capability, the service
+    chosen and why. `server` is the name of its official server, or None:
+    then a custom FastMCP server will be built for its API (Story 4.4),
+    and Pre-Flight shows a placeholder row. `without_official` are the
+    other services considered that have no official server."""
+
+    need: str
+    service: str
+    title: str
+    named: bool = False
+    server: str | None = None
+    reason: str
+    without_official: list[ServiceMention] = Field(default_factory=list)
+
+
 class PlannerOutput(DagBlueprint):
     agents: list[PlannedAgent]
+    # Story 4.3e: per capability the task needs from an outside service, the
+    # services that could provide it. Sanitised server-side; never stored
+    # with the plan.
+    capabilities: list[MissingCapability] = Field(
+        default_factory=list,
+        description=(
+            "Only for what the task needs from an outside service that none of the listed MCP "
+            "servers provides, at most 4. Words only: never a project, file, person or code."
+        ),
+    )
 
 
 # --- what Claude is asked to write ---------------------------------------------
@@ -249,30 +327,54 @@ class PlannerOutput(DagBlueprint):
 
 _NODE_FIELDS = ("node_id", "topic", "source", "source_ref", "neighbors", "required", "reason")
 _AGENT_FIELDS = ("node_id", "parent_id", "responsibility", "task_type", "depends_on", "nodes")
-_PLAN_FIELDS = ("intent", "agents", "missing_capabilities")
+_PLAN_FIELDS = ("intent", "agents", "capabilities")
 
 
-def _reply_model(name: str, model: type[BaseModel], fields: tuple[str, ...], overrides: dict | None = None) -> type[BaseModel]:
+def _reply_model(
+    name: str, model: type[BaseModel], fields: tuple[str, ...], doc: str, overrides: dict | None = None
+) -> type[BaseModel]:
     """A model with only `fields` of `model` that it actually has, each with
     its own annotation (or the override) and its Field info (description,
-    default)."""
+    default). `doc` is a short description of its own: the models'
+    docstrings are about the server, not for the planner, and would only
+    grow the grammar."""
     overrides = overrides or {}
     kept = {
         field: (overrides.get(field, model.model_fields[field].annotation), model.model_fields[field])
         for field in fields
         if field in model.model_fields
     }
-    return create_model(name, __doc__=model.__doc__, **kept)
+    return create_model(name, __doc__=doc, **kept)
 
 
-PlannerReplyNode = _reply_model("PlannerReplyNode", Node, _NODE_FIELDS)
+PlannerReplyNode = _reply_model("PlannerReplyNode", Node, _NODE_FIELDS, "One subtopic node in an agent's context graph.")
 PlannerReplyAgent = _reply_model(
-    "PlannerReplyAgent", PlannedAgent, _AGENT_FIELDS, {"nodes": list[PlannerReplyNode]}
+    "PlannerReplyAgent", PlannedAgent, _AGENT_FIELDS, "One agent of the plan.", {"nodes": list[PlannerReplyNode]}
 )
-PlannerReply = _reply_model("PlannerReply", PlannerOutput, _PLAN_FIELDS, {"agents": list[PlannerReplyAgent]})
+PlannerReplyCandidate = _reply_model(
+    "PlannerReplyCandidate", ServiceCandidate, ("service", "reason"), "A service that could do it."
+)
+PlannerReplyCapability = _reply_model(
+    "PlannerReplyCapability",
+    MissingCapability,
+    ("need", "named_service", "candidates"),
+    "A missing capability.",
+    {"candidates": list[PlannerReplyCandidate]},
+)
+PlannerReply = _reply_model(
+    "PlannerReply",
+    PlannerOutput,
+    _PLAN_FIELDS,
+    "The plan.",
+    {"agents": list[PlannerReplyAgent], "capabilities": list[PlannerReplyCapability]},
+)
 
 
 def planner_output_from_reply(reply: BaseModel) -> "PlannerOutput":
     """The full plan model from Claude's slim reply; server-filled fields take
     their defaults and are set later."""
     return PlannerOutput.model_validate(reply.model_dump())
+
+
+DagBlueprint.model_rebuild()
+PlannerOutput.model_rebuild()

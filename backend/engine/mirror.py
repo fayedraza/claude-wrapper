@@ -12,7 +12,9 @@ reads only these (never checkpoint blobs):
   `entered_nodes`, Story 3.4), and for trouble (Story 3.7) its reason,
   the text it had written so far (`kept_text`, never shown as a result), and
   its newest thinking; for a question (Story 3.8), the question, with the
-  same kept text and thinking. `tool_calls` and `server_problems` (JSON,
+  same kept text and thinking; for a found MCP server's credentials
+  (Story 4.3a), `setup` (JSON: names and descriptions, never values).
+  `tool_calls` and `server_problems` (JSON,
   Story 4.1b) hold its MCP tool calls and server problems;
   `unavailable_servers` (JSON, Story 4.1c) the servers its current or last
   call couldn't use, and `active_tool_calls` the calls running now, read
@@ -45,6 +47,7 @@ from .models import (
     PAUSE_STATUSES,
     TERMINAL_STATUSES,
     ActiveToolCall,
+    AgentSetup,
     RunAgentView,
     RunSummary,
     RunView,
@@ -152,6 +155,18 @@ def _json_list(node: dict[str, str], name: str, adapter: TypeAdapter, run_id: st
     except (ValueError, ValidationError) as exc:
         logger.warning("unreadable %s for %s/%s, shown as none: %s", name, run_id, agent_id, exc)
         return []
+
+
+def _setup(node: dict[str, str], run_id: str, agent_id: str) -> AgentSetup | None:
+    """The setup an agent waits on (Story 4.3a), only while it waits."""
+    raw = node.get("setup")
+    if node.get("status") != "waiting_input" or not raw:
+        return None
+    try:
+        return AgentSetup.model_validate_json(raw)
+    except (ValueError, ValidationError) as exc:
+        logger.warning("unreadable setup for %s/%s, shown as none: %s", run_id, agent_id, exc)
+        return None
 
 
 def _encode(fields: dict[str, Any]) -> dict[str, str]:
@@ -581,6 +596,7 @@ class Mirror:
                     trouble_kind=(node.get("trouble_kind") or None) if node.get("status") == "trouble" else None,
                     question=(node.get("question") or None) if node.get("status") == "waiting_input" else None,
                     question_context=(node.get("question_context") or None) if node.get("status") == "waiting_input" else None,
+                    setup=_setup(node, run_id, agent["agent_id"]),
                     thinking=node.get("thinking") or None,
                     thinking_available=node.get("thinking_available") != "False",
                     input_tokens=input_tokens,

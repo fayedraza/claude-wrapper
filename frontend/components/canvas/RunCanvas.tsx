@@ -118,7 +118,10 @@ function AgentCard({ data: { agent }, selected }: NodeProps<AgentNode>) {
       <span className={`${above ? "mt-[4px]" : "mt-auto"} flex min-w-0 items-center justify-between gap-space-2`}>
         <StatusChip status={status} />
         {agent.status === "waiting_input" && (
-          <span className="text-label font-bold text-text1 dark:text-text1-dark">? Question</span>
+          <span className="text-label font-bold text-text1 dark:text-text1-dark">
+            {/* Story 4.3a: waiting on a found server's key, not a question. */}
+            {agent.setup && !agent.question ? "⚠ Setup" : "? Question"}
+          </span>
         )}
       </span>
       <Handle type="source" position={Position.Bottom} isConnectable={false} className="!opacity-0" />

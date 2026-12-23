@@ -18,6 +18,8 @@ import {
   type ToolCallRecord,
 } from "@/lib/runs-api";
 import AgentGraphPanel from "./AgentGraphPanel";
+import { KeepOfferLine, useKeepOffers } from "./KeepOffers";
+import KeepServerDialog from "./KeepServerDialog";
 import ResumePanel from "./ResumePanel";
 import SavePanel from "./SavePanel";
 import TaskTypeLabel from "./TaskTypeLabel";
@@ -34,6 +36,16 @@ const RunCanvas = dynamic(() => import("@/components/canvas/RunCanvas"), {
 });
 
 /** Status notes under a row; telemetry has its own line. */
+
+/** Story 4.3f: what a setup pause waits on, in a few words. */
+function setupNeed(setup: NonNullable<RunAgentView["setup"]>): string {
+  const title = setup.title || setup.server;
+  if (setup.kind === "token") return `${title} needs a token from you`;
+  if (setup.kind === "oauth-client" && setup.needs.length > 0) return `${title} needs your app's client ID`;
+  if (setup.kind === "oauth" || setup.kind === "oauth-client") return `sign in to ${title}`;
+  return `${setup.server} needs a key from you`;
+}
+
 function agentMeta(agent: RunAgentView): string[] {
   const meta: string[] = [];
   if (agent.status === "completed" || agent.status === "failed") meta.push("Finished, nothing to stop");
@@ -61,6 +73,8 @@ function summaryLine(agent: RunAgentView): string {
     case "cancelled":
       return agent.error ?? "Not run.";
     case "waiting_input":
+      // Story 4.3a: waiting on a found MCP server's credentials.
+      if (agent.setup && !agent.question) return `Needs setup: ${setupNeed(agent.setup)}`;
       return `Blocked on a decision: ${agent.question || agent.responsibility}`;
     case "trouble":
       return `Needs your decision: ${agent.trouble_reason || agent.responsibility}`;
@@ -206,7 +220,14 @@ function AgentToolLine({ agent, clockOffset }: { agent: RunAgentView; clockOffse
   );
 }
 
-function RunAgentRow({ runId, agent, runEnd, onViewGraph, onOpenDrawer, clockOffset = 0 }: RunAgentRowProps) {
+function RunAgentRow({
+  runId,
+  agent,
+  runEnd,
+  onViewGraph,
+  onOpenDrawer,
+  clockOffset = 0,
+}: RunAgentRowProps) {
   const [resultOpen, setResultOpen] = useState(false);
   // Always open on the canvas, which is where its details are shown.
   const [detailsOpen, setDetailsOpen] = useState(!onViewGraph);
@@ -253,11 +274,15 @@ function RunAgentRow({ runId, agent, runEnd, onViewGraph, onOpenDrawer, clockOff
             {asking && onOpenDrawer && (
               <button
                 type="button"
-                aria-label={`Answer the question from ${agent.agent_id}`}
+                aria-label={
+                  agent.setup && !agent.question
+                    ? `Set up ${agent.setup.server} for ${agent.agent_id}`
+                    : `Answer the question from ${agent.agent_id}`
+                }
                 onClick={(event) => onOpenDrawer(event.currentTarget)}
                 className="rounded-full border border-status-waiting-input/45 bg-status-waiting-input/14 px-[8px] py-[2px] text-[10.5px] font-bold text-[#92600C] focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 dark:border-status-waiting-input-dark/60 dark:text-status-waiting-input-dark"
               >
-                ? Question
+                {agent.setup && !agent.question ? "⚠ Setup" : "? Question"}
               </button>
             )}
           </div>
@@ -477,7 +502,14 @@ export default function RunStatusList({
         .map((a) => ({
           id: a.agent_id,
           asking: a.status === "waiting_input",
-          key: JSON.stringify([a.agent_id, a.status, a.status === "waiting_input" ? a.question ?? "" : a.trouble_reason ?? ""]),
+          // Story 4.3a: waiting on a found server's key.
+          settingUp: a.status === "waiting_input" && !!a.setup && !a.question,
+          key: JSON.stringify([
+            a.agent_id,
+            a.status,
+            a.pauses?.length ?? 0,
+            a.status === "waiting_input" ? a.question ?? a.setup?.server ?? "" : a.trouble_reason ?? "",
+          ]),
         }))
     : [];
   const pausedKey = pausedNow.map((a) => a.key).join("\n");
@@ -497,11 +529,13 @@ export default function RunStatusList({
     if (waiting.length > 0) {
       const say = (ids: string[], one: string, many: string) =>
         ids.length > 0 ? `${ids.join(", ")} ${ids.length === 1 ? one : many}` : "";
-      const asking = waiting.filter((a) => a.asking).map((a) => a.id);
+      const asking = waiting.filter((a) => a.asking && !a.settingUp).map((a) => a.id);
+      const settingUp = waiting.filter((a) => a.settingUp).map((a) => a.id);
       const troubled = waiting.filter((a) => !a.asking).map((a) => a.id);
       setAnnouncement(
         [
           say(asking, "has a question for you.", "have questions for you."),
+          say(settingUp, "needs setup.", "need setup."),
           say(troubled, "needs your decision.", "need your decision."),
         ]
           .filter(Boolean)
@@ -532,6 +566,26 @@ export default function RunStatusList({
   }, []);
 
   const finished = run !== null && isRunFinished(run);
+  // Story 4.3b: keep a found server the run used.
+  // Asked once the run's own status is terminal, and only for runs that
+  // used a server found online.
+  const usedFound =
+    run?.agents.some((agent) => agent.nodes.some((node) => node.mcp_server?.origin === "registry")) ?? false;
+  const keep = useKeepOffers(runId, run !== null && TERMINAL_STATUSES.has(run.status) && usedFound);
+  const [keeping, setKeeping] = useState<{ server: string; scope: string; opener: HTMLButtonElement } | null>(null);
+  const keepingOffer = keeping
+    ? keep.offers.find((offer) => offer.server === keeping.server && offer.scope === keeping.scope)
+    : undefined;
+  const openKeep = useCallback(
+    (server: string, scope: string, opener: HTMLButtonElement) => setKeeping({ server, scope, opener }),
+    []
+  );
+  const closeKeep = useCallback(() => setKeeping(null), []);
+  const restoreKeepFocus = useCallback(() => {
+    const opener = keeping?.opener;
+    const target = opener?.isConnected ? opener : statusRef.current;
+    target?.focus({ preventScroll: true });
+  }, [keeping]);
   const stop = useStop(() => stopRun(runId));
   const now = useNow(run !== null && isRunTiming(run));
   const totals = run ? runTelemetry(run, now) : null;
@@ -677,6 +731,27 @@ export default function RunStatusList({
           <SavePanel runId={runId} />
         </div>
       )}
+      {keep.offers.length > 0 && (
+        <div data-testid="keep-offers" className="mt-space-2">
+          {keep.offers.map((offer) => (
+            <KeepOfferLine
+              key={`${offer.scope}:${offer.server}`}
+              offer={offer}
+              onKeep={(button) => openKeep(offer.server, offer.scope, button)}
+              onDismiss={async () => {
+                await keep.dismiss(offer);
+                // Its buttons are gone: the run's status line takes focus.
+                statusRef.current?.focus({ preventScroll: true });
+              }}
+            />
+          ))}
+        </div>
+      )}
+      {keep.error && (
+        <p role="alert" data-testid="keep-offers-error" className="mt-space-2 text-small text-status-failed dark:text-status-failed-dark">
+          Couldn&apos;t check which servers you can keep: {keep.error}
+        </p>
+      )}
       {run?.resume_note && (
         <p className="mt-space-2 text-small text-text2 dark:text-text2-dark">{run.resume_note}</p>
       )}
@@ -768,6 +843,21 @@ export default function RunStatusList({
           onClose={closeGraph}
           restoreFocus={restoreGraphFocus}
           announcement={announcement}
+        />
+      )}
+      {keepingOffer && keepingOffer.state !== "dismissed" && (
+        <KeepServerDialog
+          runId={runId}
+          offer={keepingOffer}
+          places={keep.places}
+          holdMinutes={keep.hold_minutes}
+          onClose={closeKeep}
+          onKept={(offer) => {
+            keep.replace(offer);
+            keep.reload();
+          }}
+          onStale={keep.reload}
+          restoreFocus={restoreKeepFocus}
         />
       )}
       {drawerAgent && !graphAgent && (

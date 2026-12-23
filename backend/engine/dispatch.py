@@ -30,6 +30,20 @@ Questions (Story 3.8) take the same path: an agent whose call ends in
 the same way for an answer or a stop. The answer continues it as a push
 does.
 
+Setup (Story 4.3a): before each call, an agent whose approved found MCP
+server needs credentials not yet given for this run is saved as
+`waiting_input` with a `setup` field (which credentials, never values) and
+waits for them, or for "continue without", with no Claude call and no Turn.
+If the server then fails to start with them, it asks again with the reason.
+
+Sign-in (Story 4.3f): a company's own hosted server may instead need a
+personal token, your app's client ID, or a sign-in in the browser. The
+token and client ID are asked for the same way. For a sign-in, the agent
+starts (or joins) the run's flow for that server (`dynamic_tools.oauth`)
+and waits, paused with the sign-in link once it is known, until the flow
+ends: signed in, it goes on; timed out, refused or stopped, it goes on
+without the server, or asks again with why.
+
 Tools (Story 4.1b): each agent keeps one `AgentSession` across its calls,
 so its tool call limit counts every push and answer, and what it was
 offered stays the same. Its tool calls and server problems are written to
@@ -52,26 +66,29 @@ from langgraph.graph import END, START, StateGraph
 
 from brain.claude_model import ResolvedModel
 from brain.meta_planner.models import AgentSpec, DagBlueprint
+from dynamic_tools import credentials, oauth
+from dynamic_tools.models import ServerSummary
+from dynamic_tools.runtime import SetupRejected, approved_servers
 
 from .agent_call import (
     MAX_THINKING_CHARS,
     AgentCallError,
     AgentClientFactory,
-    AgentStopped,
     AgentPause,
     AgentQuestion,
     AgentSession,
-    question_context,
+    AgentStopped,
     AgentTrouble,
     Reply,
     Turn,
     call_agent,
     file_fingerprints,
     join_text,
+    question_context,
 )
 from .mirror import Mirror, utc_now
-from .models import MAX_ENTERED_NODES, TERMINAL_STATUSES
-from .stop import RunControl, overall_status
+from .models import MAX_ENTERED_NODES, TERMINAL_STATUSES, AgentSetup
+from .stop import NUDGED, RunControl, overall_status
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +107,66 @@ TROUBLE_WRITE_BACKOFF = (0.2, 0.5)
 TROUBLE_NOT_SAVED_MESSAGE = "This agent needed a decision, but that couldn't be saved"
 
 QUESTION_NOT_SAVED_MESSAGE = "This agent had a question for you, but it couldn't be saved"
+
+SETUP_NOT_SAVED_MESSAGE = "This agent needed a key from you, but that couldn't be saved"
+
+
+def setup_needed(run_id: str, agent: AgentSpec) -> ServerSummary | None:
+    """The first approved found server of `agent` that needs credentials
+    not yet given (or skipped) in this run (Story 4.3a), or (Story 4.3f) a
+    token, a client ID or a sign-in not yet done."""
+    for summary in approved_servers(agent):
+        if summary.origin != "registry":
+            continue
+        key = (summary.name, summary.scope)
+        if credentials.skipped(run_id, key):
+            continue
+        if oauth.kind_of(summary) is not None:
+            if oauth.phase(run_id, summary) is None:
+                continue
+            return summary
+        if not summary.setup_needs:
+            continue
+        given = credentials.get(run_id, key) or {}
+        if all(given.get(need.name) for need in summary.setup_needs):
+            continue
+        return summary
+    return None
+
+
+def setup_for(run_id: str, summary: ServerSummary, error: str | None) -> AgentSetup:
+    """What the pause shows for `summary` now (never a value)."""
+    base = {
+        "server": summary.name,
+        "scope": summary.scope,
+        "repo_url": summary.repo_url,
+        "website_url": summary.website_url,
+        "error": error,
+    }
+    kind = oauth.kind_of(summary)
+    if kind is None:
+        return AgentSetup(**base, needs=summary.setup_needs)
+    title = oauth.title_of(summary)
+    # Where to create a token: only a page the list names for it.
+    extra = {"title": title, "signup_url": summary.signup_url, "docs_url": summary.token_url}
+    if kind == "token":
+        return AgentSetup(**base, needs=[oauth.TOKEN_NEED], kind="token", **extra)
+    step = oauth.phase(run_id, summary)
+    if kind == "oauth-client" and step == "client":
+        return AgentSetup(
+            **base,
+            needs=[oauth.CLIENT_ID_NEED, oauth.CLIENT_SECRET_NEED],
+            kind="oauth-client",
+            redirect_uri=oauth.redirect_uri(),
+            **extra,
+        )
+    return AgentSetup(
+        **base,
+        needs=[],
+        kind=kind,
+        redirect_uri=oauth.redirect_uri() if kind == "oauth-client" else None,
+        **extra,
+    )
 
 
 def _guarded(description: str, write: Callable[[], object]) -> None:
@@ -168,7 +245,7 @@ def build_graph(
                     return not stop.stopped
 
             # Story 4.1b: the same across every call of this agent.
-            session = AgentSession()
+            session = AgentSession(run_id=run_id)
             activity = session.activity
 
             def tool_fields() -> dict[str, str]:
@@ -345,6 +422,17 @@ def build_graph(
             fingerprints = None
             # The question it is waiting on an answer to (Story 3.8), else None.
             question: str | None = None
+            # Story 4.3a: why a found server's credentials were rejected.
+            setup_errors: dict[tuple[str, str], str] = {}
+
+            def give_up(rejection, count: int) -> None:
+                """Keys refused too often: the run goes on without it."""
+                why = f"its keys were refused {count} times ({rejection.reason})"
+                try:
+                    credentials.skip(run_id, rejection.key, why)
+                except credentials.RunNotOpenError:
+                    pass
+                activity.add_problem(f"{rejection.server} wasn't used: {why}")
 
             def save_trouble(fields: dict[str, Any]) -> bool | None:
                 """Save the pause: True once saved, False if the agent was
@@ -366,6 +454,84 @@ def build_graph(
                 estimated = estimated or exc_estimated or sums["output_tokens"] > base["output_tokens"] + output_tokens
                 return sums
 
+            def wait_for_setup(
+                needed: ServerSummary, key: tuple[str, str], error: str | None, sums: dict[str, int], signing_in: bool
+            ) -> str:
+                """Pause on a server's setup until it is given, skipped, or
+                (a sign-in) the run's flow for it ends. "stopped", "unsaved"
+                (Redis kept failing) or "again" (check what it needs now)."""
+                first = True
+                while True:
+                    shown_error = error
+                    if signing_in:
+                        status = oauth.ensure(run_id, needed)
+                        if status.state != "pending":
+                            # Signed in, going on without it, or the client
+                            # ID is asked for again: leave the pause.
+                            stop.drop_decision()
+                            if not first:
+                                _guarded(
+                                    "leave sign-in pause",
+                                    lambda: mirror.transitions(
+                                        run_id,
+                                        {agent_id: {"status": "executing", "setup": ""}},
+                                        only_if_open=agent_id,
+                                        only_if_status="waiting_input",
+                                    ),
+                                )
+                            return "again"
+                        shown_error = status.error or error
+                        setup = setup_for(run_id, needed, shown_error).model_copy(
+                            update={"sign_in_url": status.sign_in_url}
+                        )
+                    else:
+                        setup = setup_for(run_id, needed, shown_error or oauth.last_error(run_id, key))
+                    if first:
+                        saved = save_trouble(
+                            {
+                                "status": "waiting_input",
+                                "setup": setup.model_dump_json(),
+                                "question": "",
+                                "question_context": "",
+                                "trouble_reason": "",
+                                "trouble_kind": "",
+                                "kept_text": kept,
+                                **(
+                                    {"live_input_tokens": sums["input_tokens"], "live_output_tokens": sums["output_tokens"]}
+                                    if sums["input_tokens"] or sums["output_tokens"]
+                                    else {}
+                                ),
+                                **tool_fields(),
+                                **clear_active(),
+                            }
+                        )
+                        if saved is False:
+                            stop.drop_decision()
+                            return "stopped"
+                        if saved is None:
+                            stop.drop_decision()
+                            return "unsaved"
+                        first = False
+                    else:
+                        # Only while it still waits: a give or a skip may
+                        # have moved it on already.
+                        _guarded(
+                            "update sign-in pause",
+                            lambda: mirror.transitions(
+                                run_id,
+                                {agent_id: {"setup": setup.model_dump_json()}},
+                                only_if_open=agent_id,
+                                only_if_status="waiting_input",
+                            ),
+                        )
+                    decision = stop.await_decision()
+                    if decision is None:
+                        return "stopped"
+                    if decision is NUDGED:
+                        # The sign-in changed: show it, or go on.
+                        continue
+                    return "again"
+
             def paused(exc: AgentPause) -> dict[str, int]:
                 """Take in a pause: its tokens, its text, and whether the
                 model can show thinking."""
@@ -376,6 +542,33 @@ def build_graph(
                 return absorb(exc.input_tokens, exc.output_tokens, exc.estimated)
 
             while True:
+                needed = setup_needed(run_id, agent)
+                if needed is not None:
+                    # Ask for a found server's credentials before the call
+                    # (Story 4.3a), or (4.3f) a token, a client ID or a
+                    # sign-in: no Claude call, no Turn.
+                    key = (needed.name, needed.scope)
+                    sums = totals(0, 0)
+                    error = setup_errors.pop(key, None)
+                    signing_in = oauth.kind_of(needed) in ("oauth", "oauth-client") and oauth.phase(
+                        run_id, needed
+                    ) == "sign_in"
+                    stop.expect_decision()
+                    undo = oauth.listen(run_id, key, stop.nudge) if signing_in else None
+                    try:
+                        outcome = wait_for_setup(needed, key, error, sums, signing_in)
+                    finally:
+                        if undo is not None:
+                            undo()
+                    if outcome == "stopped":
+                        return stopped(**sums)
+                    if outcome == "unsaved":
+                        message = f"{SETUP_NOT_SAVED_MESSAGE}: {needed.name}"
+                        spent = dict(sums) if sums["input_tokens"] or sums["output_tokens"] else {}
+                        break
+                    # Given, skipped or signed in (`stop.give_setup`, or
+                    # the sign-in flow): check again.
+                    continue
                 thinking.update(text="", cut=False, dirty=bool(turns))
                 try:
                     if fingerprints is None:
@@ -397,6 +590,22 @@ def build_graph(
                     )
                 except AgentStopped as exc:
                     return stopped(**totals(exc.input_tokens, exc.output_tokens))
+                except SetupRejected as exc:
+                    # Before any Claude call, every server already stopped:
+                    # ask again for each refused key, up to the limit.
+                    for rejection in exc.rejections:
+                        used = rejection.used
+                        if rejection.kind in ("oauth", "oauth-client"):
+                            # Story 4.3f: its tokens were refused: sign in
+                            # again, keeping your client ID.
+                            oauth.forget_sign_in(run_id, rejection.key)
+                            used = None
+                        count = credentials.reject(run_id, rejection.key, used)
+                        if count >= credentials.MAX_REJECTIONS:
+                            give_up(rejection, count)
+                        else:
+                            setup_errors[rejection.key] = rejection.message
+                    continue
                 except AgentQuestion as exc:
                     question = exc.question
                     context = question_context(exc.text)
@@ -456,9 +665,9 @@ def build_graph(
                 live.update(sums)
                 stop.expect_decision()
                 pause: dict[str, Any] = (
-                    {"status": "waiting_input", "question": question, "question_context": context, "trouble_reason": "", "trouble_kind": ""}
+                    {"status": "waiting_input", "question": question, "question_context": context, "setup": "", "trouble_reason": "", "trouble_kind": ""}
                     if question is not None
-                    else {"status": "trouble", "trouble_reason": trouble[0], "trouble_kind": trouble[1], "question": "", "question_context": ""}
+                    else {"status": "trouble", "trouble_reason": trouble[0], "trouble_kind": trouble[1], "question": "", "question_context": "", "setup": ""}
                 )
                 fields = {
                     **pause,

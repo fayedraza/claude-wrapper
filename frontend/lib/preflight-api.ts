@@ -21,7 +21,17 @@ export interface ServerTool {
 }
 
 /** Where a configured MCP server is set up in Claude Code. */
-export type ServerScope = "project" | "local" | "user" | "managed";
+export type ServerScope = "project" | "local" | "user" | "managed" | "run";
+
+/** Story 4.3a: a credential a server found online needs. Never a value. */
+export interface SetupNeed {
+  name: string;
+  description: string;
+  /** Passed as an environment variable or an HTTP header. */
+  kind: "env" | "header";
+  /** Story 4.3f: may be left empty (an app's client secret). */
+  optional?: boolean;
+}
 
 /** A configured server's status (backend `dynamic_tools/models.py`). */
 export type ServerStatus =
@@ -84,6 +94,79 @@ export interface PreflightItem {
   /** A saved grant has this name, but the server comes from the project's
    * .mcp.json, so the grant doesn't pre-approve it. */
   grant_name_only?: boolean;
+  /** Story 4.3a: a server found in the MCP Registry, never pre-approved. */
+  found_server?: boolean;
+  /** The missing capability it was found for. */
+  capability?: string | null;
+  /** The planner's reason, or "No further reason given". */
+  reason?: string | null;
+  /** What the registry says it does (cleaned and capped). */
+  description?: string | null;
+  publisher?: string | null;
+  repo_url?: string | null;
+  version?: string | null;
+  /** "Runs on your machine (npm)" or "Hosted at <host>". */
+  runs?: string | null;
+  runs_locally?: boolean | null;
+  setup_needs?: SetupNeed[];
+  /** The host a hosted found server sends tool requests to. */
+  host?: string | null;
+  /** What pinning its version does and doesn't fix. */
+  version_note?: string | null;
+  /** The organisation's policy denies it: it can't be ticked. */
+  blocked_by_policy?: boolean;
+  /** Story 4.3d: an official server (its registry namespace is the domain
+   * it is hosted on): the domain, and "official · hosted by <domain>",
+   * shown in place of the trust line. */
+  official?: string | null;
+  official_line?: string | null;
+  /** The planner's pick among the servers found for this capability, and
+   * its one-sentence reason. */
+  recommended?: boolean;
+  recommendation?: string | null;
+  /** Another server for the same capability: the recommended item's
+   * node_id. Shown collapsed after it. */
+  alternative_of?: string | null;
+  /** It signs you in (Story 4.3e), or asked for a sign-in when listed
+   * (4.3d). Story 4.3f: it can be ticked; `sign_in_warning` says what
+   * you'll be asked for during the run, and `sign_in_note` is a
+   * registry-only server's "Needs a <domain> sign-in". */
+  needs_sign_in?: boolean;
+  sign_in_note?: string | null;
+  sign_in_warning?: string | null;
+  /** Story 4.3e, a server from the app's built-in list: what it needs from
+   * you ("Needs a Slack sign-in"), and where to sign up (https, from the
+   * list). */
+  access_need?: string | null;
+  signup_url?: string | null;
+  /** The other services considered for this capability that have no
+   * official MCP server (`checked` false: that couldn't be checked). */
+  without_official?: OtherService[];
+  /** A community server a plan from before holds: it can't be ticked. */
+  not_offered?: boolean;
+  not_offered_note?: string | null;
+}
+
+/** Story 4.3e: a service considered that has no official MCP server. */
+export interface OtherService {
+  title: string;
+  /** False when whether it has one couldn't be checked. */
+  checked: boolean;
+}
+
+/** Story 4.3e: a capability with no official MCP server. A custom FastMCP
+ * server will be built for its API (Story 4.4); it can't be ticked. */
+export interface CustomServer {
+  need: string;
+  service: string;
+  title: string;
+  named: boolean;
+  /** "custom: <Title or service>". */
+  label: string;
+  note: string;
+  reason: string;
+  /** The other services considered, which have no official server either. */
+  without_official: OtherService[];
 }
 
 export interface PreflightAgentGroup {
@@ -95,12 +178,30 @@ export interface PreflightChecklist {
   agents: PreflightAgentGroup[];
   /** Story 4.1a: configured servers the plan doesn't use. */
   other_servers?: OtherServer[];
+  /** Story 4.3a: what planning's MCP Registry search came to. */
+  registry_notes?: string[];
+  /** Story 4.3e: capabilities with no official server (placeholders). */
+  custom_servers?: CustomServer[];
 }
 
 export interface PreflightDecision {
   agent_id: string;
   node_id: string;
   approved: boolean;
+  /** Story 4.3a, a found server listed in Pre-Flight: the tools ticked. */
+  tools?: string[];
+}
+
+/** Story 4.3a: what ticking a found server lists. */
+export interface FoundTools {
+  /** listed; needs_setup (not started before the run); blocked; failed;
+   * needs_sign_in (an official server that signs you in during the run;
+   * Story 4.3f: it stays ticked, and `reason` says what you'll be asked
+   * for). */
+  status: "listed" | "needs_setup" | "blocked" | "failed" | "needs_sign_in";
+  tools: ServerTool[];
+  tools_truncated: boolean;
+  reason: string | null;
 }
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
@@ -122,4 +223,28 @@ export async function getPreflightChecklist(planId: string, signal?: AbortSignal
   }
 
   return (await response.json()) as PreflightChecklist;
+}
+
+/** Story 4.3a: ticking a found server approves running it. A keyless one is
+ * started from the plan's stored install spec, its tools listed, and
+ * stopped. Aborting (unticking) cancels the listing and stops it. */
+export async function listFoundTools(
+  planId: string,
+  agentId: string,
+  nodeId: string,
+  signal?: AbortSignal
+): Promise<FoundTools> {
+  const response = await apiFetch(
+    `${API_BASE_URL}/api/preflight/found-tools`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ plan_id: planId, agent_id: agentId, node_id: nodeId }),
+    },
+    { signal, mutates: false, timeoutMs: 60_000 }
+  );
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response, `Listing its tools failed (${response.status}).`));
+  }
+  return (await response.json()) as FoundTools;
 }

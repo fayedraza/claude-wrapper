@@ -27,10 +27,13 @@ folder every feature works on. It is resolved per request, never falls back
 to the app's own repo, and a run keeps the project it started in.
 """
 
+import asyncio
+import json
+import sys
 import logging
 import os
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from functools import lru_cache
 from pathlib import Path
@@ -40,7 +43,7 @@ import anyio.to_thread
 import redis
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from pydantic import BaseModel, Field, field_validator
 
@@ -55,6 +58,11 @@ from brain.meta_planner.decompose import (
     decompose_task,
 )
 from brain.meta_planner.preflight import (
+    REGISTRY_OFF_NOTE,
+    REGISTRY_PARTIAL_NOTE,
+    REGISTRY_PASS_FAILED_NOTE,
+    REGISTRY_UNREACHABLE_NOTE,
+    REGISTRY_UNUSED_NOTE,
     PreflightBlueprintError,
     PreflightChecklist,
     PreflightValidationError,
@@ -80,9 +88,15 @@ from brain.settings_router.models import (
 )
 from brain.settings_router.router import SettingsPathError, classify_request
 from brain.settings_router.summary import get_current_configuration
+from dynamic_tools import credentials as mcp_credentials
+from dynamic_tools import keep as mcp_keep
 from dynamic_tools import processes as mcp_processes
+from dynamic_tools import oauth as mcp_oauth
+from dynamic_tools import official_list
+from dynamic_tools import registry as mcp_registry
+from dynamic_tools.config import current_policy
 from dynamic_tools.discovery import clean_text, discover_servers, known_servers
-from dynamic_tools.models import ConfiguredServer
+from dynamic_tools.models import ConfiguredServer, ServerTool
 from dynamic_tools.scrub import scrub_known
 from engine.agent_call import AgentClientFactory
 from engine.errors import (
@@ -111,7 +125,16 @@ from engine.models import (
     StartRunRequest,
     StartRunResponse,
 )
-from engine.plan_store import load_plan, load_plan_project, load_resume_note, save_plan
+from engine.plan_store import (
+    load_plan,
+    load_plan_project,
+    load_registry_notes,
+    load_resume_note,
+    load_sign_in_needed,
+    save_found_tools,
+    save_plan,
+    save_sign_in_needed,
+)
 from engine.recovery import recover_interrupted_runs
 from engine.resume import agents_to_run, plan_resume, preview_resume
 from engine.runs import (
@@ -123,12 +146,21 @@ from engine.runs import (
     start_run,
 )
 from engine.saved_runs import import_if_missing, preview_save, save_run
-from engine.stop import answer_agent, push_agent, stop_agent, stop_run
+from engine.stop import (
+    MAX_SETUP_BODY_BYTES,
+    SetupValuesError,
+    answer_agent,
+    give_setup,
+    push_agent,
+    stop_agent,
+    stop_run,
+)
 from engine.store import STORE_UNAVAILABLE_MESSAGE, redis_call
 from engine.stream import RunSubscription, stream_run
 from gateway.errors import ErrorEnvelope
-from projects import git_ops
+from projects import app_settings, git_ops
 from projects import store as project_store
+from projects.app_settings import AppSettings, AppSettingsError
 from projects.browse import (
     FolderListing,
     ProjectPathError,
@@ -165,12 +197,36 @@ async def lifespan(app_: FastAPI) -> AsyncIterator[None]:
             logger.warning("Removed %d unfinished clone(s) left by a restart: %s", len(cleaned), ", ".join(cleaned))
     except Exception as exc:  # noqa: BLE001 -- startup must not depend on it
         logger.warning("Could not clean up unfinished clones at startup: %s", exc)
+    # Story 4.3e: the built-in list of official servers, checked now: an
+    # invalid one is logged loudly and treated as empty.
+    listed = official_list.servers()
+    if not listed:
+        logger.error("No built-in official MCP servers are loaded: check dynamic_tools/official_servers.json")
+    if mcp_registry.local_urls_allowed():
+        logger.warning(
+            "Test mode: %s=1, so servers found online may be at a local http URL. Never set it outside tests.",
+            mcp_registry.TEST_LOCAL_URLS_ENV,
+        )
+    if os.environ.get(mcp_registry.TEST_COMMAND_ENV):
+        logger.warning(
+            "Test mode: %s is set, so servers found online run a stand-in command. Never set it outside tests.",
+            mcp_registry.TEST_COMMAND_ENV,
+        )
     if git_ops.allow_file_urls():
         logger.warning(
             "Test mode: %s=1, so file:// clone URLs are allowed. Never set it outside tests.",
             git_ops.TEST_FILE_URLS_ENV,
         )
+    # Story 4.3f: a sign-in callback's code and state never reach the
+    # access log.
+    mcp_oauth.install_log_filter()
+    for level, note in mcp_oauth.startup_notes(sys.argv):
+        logger.log(level, note)
     yield
+    # Story 4.3b: credentials held for Keep offers go with the backend.
+    mcp_credentials.clear_all()
+    # Story 4.3f: and every sign-in, with its tokens.
+    mcp_oauth.clear_all()
     close_checkpointer()
 
 
@@ -364,6 +420,16 @@ def close_checkpointer() -> None:
         _checkpointer, _checkpointer_redis = None, None
 
 
+RegistrySearch = Callable[[list[str]], mcp_registry.SearchResult]
+
+
+def get_registry_search() -> RegistrySearch:
+    """Story 4.3a: how planning searches the MCP Registry. Tests override
+    it, so they never reach the real registry. Story 4.3e: only service
+    words are searched, and only official servers are kept."""
+    return mcp_registry.search_sync
+
+
 def get_run_launcher() -> Launcher:
     """FastAPI dependency: how a run's dispatch is started (a background
     thread). Overridden in tests to run inline."""
@@ -530,6 +596,32 @@ async def handle_preflight_validation_error(request: Request, exc: PreflightVali
     )
 
 
+@app.exception_handler(SetupValuesError)
+async def handle_setup_values(request: Request, exc: SetupValuesError) -> JSONResponse:
+    # Story 4.3a: never echoes a value.
+    return JSONResponse(
+        status_code=422,
+        content=ErrorEnvelope(error_code="runs.invalid_setup", message=str(exc)).model_dump(),
+    )
+
+
+@app.exception_handler(mcp_keep.KeepError)
+async def handle_keep_error(request: Request, exc: mcp_keep.KeepError) -> JSONResponse:
+    # Story 4.3b: never echoes a value.
+    return JSONResponse(
+        status_code=exc.status,
+        content=ErrorEnvelope(error_code=exc.code, message=str(exc)).model_dump(),
+    )
+
+
+@app.exception_handler(AppSettingsError)
+async def handle_app_settings_error(request: Request, exc: AppSettingsError) -> JSONResponse:
+    return JSONResponse(
+        status_code=500,
+        content=ErrorEnvelope(error_code="app_settings.save_failed", message=str(exc)).model_dump(),
+    )
+
+
 @app.exception_handler(PlanNotFoundError)
 async def handle_plan_not_found(request: Request, exc: PlanNotFoundError) -> JSONResponse:
     return JSONResponse(
@@ -670,6 +762,7 @@ def decompose(
     client: anthropic.Anthropic = Depends(get_anthropic_client),
     model: ResolvedModel = Depends(get_model),
     redis_client: redis.Redis = Depends(get_redis),
+    registry_search: RegistrySearch = Depends(get_registry_search),
 ) -> PlannedBlueprint:
     """Story 2.1: decompose a submitted intent into a `DagBlueprint` preview
     (main orchestrator + subagents). Story 3.1b: the blueprint is stored
@@ -684,6 +777,13 @@ def decompose(
     just to list their tools, then stops them, and gives the planner their
     names and tools -- never their configuration. If that fails, planning
     goes on without servers.
+
+    Story 4.3a: when the planner names capabilities none of them provides
+    and registry search is on (Settings), the MCP Registry is searched for
+    those words only, between the planner's two passes. If it can't be
+    reached, Pre-Flight says so. Story 4.3e: services the built-in list of
+    official servers knows are never searched (the list is used even with
+    registry search off), and only official servers are offered.
     """
     project_root = claude_dir.parent.resolve()
     # Check the plan store first, so a down Redis costs no Claude call.
@@ -693,15 +793,70 @@ def decompose(
     if not payload.intent.strip():
         raise MetaPlannerValidationError("intent must not be blank")
     mcp_servers = _servers_for_planning(project_root)
+    searching = app_settings.load().registry_search
+    outcome: dict = {"searched": False, "off": False, "unreachable": False, "partial": False}
+    report: dict = {}
+
+    def find_servers(words: list[str]) -> mcp_registry.SearchResult:
+        # Story 4.3e: `answered` says which words were really checked; the
+        # others' placeholders say so.
+        if not words:
+            return mcp_registry.SearchResult()
+        if not searching:
+            outcome["off"] = True
+            return mcp_registry.SearchResult()
+        outcome["searched"] = True
+        try:
+            result = registry_search(words)
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as exc:  # noqa: BLE001 -- planning must not depend on the registry
+            logger.warning("Couldn't search the MCP Registry: %s", type(exc).__name__)
+            outcome["unreachable"] = True
+            return mcp_registry.SearchResult(unreachable=True)
+        outcome["unreachable"] = result.unreachable
+        outcome["partial"] = result.partial
+        return result
+
     try:
-        blueprint = decompose_task(payload.intent, project_root, client, model=model.model, mcp_servers=mcp_servers)
+        blueprint = decompose_task(
+            payload.intent,
+            project_root,
+            client,
+            model=model.model,
+            mcp_servers=mcp_servers,
+            find_servers=find_servers,
+            report=report,
+        )
     except MetaPlannerLLMError as exc:
         message = model_rejection_message(exc.__cause__, model) if exc.__cause__ else None
         if message is None:
             raise
         raise MetaPlannerLLMError(message) from exc
-    plan_id = save_plan(redis_client, blueprint, project_root=project_root)
+    plan_id = save_plan(
+        redis_client, blueprint, project_root=project_root, registry_notes=_registry_notes(outcome, report)
+    )
     return PlannedBlueprint(**blueprint.model_dump(), plan_id=plan_id)
+
+
+def _registry_notes(outcome: dict, report: dict) -> list[str]:
+    """What Pre-Flight says about how planning looked for official servers.
+    Story 4.3e: the built-in list is used whatever the registry did; a
+    capability with no official server gets a placeholder row instead of a
+    note."""
+    notes: list[str] = []
+    if outcome["off"]:
+        notes.append(REGISTRY_OFF_NOTE)
+    elif outcome["searched"] and outcome["unreachable"]:
+        notes.append(REGISTRY_UNREACHABLE_NOTE)
+    elif outcome["searched"] and outcome["partial"]:
+        notes.append(REGISTRY_PARTIAL_NOTE)
+    if report.get("found"):
+        if report.get("second_pass") == "failed":
+            notes.append(REGISTRY_PASS_FAILED_NOTE)
+        elif not report.get("used_found"):
+            notes.append(REGISTRY_UNUSED_NOTE)
+    return notes
 
 
 def _plan_project(redis_client: redis.Redis, plan_id: str) -> Path:
@@ -726,11 +881,102 @@ def preflight_checklist(
     project_root = _plan_project(redis_client, payload.plan_id)
     # Story 4.1a: servers from config and the discovery cache only --
     # building the checklist never starts one.
-    return build_checklist(
+    checklist = build_checklist(
         agents_to_run(plan, load_resume_note(redis_client, payload.plan_id)),
         project_root / ".claude",
         known_servers(project_root),
+        # Story 4.3d: an official server that asked for a sign-in when it
+        # was listed for this plan can't be ticked (kept with the plan, so
+        # this holds after a restart too).
+        _signed_out(redis_client, payload.plan_id),
     )
+    checklist.registry_notes = load_registry_notes(redis_client, payload.plan_id)
+    return checklist
+
+
+def _signed_out(redis_client: redis.Redis, plan_id: str) -> set[str]:
+    """Story 4.3d: a plan's found servers that asked for a sign-in."""
+    remembered = {name for name, listing in mcp_registry.listings_for(plan_id).items() if listing.needs_sign_in}
+    return remembered | load_sign_in_needed(redis_client, plan_id)
+
+
+class FoundToolsRequest(BaseModel):
+    plan_id: str
+    agent_id: str
+    node_id: str
+
+
+class FoundTools(BaseModel):
+    # listed: started, listed and stopped. needs_setup: it needs a key, so
+    # it isn't started before the run. blocked: the policy denies it.
+    # failed: it couldn't start or list (`reason`, scrubbed).
+    # needs_sign_in (Story 4.3d): an official server asked for a sign-in
+    # (OAuth), or signs you in (Story 4.3e). Story 4.3f: it stays ticked;
+    # `reason` says what you'll be asked for during the run.
+    status: str
+    tools: list[ServerTool] = []
+    tools_truncated: bool = False
+    reason: str | None = None
+
+
+@app.post("/api/preflight/found-tools", response_model=FoundTools)
+async def preflight_found_tools(
+    payload: FoundToolsRequest, request: Request, redis_client: redis.Redis = Depends(get_redis)
+) -> FoundTools:
+    """Story 4.3a: a found server was ticked in Pre-Flight, which approves
+    running its code: start a keyless one from the plan's stored install
+    spec only (never anything the client sends), list its tools, and stop
+    it. Cached per plan and server. If the client goes away (it was
+    unticked), the listing is cancelled and the server stopped."""
+    plan = await anyio.to_thread.run_sync(lambda: load_plan(redis_client, payload.plan_id))
+    project_root = await anyio.to_thread.run_sync(lambda: _plan_project(redis_client, payload.plan_id))
+    node = next(
+        (
+            n
+            for a in plan.agents
+            if a.node_id == payload.agent_id
+            for n in a.nodes
+            if n.node_id == payload.node_id
+        ),
+        None,
+    )
+    server = node.mcp_server if node is not None else None
+    if server is None or server.origin != "registry":
+        raise PreflightValidationError(f"Agent {payload.agent_id!r} has no found server {payload.node_id!r}")
+    if server.setup_needs:
+        return FoundTools(status="needs_setup")
+    # Story 4.3d: one that asked for a sign-in isn't asked again.
+    if server.official and server.name in await anyio.to_thread.run_sync(
+        lambda: load_sign_in_needed(redis_client, payload.plan_id)
+    ):
+        return FoundTools(status="needs_sign_in", reason=official_list.sign_in_warning(server, signed_out=True))
+    policy = current_policy()
+    listing_task = asyncio.ensure_future(
+        mcp_registry.list_found_tools(payload.plan_id, server, project_root, policy.blocks)
+    )
+    try:
+        while not listing_task.done():
+            await asyncio.wait({listing_task}, timeout=0.25)
+            if not listing_task.done() and await request.is_disconnected():
+                listing_task.cancel()
+                break
+        listing = await listing_task
+    except asyncio.CancelledError:
+        listing_task.cancel()
+        raise
+    if listing.blocked:
+        return FoundTools(status="blocked", reason=listing.reason)
+    if listing.needs_sign_in:
+        await anyio.to_thread.run_sync(lambda: save_sign_in_needed(redis_client, payload.plan_id, server.name))
+        warning = official_list.sign_in_warning(server, signed_out=True)
+        return FoundTools(status="needs_sign_in", reason=warning or listing.reason)
+    if listing.reason is not None:
+        return FoundTools(status="failed", reason=listing.reason)
+    # Kept with the plan, so the ticked tools survive a backend restart.
+    await anyio.to_thread.run_sync(
+        lambda: save_found_tools(redis_client, payload.plan_id, server.name, listing.tools)
+    )
+    return FoundTools(status="listed", tools=listing.tools, tools_truncated=listing.truncated)
 
 
 @app.post("/api/runs", response_model=StartRunResponse)
@@ -900,6 +1146,224 @@ def answer_run_agent(
     return answer_agent(redis_client, run_id, agent_id, payload.answer)
 
 
+SETUP_BODY_MESSAGE = "Send the server, its scope, and either a value for each field or skip."
+MAX_SETUP_VALUE_CHARS = 10_000
+
+
+def _setup_payload(body: object) -> tuple[str, str, dict[str, str] | None]:
+    """The setup request's server, scope and values (None: skip). Checked
+    here, not by FastAPI, so a rejected request never echoes a value."""
+    if not isinstance(body, dict):
+        raise SetupValuesError(SETUP_BODY_MESSAGE)
+    server, scope, values, skip = body.get("server"), body.get("scope"), body.get("values"), body.get("skip")
+    if not isinstance(server, str) or not isinstance(scope, str) or len(server) > 300 or len(scope) > 20:
+        raise SetupValuesError(SETUP_BODY_MESSAGE)
+    if skip is True:
+        return server, scope, None
+    if not isinstance(values, dict) or len(values) > 20:
+        raise SetupValuesError(SETUP_BODY_MESSAGE)
+    for name, value in values.items():
+        if not isinstance(value, str) or len(name) > 200 or len(value) > MAX_SETUP_VALUE_CHARS:
+            raise SetupValuesError(SETUP_BODY_MESSAGE)
+    return server, scope, dict(values)
+
+
+@app.post("/api/runs/{run_id}/agents/{agent_id}/setup", response_model=RunView)
+async def setup_run_agent(
+    run_id: str, agent_id: str, request: Request, redis_client: redis.Redis = Depends(get_redis)
+) -> RunView:
+    """Story 4.3a: give the credentials a found MCP server needs, or skip
+    it (`{server, scope, values | skip}`). Values are kept in this
+    process's memory for the run only; never stored, logged or echoed.
+    409 if the agent isn't waiting on that server."""
+    declared = request.headers.get("content-length")
+    if declared is not None and (not declared.isdigit() or int(declared) > MAX_SETUP_BODY_BYTES):
+        raise SetupValuesError(SETUP_BODY_MESSAGE)
+    raw = bytearray()
+    async for chunk in request.stream():
+        raw += chunk
+        if len(raw) > MAX_SETUP_BODY_BYTES:
+            raise SetupValuesError(SETUP_BODY_MESSAGE)
+    try:
+        body = json.loads(bytes(raw) or b"null")
+    except ValueError:
+        body = None
+    server, scope, values = _setup_payload(body)
+    return await anyio.to_thread.run_sync(lambda: give_setup(redis_client, run_id, agent_id, server, scope, values))
+
+
+# ---- Story 4.3f: signing in to a company's hosted server ----------------------
+
+_NO_STORE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff"}
+
+
+def _sign_in_page(message: str, status_code: int) -> HTMLResponse:
+    """A tiny page for the browser tab: never a code, a state or a link."""
+    body = (
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Sign-in</title></head>"
+        f"<body><p>{message}</p></body></html>"
+    )
+    return HTMLResponse(body, status_code=status_code, headers=_NO_STORE)
+
+
+# Not "signed in" yet: the code is exchanged after this; the drawer says how
+# it went.
+SIGNED_IN_PAGE = "Finishing the sign-in — go back to the app."
+NOT_COMPLETED_PAGE = "The sign-in wasn't completed. You can close this tab."
+UNKNOWN_SIGN_IN_PAGE = "This sign-in isn't waiting any more. You can close this tab."
+
+
+@app.get(mcp_oauth.SIGN_IN_PATH + "/{flow_id}")
+def open_sign_in(flow_id: str) -> Response:
+    """Send the browser on to the company's sign-in page of a sign-in that
+    waits on it (checked: https, on the authorization server discovered).
+    The page's URL is never stored or shown; this link carries only the
+    flow's id."""
+    opened = mcp_oauth.open_sign_in(flow_id)
+    if opened is None:
+        return _sign_in_page(UNKNOWN_SIGN_IN_PAGE, 404)
+    url, cookie, nonce = opened
+    # Single use. The redirect necessarily carries the sign-in's `state` to
+    # the browser (OAuth needs it there); the nonce cookie ties the callback
+    # to this browser (login CSRF).
+    response = RedirectResponse(url, status_code=302, headers=_NO_STORE)
+    response.set_cookie(
+        cookie,
+        nonce,
+        max_age=int(mcp_oauth.SIGN_IN_TIMEOUT_SECONDS) + 60,
+        path="/api/oauth",
+        httponly=True,
+        samesite="lax",
+    )
+    return response
+
+
+@app.get(mcp_oauth.CALLBACK_PATH)
+def oauth_callback(request: Request) -> HTMLResponse:
+    """Where the company sends the browser after you approve. Resolves the
+    sign-in only for a known, pending `state`; anything else is a 400.
+    Never echoes, logs or redirects with the code or the state."""
+    query = request.query_params
+    state, code, error = query.get("state"), query.get("code"), query.get("error")
+    if not mcp_oauth.complete(state, code, error, dict(request.cookies)):
+        return _sign_in_page(UNKNOWN_SIGN_IN_PAGE, 400)
+    page = _sign_in_page(NOT_COMPLETED_PAGE if error or not code else SIGNED_IN_PAGE, 200)
+    for name in request.cookies:
+        if name.startswith("cw_sign_in_"):
+            page.delete_cookie(name, path="/api/oauth")
+    return page
+
+
+# ---- Story 4.3b: keep a found server --------------------------------------
+
+KEEP_BODY_MESSAGE = "Send where to keep it, the preview's hash, and any values asked for."
+
+
+async def _read_small_json(request: Request, message: str) -> object:
+    """A small JSON body, read here so a rejected one is never echoed."""
+    declared = request.headers.get("content-length")
+    if declared is not None and (not declared.isdigit() or int(declared) > MAX_SETUP_BODY_BYTES):
+        raise mcp_keep.KeepValuesError(message)
+    raw = bytearray()
+    async for chunk in request.stream():
+        raw += chunk
+        if len(raw) > MAX_SETUP_BODY_BYTES:
+            raise mcp_keep.KeepValuesError(message)
+    try:
+        return json.loads(bytes(raw) or b"null")
+    except ValueError:
+        return None
+
+
+class _KeepBody:
+    """A keep request's fields, checked here, not by FastAPI, so a rejected
+    request never echoes a value."""
+
+    def __init__(self, body: object, *, needs_hash: bool) -> None:
+        if not isinstance(body, dict):
+            raise mcp_keep.KeepValuesError(KEEP_BODY_MESSAGE)
+        place, scope, name = body.get("place"), body.get("scope", "run"), body.get("name")
+        expected, values = body.get("expected_hash"), body.get("values")
+        if place not in mcp_keep.PLACES or not isinstance(scope, str) or len(scope) > 20:
+            raise mcp_keep.KeepValuesError(KEEP_BODY_MESSAGE)
+        if name is not None and (not isinstance(name, str) or len(name) > 200):
+            raise mcp_keep.KeepValuesError(KEEP_BODY_MESSAGE)
+        if needs_hash and (not isinstance(expected, str) or len(expected) > 200):
+            raise mcp_keep.KeepValuesError(KEEP_BODY_MESSAGE)
+        if values is not None:
+            if not needs_hash or not isinstance(values, dict) or len(values) > 20:
+                raise mcp_keep.KeepValuesError(KEEP_BODY_MESSAGE)
+            for key, value in values.items():
+                if not isinstance(value, str) or len(key) > 200 or len(value) > MAX_SETUP_VALUE_CHARS:
+                    raise mcp_keep.KeepValuesError(KEEP_BODY_MESSAGE)
+        self.place: mcp_keep.Place = place
+        self.scope: str = scope
+        self.name: str | None = name
+        self.expected: str = expected if isinstance(expected, str) else ""
+        self.values: dict[str, str] | None = dict(values) if isinstance(values, dict) else None
+
+
+def _keep_run(redis_client: redis.Redis, run_id: str) -> tuple[RunView, Path]:
+    return get_run(redis_client, run_id), run_project(redis_client, run_id)
+
+
+@app.get("/api/runs/{run_id}/keep-offers", response_model=mcp_keep.KeepOffers)
+def read_keep_offers(
+    run_id: str = Depends(open_run), redis_client: redis.Redis = Depends(get_redis)
+) -> mcp_keep.KeepOffers:
+    """Story 4.3b: once the run has finished, the found servers it used
+    that can be kept in the developer's Claude Code config."""
+    run, project_root = _keep_run(redis_client, run_id)
+    return mcp_keep.offers(redis_client, run, project_root)
+
+
+@app.post("/api/runs/{run_id}/keep-offers/{server:path}/preview", response_model=mcp_keep.KeepPreview)
+async def preview_keep(
+    server: str, request: Request, run_id: str = Depends(open_run), redis_client: redis.Redis = Depends(get_redis)
+) -> mcp_keep.KeepPreview:
+    """Story 4.3b: exactly what keeping would write (`{place, scope?,
+    name?}`), masked. Writes nothing."""
+    body = _KeepBody(await _read_small_json(request, KEEP_BODY_MESSAGE), needs_hash=False)
+
+    def work() -> mcp_keep.KeepPreview:
+        run, project_root = _keep_run(redis_client, run_id)
+        return mcp_keep.preview(redis_client, run, project_root, server, body.place, body.scope, body.name)
+
+    return await anyio.to_thread.run_sync(work)
+
+
+@app.post("/api/runs/{run_id}/keep-offers/{server:path}/keep", response_model=mcp_keep.KeepOffer)
+async def keep_server(
+    server: str, request: Request, run_id: str = Depends(open_run), redis_client: redis.Redis = Depends(get_redis)
+) -> mcp_keep.KeepOffer:
+    """Story 4.3b: write the server to `.mcp.json` (project) or
+    `~/.claude.json` (local), `{place, expected_hash, scope?, name?,
+    values?}`. Values are never echoed, logged or stored anywhere else.
+    409 when the config changed since the preview or can't be read."""
+    body = _KeepBody(await _read_small_json(request, KEEP_BODY_MESSAGE), needs_hash=True)
+
+    def work() -> mcp_keep.KeepOffer:
+        run, project_root = _keep_run(redis_client, run_id)
+        return mcp_keep.keep(
+            redis_client, run, project_root, server, body.place, body.values, body.expected, body.scope, body.name
+        )
+
+    return await anyio.to_thread.run_sync(work)
+
+
+@app.post("/api/runs/{run_id}/keep-offers/{server:path}/dismiss", response_model=mcp_keep.KeepOffers)
+def dismiss_keep(
+    server: str,
+    scope: str = Query(default="run", max_length=20),
+    run_id: str = Depends(open_run),
+    redis_client: redis.Redis = Depends(get_redis),
+) -> mcp_keep.KeepOffers:
+    """Story 4.3b: "Not now" -- the offer is gone for this run, and the
+    credentials held for it are cleared. 409 unless the offer is open."""
+    run, project_root = _keep_run(redis_client, run_id)
+    return mcp_keep.dismiss(redis_client, run, project_root, server, scope)
+
+
 @app.post("/api/runs/{run_id}/agents/{agent_id}/stop-waiting", response_model=RunView)
 def stop_waiting_run_agent(run_id: str, agent_id: str, redis_client: redis.Redis = Depends(get_redis)) -> RunView:
     """Story 3.8: Stop on an agent's question, as Stop does, cancelling what
@@ -929,6 +1393,19 @@ def current_configuration(claude_dir: Path = Depends(get_claude_dir)) -> Current
     never writes anything.
     """
     return get_current_configuration(claude_dir)
+
+
+@app.get("/api/app-settings", response_model=AppSettings)
+def read_app_settings() -> AppSettings:
+    """Story 4.3a: the app's own settings (registry search on or off)."""
+    return app_settings.load()
+
+
+@app.put("/api/app-settings", response_model=AppSettings)
+def write_app_settings(payload: AppSettings) -> AppSettings:
+    """Story 4.3a: save the app's own settings to
+    `~/.claude-wrapper/settings.json`, atomically."""
+    return app_settings.save(payload)
 
 
 @app.post("/api/settings/apply")

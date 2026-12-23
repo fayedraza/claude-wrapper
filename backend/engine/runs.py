@@ -26,7 +26,7 @@ from .errors import StoreUnavailableError
 from .git_state import git_state
 from .mirror import CHECKPOINT_TTL_SECONDS, Mirror, run_key, utc_now
 from .models import RunAgentView, RunList, RunSummary, RunView
-from .plan_store import load_plan, load_resume_note
+from .plan_store import load_found_tools, load_plan, load_resume_note, load_sign_in_needed
 from .resume import agents_to_run, kept_results, with_kept_agents
 from .saved_runs import list_saved
 from .stop import RunControl, register, unregister
@@ -84,6 +84,11 @@ def start_run(
         model=model.model,
         kept_results=kept_results(source, note),
         planned=plan,
+        # Story 4.3a: the tools found servers listed when ticked, kept
+        # with the plan so a restart doesn't lose them.
+        found_tools=load_found_tools(redis_client, plan_id),
+        # Story 4.3d: one that asked for a sign-in can't be approved.
+        needs_sign_in=load_sign_in_needed(redis_client, plan_id),
     )
     kept: list[RunAgentView] = []
     if source is not None and note is not None:

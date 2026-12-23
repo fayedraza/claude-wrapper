@@ -227,6 +227,96 @@ def _fresh_mcp_discovery() -> None:
     clear_cache()
 
 
+LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "testserver"})
+
+
+@pytest.fixture(autouse=True)
+def _no_network(monkeypatch) -> None:
+    """Story 4.3e: any real httpx request to a host other than this machine
+    fails, whatever code sends it: the registry, GitHub, or a company's MCP
+    endpoint. Stand-ins (`httpx.MockTransport`) and local test servers still
+    work."""
+    import httpx
+
+    real_sync = httpx.HTTPTransport.handle_request
+    real_async = httpx.AsyncHTTPTransport.handle_async_request
+
+    def check(request: httpx.Request) -> None:
+        if request.url.host not in LOCAL_HOSTS:
+            raise httpx.ConnectError(f"tests never reach {request.url.host}", request=request)
+
+    def sync(self, request):
+        check(request)
+        return real_sync(self, request)
+
+    async def async_(self, request):
+        check(request)
+        return await real_async(self, request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", sync)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", async_)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_mcp_registry(monkeypatch) -> None:
+    """Story 4.3a: no test ever reaches the real MCP Registry. A search
+    that isn't given its own transport fails as unreachable; tests that
+    search pass an `httpx.MockTransport`. Story 4.3e: nor GitHub (no code
+    calls it any more) or any company's MCP endpoint, and the built-in list
+    of official servers is loaded afresh."""
+    import httpx
+
+    from dynamic_tools import credentials, registry
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("tests never reach the real MCP Registry", request=request)
+
+    monkeypatch.setattr(registry, "_default_transport", lambda: httpx.MockTransport(refuse))
+    from dynamic_tools import official_list
+
+    official_list.reset()
+    # No DNS in tests: every host resolves to a public address unless a
+    # test says otherwise.
+    monkeypatch.setattr(registry, "_resolve", lambda host: ["93.184.216.34"])
+    # Story 4.3d: nor any remote MCP server (an official server is hosted
+    # on its vendor's domain): only servers on this machine are connected
+    # to. Tests that stand in a session of their own replace this.
+    from urllib.parse import urlsplit
+
+    from dynamic_tools import discovery, runtime
+
+    real_open_session = discovery.open_session
+
+    def local_only(config, *args, **kwargs):
+        if config.kind != "stdio" and urlsplit(config.url).hostname not in ("127.0.0.1", "localhost", "::1"):
+            raise httpx.ConnectError("tests never reach a remote MCP server")
+        return real_open_session(config, *args, **kwargs)
+
+    monkeypatch.setattr(discovery, "open_session", local_only)
+    monkeypatch.setattr(runtime, "open_session", local_only)
+    monkeypatch.delenv(registry.TEST_COMMAND_ENV, raising=False)
+    monkeypatch.delenv(registry.TEST_LOCAL_URLS_ENV, raising=False)
+    # Story 4.3f: the redirect URI is always the default port in tests.
+    from dynamic_tools import oauth
+
+    monkeypatch.delenv(oauth.PORT_ENV, raising=False)
+    registry.clear_listings()
+    # Story 4.3b: never the real Claude Code CLI; tests that use one give
+    # a fake on a temporary PATH.
+    from dynamic_tools import keep
+
+    monkeypatch.setattr(keep, "find_claude", lambda: None)
+    yield
+    registry.clear_listings()
+    official_list.reset()
+    # Story 4.3b: held credentials (and their timers) and started marks.
+    credentials.clear_all()
+    with credentials._lock:
+        credentials._started.clear()
+    # Story 4.3f: every sign-in, its tokens and its flows.
+    oauth.clear_all()
+
+
 @pytest.fixture(autouse=True)
 def fake_redis() -> FakeRedis:
     """Every gateway test gets an in-memory Redis instead of a real one."""

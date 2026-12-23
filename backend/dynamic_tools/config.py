@@ -75,7 +75,7 @@ def managed_mcp_path() -> Path | None:
     return managed_dir / MANAGED_MCP_FILE if managed_dir is not None else None
 
 
-def _managed_settings() -> list[dict]:
+def managed_settings() -> list[dict]:
     """Managed settings files, highest precedence first (as Claude Code and
     `brain.claude_model` read them)."""
     managed_dir = claude_model.default_managed_dir()
@@ -301,17 +301,17 @@ def load_server_configs(project_root: Path, environ: Mapping[str, str] | None = 
     unapproved ones are returned with `approved=False`, and ones the
     managed policy denies with `blocked=True`."""
     environ = os.environ if environ is None else environ
-    managed_settings = _managed_settings()
-    policy = Policy(managed_settings)
+    managed = managed_settings()
+    policy = Policy(managed)
 
     def build(name: str, scope: ServerScope, entry: dict, approved: bool) -> ServerConfig:
         return _to_config(
             name, scope, entry, approved=approved, policy=policy, project_root=project_root, environ=environ
         )
 
-    managed = managed_mcp_path()
-    if managed is not None and managed.is_file():
-        servers = _servers_in(_read(managed))
+    managed_file = managed_mcp_path()
+    if managed_file is not None and managed_file.is_file():
+        servers = _servers_in(_read(managed_file))
         return [build(name, "managed", entry, True) for name, entry in sorted(servers.items())]
 
     claude_json = _read(Path.home() / ".claude.json")
@@ -322,7 +322,7 @@ def load_server_configs(project_root: Path, environ: Mapping[str, str] | None = 
             _read(project_root / ".claude" / "settings.json"),
             _read(project_root / ".claude" / "settings.local.json"),
             _user_settings(),
-            *managed_settings,
+            *managed,
         ]
     )
 
@@ -337,3 +337,8 @@ def load_server_configs(project_root: Path, environ: Mapping[str, str] | None = 
         merged[name] = ("local", entry, True)
 
     return [build(name, scope, entry, approved) for name, (scope, entry, approved) in sorted(merged.items())]
+
+
+def current_policy() -> Policy:
+    """The organisation's managed allow and deny lists, read now."""
+    return Policy(managed_settings())

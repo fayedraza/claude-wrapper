@@ -3,7 +3,14 @@
 import { type MouseEvent, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
-import { answerAgent, cancelAgent, pushAgent, stopWaitingAgent, type RunAgentView } from "@/lib/runs-api";
+import {
+  answerAgent,
+  cancelAgent,
+  giveSetup,
+  pushAgent,
+  stopWaitingAgent,
+  type RunAgentView,
+} from "@/lib/runs-api";
 import StatusChip from "./StatusChip";
 import { SECONDARY_BUTTON } from "./buttons";
 import { agentStats, isTiming, NONE_YET, useNow } from "./telemetry";
@@ -18,6 +25,44 @@ export const NO_REASONING_YET = "No reasoning yet.";
 
 export const EMPTY_ANSWER_MESSAGE = "Write an answer first.";
 
+export const EMPTY_SETUP_MESSAGE = "Fill in every field, or continue without this server.";
+
+export const EMPTY_REQUIRED_MESSAGE = "Fill in the required fields, or continue without this server.";
+
+export const SIGN_IN_PENDING = "Getting the sign-in link…";
+
+/** Story 4.3f: only this app's own sign-in link (on this machine) or an
+ * https page is ever opened. */
+export function safeLink(url: string | null | undefined): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    if (parsed.username || parsed.password) return null;
+    if (parsed.protocol === "https:") return parsed.toString();
+    if (parsed.protocol === "http:" && (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1")) {
+      return parsed.toString();
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/** Story 4.3f: what a setup pause asks for, in words. */
+function setupIntro(setup: NonNullable<RunAgentView["setup"]>): string {
+  const title = setup.title || setup.server;
+  if (setup.kind === "token") {
+    return `${title} needs a personal token before this agent can use it. Create a ${title} token, then paste it here. It is sent to ${title} as "Authorization: Bearer …", is used for this run only, and is never sent to Claude.`;
+  }
+  if (setup.kind === "oauth-client" && setup.needs.length > 0) {
+    return `${title} needs your own app before this agent can use it. Create a ${title} app, add the redirect URL below to it, then paste its client ID (and client secret, if it has one). They are used for this run only and never sent to Claude.`;
+  }
+  if (setup.kind === "oauth" || setup.kind === "oauth-client") {
+    return `Sign in to ${title} so this agent can use it. The sign-in page opens in a new tab (the link works once); after you approve, come back here: the run continues by itself, or this drawer says what went wrong. Nothing from the sign-in is sent to Claude.`;
+  }
+  return "";
+}
+
 const SECTION_LABEL = "mb-space-2 text-[11px] font-bold uppercase tracking-wide text-text2 dark:text-text2-dark";
 
 const STAT_CARD =
@@ -30,16 +75,18 @@ const FIELD = `w-full resize-none rounded-[14px] border-[1.5px] border-[#DDD6C4]
 const MAIN_BUTTON = `w-full rounded-[12px] bg-accent px-[18px] py-[11px] text-[13.5px] font-semibold text-white shadow-[0_2px_8px_rgba(45,156,219,.28)] aria-disabled:opacity-60 ${FOCUS_RING}`;
 
 /** What the drawer shows, which follows the agent's status as it changes. */
-export type Framing = "trouble" | "question" | "reasoning";
+export type Framing = "trouble" | "question" | "setup" | "reasoning";
 
 export function framingOf(agent: RunAgentView): Framing {
   if (agent.status === "trouble") return "trouble";
+  // Story 4.3a: waiting on a found MCP server's credentials, not a question.
+  if (agent.status === "waiting_input" && agent.setup && !agent.question) return "setup";
   if (agent.status === "waiting_input") return "question";
   return "reasoning";
 }
 
 /** What was decided in the drawer and saved. */
-export type Decision = "push" | "cancel" | "answer" | "stop";
+export type Decision = "push" | "cancel" | "answer" | "stop" | "setup" | "skip";
 
 // The reasoning block's accent, per framing.
 const REASONING_ACCENT: Record<Framing, { rail: string; label: string; dot: string }> = {
@@ -47,6 +94,11 @@ const REASONING_ACCENT: Record<Framing, { rail: string; label: string; dot: stri
     rail: "border-l-status-trouble dark:border-l-status-trouble-dark",
     label: "text-[#B8571D] dark:text-status-trouble-dark",
     dot: "bg-status-trouble dark:bg-status-trouble-dark",
+  },
+  setup: {
+    rail: "border-l-status-waiting-input dark:border-l-status-waiting-input-dark",
+    label: "text-[#8A5A0F] dark:text-status-waiting-input-dark",
+    dot: "bg-status-waiting-input dark:bg-status-waiting-input-dark",
   },
   question: {
     rail: "border-l-status-waiting-input dark:border-l-status-waiting-input-dark",
@@ -111,15 +163,27 @@ export default function AgentDrawer({
   const restoreRef = useRef(restoreFocus);
   const [pending, setPending] = useState<Decision | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Story 4.3a: the credentials typed, held only in this drawer (never in a
+  // draft kept by the list) and cleared with each new pause.
+  const [secrets, setSecrets] = useState<Record<string, string>>({});
+  // Story 4.3f: the redirect URL was copied.
+  const [copied, setCopied] = useState(false);
+  const firstSecretRef = useRef<HTMLInputElement>(null);
   const framing = framingOf(agent);
   // A new pause (it went on and stopped or asked again), or a new framing:
   // nothing is pending.
-  const pauseKey = `${framing}:${agent.trouble_kind ?? ""}:${agent.trouble_reason ?? ""}:${agent.question ?? ""}`;
+  // The number of pauses so far changes on every new pause, even one that
+  // looks the same as the last (Story 4.3a: asking for a key again).
+  const pauseKey = `${framing}:${agent.pauses?.length ?? 0}:${agent.trouble_kind ?? ""}:${agent.trouble_reason ?? ""}:${
+    agent.question ?? ""
+  }:${agent.setup ? `${agent.setup.server}:${agent.setup.kind ?? "keys"}:${agent.setup.needs.length}:${agent.setup.error ?? ""}` : ""}`;
   const [shownPause, setShownPause] = useState(pauseKey);
   if (shownPause !== pauseKey) {
     setShownPause(pauseKey);
     setPending(null);
     setError(null);
+    setSecrets({});
+    setCopied(false);
   }
   // The pause now shown, so a request sent for an earlier one can tell that
   // its result no longer applies.
@@ -144,7 +208,7 @@ export default function AgentDrawer({
       (element): element is HTMLElement => element instanceof HTMLElement && element !== root && !element.inert
     );
     for (const element of hidden) element.inert = true;
-    (fieldRef.current ?? closeRef.current)?.focus();
+    (fieldRef.current ?? firstSecretRef.current ?? closeRef.current)?.focus();
     return () => {
       // Runs while the drawer is still on the page, so focus can be checked.
       const active = document.activeElement;
@@ -162,7 +226,9 @@ export default function AgentDrawer({
   useLayoutEffect(() => {
     if (shownFraming.current === framing) return;
     shownFraming.current = framing;
-    if (!dialogRef.current?.contains(document.activeElement)) (fieldRef.current ?? closeRef.current)?.focus();
+    if (!dialogRef.current?.contains(document.activeElement)) {
+      (fieldRef.current ?? firstSecretRef.current ?? closeRef.current)?.focus();
+    }
   }, [framing]);
 
   useEffect(() => {
@@ -206,6 +272,12 @@ export default function AgentDrawer({
       fieldRef.current?.focus();
       return;
     }
+    const setup = agent.setup;
+    if (decision === "setup" && setup && setup.needs.some((need) => !need.optional && !(secrets[need.name] ?? "").trim())) {
+      setError(setup.needs.some((need) => need.optional) ? EMPTY_REQUIRED_MESSAGE : EMPTY_SETUP_MESSAGE);
+      firstSecretRef.current?.focus();
+      return;
+    }
     setPending(decision);
     setError(null);
     const sentFor = pauseKey;
@@ -215,16 +287,29 @@ export default function AgentDrawer({
       answer: () => answerAgent(runId, agent.agent_id, text),
       // Only while it is still waiting: never a resumed agent.
       stop: () => stopWaitingAgent(runId, agent.agent_id),
+      setup: () =>
+        giveSetup(
+          runId,
+          agent.agent_id,
+          setup?.server ?? "",
+          setup?.scope ?? "",
+          Object.fromEntries((setup?.needs ?? []).map((need) => [need.name, secrets[need.name] ?? ""]))
+        ),
+      skip: () => giveSetup(runId, agent.agent_id, setup?.server ?? "", setup?.scope ?? "", null),
     }[decision]();
     const failure = {
       push: ["Not pushed.", "Pushing failed."],
       cancel: ["Not cancelled.", "Cancelling failed."],
       answer: ["Not sent.", "Sending failed."],
       stop: ["Not stopped.", "Stopping failed."],
+      setup: ["Not saved.", "Saving failed."],
+      skip: ["Not saved.", "Saving failed."],
     }[decision];
     // A result for an earlier pause (it was answered, pushed or asked again
     // meanwhile) says nothing about the one shown now: ignore it.
     request.then(() => {
+      // The values leave the page once sent.
+      if (decision === "setup") setSecrets({});
       if (currentPause.current === sentFor) onDecided(decision);
     }, (err: unknown) => {
       if (currentPause.current !== sentFor) return;
@@ -235,7 +320,14 @@ export default function AgentDrawer({
 
   const thinking = agent.thinking_available === false ? null : agent.thinking?.trim() || null;
   const accent = REASONING_ACCENT[framing];
-  const describedBy = framing === "trouble" ? `${id}-reason` : framing === "question" ? `${id}-question` : undefined;
+  const describedBy =
+    framing === "trouble"
+      ? `${id}-reason`
+      : framing === "question"
+        ? `${id}-question`
+        : framing === "setup"
+          ? `${id}-setup`
+          : undefined;
 
   const errorLine = error && (
     <p role="alert" className="mt-space-2 text-small text-status-failed dark:text-status-failed-dark">
@@ -514,6 +606,202 @@ export default function AgentDrawer({
                   </button>
                 </div>
               </section>
+            </>
+          )}
+
+          {framing === "setup" && agent.setup && (
+            <>
+              <section aria-labelledby={`${id}-setup-label`} className="mb-space-5">
+                <h3 id={`${id}-setup-label`} className={SECTION_LABEL}>
+                  Server setup
+                </h3>
+                <div
+                  data-testid="setup-card"
+                  className="rounded-[16px] border-[1.5px] border-status-waiting-input/45 bg-[#FFFBF3] px-[18px] py-space-4 dark:border-status-waiting-input-dark/45 dark:bg-bg-dark"
+                >
+                  <p className="mb-[9px] text-[11px] font-bold uppercase tracking-wide text-[#8A5A0F] dark:text-status-waiting-input-dark">
+                    Blocked until you set it up
+                  </p>
+                  {(agent.setup.kind ?? "keys") === "keys" ? (
+                    <p id={`${id}-setup`} className="break-words text-[14px] leading-snug text-text1 dark:text-text1-dark">
+                      <span className="font-mono text-[12.5px] font-semibold">{agent.setup.server}</span> needs{" "}
+                      {agent.setup.needs.length === 1 ? "a credential" : "credentials"} before this agent can use it. Create{" "}
+                      {agent.setup.needs.length === 1 ? "it" : "them"} with the provider
+                      {agent.setup.website_url || agent.setup.repo_url ? " (see the links below)" : ""}, then paste{" "}
+                      {agent.setup.needs.length === 1 ? "it" : "them"} here. It is used for this run only and never sent to
+                      Claude.
+                    </p>
+                  ) : (
+                    <p
+                      id={`${id}-setup`}
+                      data-testid="setup-intro"
+                      className="break-words text-[14px] leading-snug text-text1 dark:text-text1-dark"
+                    >
+                      {setupIntro(agent.setup)}
+                    </p>
+                  )}
+                  {(agent.setup.kind ?? "keys") === "keys" && (agent.setup.website_url || agent.setup.repo_url) && (
+                    <ul className="mt-space-2 flex flex-col gap-[2px] text-[13px]">
+                      {agent.setup.website_url && (
+                        <li>
+                          Website:{" "}
+                          <a href={agent.setup.website_url} target="_blank" rel="noopener noreferrer" className={`break-all text-accent underline ${FOCUS_RING}`}>
+                            {agent.setup.website_url}
+                          </a>
+                        </li>
+                      )}
+                      {agent.setup.repo_url && (
+                        <li>
+                          Repository:{" "}
+                          <a href={agent.setup.repo_url} target="_blank" rel="noopener noreferrer" className={`break-all text-accent underline ${FOCUS_RING}`}>
+                            {agent.setup.repo_url}
+                          </a>
+                        </li>
+                      )}
+                    </ul>
+                  )}
+                  {(agent.setup.kind ?? "keys") !== "keys" && (
+                    <ul className="mt-space-2 flex flex-col gap-[2px] text-[13px]">
+                      {agent.setup.kind === "token" && safeLink(agent.setup.docs_url) && (
+                        <li>
+                          Where to create it:{" "}
+                          <a href={safeLink(agent.setup.docs_url) ?? undefined} target="_blank" rel="noopener noreferrer" className={`break-all text-accent underline ${FOCUS_RING}`}>
+                            {agent.setup.docs_url}
+                          </a>
+                        </li>
+                      )}
+                      {safeLink(agent.setup.signup_url) && agent.setup.signup_url !== agent.setup.docs_url && (
+                        <li data-testid="setup-signup">
+                          No account? Sign up at{" "}
+                          <a href={safeLink(agent.setup.signup_url) ?? undefined} target="_blank" rel="noopener noreferrer" className={`break-all text-accent underline ${FOCUS_RING}`}>
+                            {agent.setup.signup_url}
+                          </a>
+                        </li>
+                      )}
+                    </ul>
+                  )}
+                  {agent.setup.kind === "oauth-client" && agent.setup.redirect_uri && (
+                    <div data-testid="setup-redirect-uri" className="mt-space-3">
+                      <p className="mb-[4px] text-[12.5px] font-semibold text-text1 dark:text-text1-dark">
+                        Redirect URL to add to your app
+                      </p>
+                      <div className="flex items-center gap-space-2">
+                        <code className="min-w-0 flex-1 break-all rounded-[8px] bg-bg px-space-2 py-[6px] font-mono text-[12px] text-text1 dark:bg-bg-dark dark:text-text1-dark">
+                          {agent.setup.redirect_uri}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const uri = agent.setup?.redirect_uri ?? "";
+                            navigator.clipboard?.writeText(uri).then(
+                              () => setCopied(true),
+                              () => setCopied(false)
+                            );
+                          }}
+                          className={`flex-shrink-0 rounded-[10px] border border-[#E4E1D8] bg-surface px-space-3 py-[6px] text-[12.5px] font-semibold text-text1 hover:bg-bg dark:border-white/15 dark:bg-surface-dark dark:text-text1-dark ${FOCUS_RING}`}
+                        >
+                          {copied ? "Copied" : "Copy"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  {(agent.setup.kind === "oauth" || agent.setup.kind === "oauth-client") && agent.setup.needs.length === 0 && (
+                    <div className="mt-space-3">
+                      {safeLink(agent.setup.sign_in_url) ? (
+                        <a
+                          data-testid="setup-sign-in"
+                          href={safeLink(agent.setup.sign_in_url) ?? undefined}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className={`inline-block rounded-[12px] bg-accent px-[18px] py-[11px] text-[13.5px] font-semibold text-white ${FOCUS_RING}`}
+                        >
+                          Sign in to {agent.setup.title || agent.setup.server}
+                        </a>
+                      ) : (
+                        <p role="status" className="text-[13px] text-text2 dark:text-text2-dark">
+                          {SIGN_IN_PENDING}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                  {agent.setup.error && (
+                    <p data-testid="setup-error" className="mt-space-3 break-words text-small font-semibold text-status-trouble dark:text-status-trouble-dark">
+                      {agent.setup.error}
+                    </p>
+                  )}
+                </div>
+              </section>
+              <section aria-label="Credentials" className="border-t border-[#F1ECE0] pt-[18px] dark:border-white/10">
+                {agent.setup.needs.length > 0 && (
+                <form
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    decide("setup");
+                  }}
+                >
+                  {agent.setup.needs.map((need, index) => (
+                    <div key={need.name} className="mb-space-3">
+                      <label
+                        htmlFor={`${id}-secret-${index}`}
+                        className="mb-[4px] block font-mono text-[12.5px] font-semibold text-text1 dark:text-text1-dark"
+                      >
+                        {need.name}
+                        {need.optional ? " (optional)" : ""}
+                      </label>
+                      {need.description && (
+                        <p id={`${id}-secret-${index}-hint`} className="mb-[4px] text-[12.5px] text-text2 dark:text-text2-dark">
+                          {need.description}
+                        </p>
+                      )}
+                      <input
+                        ref={index === 0 ? firstSecretRef : undefined}
+                        id={`${id}-secret-${index}`}
+                        type="password"
+                        autoComplete="off"
+                        spellCheck={false}
+                        aria-required={need.optional ? "false" : "true"}
+                        aria-describedby={need.description ? `${id}-secret-${index}-hint` : undefined}
+                        value={secrets[need.name] ?? ""}
+                        onChange={(event) => {
+                          const value = event.target.value;
+                          setSecrets((prev) => ({ ...prev, [need.name]: value }));
+                          if (error === EMPTY_SETUP_MESSAGE) setError(null);
+                        }}
+                        maxLength={10000}
+                        className={FIELD}
+                      />
+                    </div>
+                  ))}
+                  <button type="submit" aria-disabled={pending !== null} className={MAIN_BUTTON}>
+                    {pending === "setup" ? "Continuing…" : "Continue"}
+                  </button>
+                </form>
+                )}
+                <button
+                  type="button"
+                  aria-disabled={pending !== null}
+                  onClick={() => decide("skip")}
+                  className={`mt-[10px] w-full rounded-[12px] border border-[#E4E1D8] bg-surface px-[18px] py-[11px] text-[13.5px] font-semibold text-text1 hover:bg-bg aria-disabled:opacity-60 dark:border-white/15 dark:bg-surface-dark dark:text-text1-dark ${FOCUS_RING}`}
+                >
+                  {pending === "skip" ? "Continuing…" : "Continue without this server"}
+                </button>
+                {errorLine}
+                <div className="mt-[18px] flex items-center justify-between gap-space-3 border-t border-[#F1ECE0] pt-space-4 dark:border-white/10">
+                  <span className="text-[12px] leading-normal text-text2 dark:text-text2-dark">
+                    Don&apos;t want to go on? You can stop the agent instead.
+                  </span>
+                  <button
+                    type="button"
+                    aria-label={`${pending === "stop" ? "Stopping" : "Stop"} ${agent.agent_id}`}
+                    aria-disabled={pending !== null}
+                    onClick={() => decide("stop")}
+                    className={`flex-shrink-0 rounded-[12px] border border-[#E4E1D8] bg-surface px-space-4 py-[9px] text-[13.5px] font-semibold text-text2 hover:bg-bg hover:text-text1 aria-disabled:opacity-60 dark:border-white/15 dark:bg-surface-dark dark:text-text2-dark ${FOCUS_RING}`}
+                  >
+                    {pending === "stop" ? "Stopping…" : "Stop"}
+                  </button>
+                </div>
+              </section>
+              {telemetry}
             </>
           )}
 

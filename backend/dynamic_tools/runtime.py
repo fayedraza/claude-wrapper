@@ -28,6 +28,18 @@ to it fail at once.
 
 Servers are keyed by (name, scope) throughout, so two servers with the same
 name in different scopes never mix.
+
+Story 4.3a: a server found in the MCP Registry (origin `registry`, scope
+`run`) is built from its install spec in the plan and the credentials given
+for this run (`credentials.py`), never from the configuration; the
+organisation's policy lists apply. All its tools are offered, flagged from
+their annotations. One the developer chose to go on without is left out. If
+it fails to start with the credentials given, `SetupRejected` is raised
+before any Claude call, so the agent can ask for them again.
+
+Story 4.3f: a company's own hosted server that signs you in starts with
+the run's personal token (`Authorization: Bearer`) or its sign-in
+(`oauth.provider_for`, memory only); refused, the agent asks again.
 """
 
 from __future__ import annotations
@@ -48,8 +60,8 @@ import anyio
 from brain.meta_planner.models import AgentSpec
 from brain.meta_planner.preflight import checklist_item
 
-from . import scrub
-from . import discovery
+from . import credentials, discovery, oauth, registry, scrub
+from .config import Policy, current_policy
 from .discovery import (
     MAX_TOOL_PAGES,
     _cap,
@@ -60,7 +72,7 @@ from .discovery import (
     open_session,
     without_starting,
 )
-from .models import ServerConfig, ServerSummary
+from .models import ServerConfig, ServerSummary, ServerTool
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +109,66 @@ FAILED_TO_START = "failed_to_start"
 NOT_CONFIGURED = "not_configured"
 MOVED_SCOPE = "moved_scope"
 STOPPED = "stopped"
+SKIPPED = "skipped"
+
+
+@dataclass(frozen=True)
+class Rejection:
+    """A found server that refused the credentials given for it: its key,
+    the values it was started with (to forget only those), and the
+    scrubbed reason."""
+
+    server: str
+    scope: str
+    used: dict[str, str] | None
+    reason: str
+    # Story 4.3f: how the server signs you in ("keys": 4.3a credentials),
+    # and the company's name.
+    kind: str = "keys"
+    title: str = ""
+
+    @property
+    def key(self) -> ServerKey:
+        return (self.server, self.scope)
+
+    @property
+    def message(self) -> str:
+        if self.kind == "token":
+            return f"{oauth.TOKEN_REJECTED}: {self.reason}"
+        if self.kind in ("oauth", "oauth-client"):
+            return f"The {self.title or self.server} sign-in expired or was refused; sign in again ({self.reason})"
+        return f"{self.server} didn't start with that key: {self.reason}"
+
+
+class SetupRejected(Exception):
+    """Found servers refused the credentials given for them (Story 4.3a),
+    every one of them. Raised before any Claude call, once every server
+    this call started has been stopped."""
+
+    def __init__(self, rejections: list[Rejection]) -> None:
+        super().__init__("; ".join(r.message for r in rejections))
+        self.rejections = rejections
+
+
+_AUTH_WORDS = ("unauthori", "forbidden", "authenticat", "api key", "api_key", "apikey", "invalid key", "invalid token", "credential")
+
+
+def _auth_failure(exc: BaseException) -> bool:
+    """Whether a failed start looks like rejected credentials: HTTP 401 or
+    403, or an MCP error that says so."""
+    import httpx
+    from mcp import McpError
+
+    from .discovery import _leaves
+
+    for leaf in _leaves(exc):
+        if isinstance(leaf, oauth.SignInNeeded):
+            return True
+        if isinstance(leaf, httpx.HTTPStatusError) and leaf.response.status_code in (401, 403):
+            return True
+        if isinstance(leaf, McpError) and any(word in str(leaf).lower() for word in _AUTH_WORDS):
+            return True
+    return False
 
 
 def _now() -> str:
@@ -357,10 +429,28 @@ class ToolBox:
     servers (and, on the agent's first call, decides what is offered);
     leaving stops every one of them."""
 
-    def __init__(self, project_root: Path, servers: list[ServerSummary], activity: ToolActivity) -> None:
+    def __init__(
+        self,
+        project_root: Path,
+        servers: list[ServerSummary],
+        activity: ToolActivity,
+        run_id: str | None = None,
+    ) -> None:
         self._project_root = project_root
         self._servers = servers
         self.activity = activity
+        # Story 4.3a: the run whose credentials found servers start with.
+        self._run_id = run_id
+        # Found servers that refused the credentials given.
+        self._rejected: list[Rejection] = []
+        # The credentials each found server is started with.
+        self._used: dict[ServerKey, dict[str, str] | None] = {}
+        # Story 4.3f: how each found server signs you in, its title, and
+        # (sign-ins) set when the sign-in is lost mid-call.
+        self._kinds: dict[ServerKey, str] = {}
+        self._titles: dict[ServerKey, str] = {}
+        self._lost: dict[ServerKey, asyncio.Event] = {}
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._running: dict[ServerKey, _Running] = {}
         # Every server task started, with the event that ends it.
         self._hosts: list[tuple[asyncio.Event, asyncio.Task]] = []
@@ -385,12 +475,66 @@ class ToolBox:
     async def __aexit__(self, *exc: object) -> None:
         await self._close()
 
+    def _found_config(self, summary: ServerSummary, policy: Policy) -> ServerConfig | None:
+        """A found server's config, from its install spec and this run's
+        credentials; None (recorded as unavailable) if it can't start."""
+        key = (summary.name, summary.scope)
+        why = credentials.skip_reason(self._run_id, key)
+        if why is not None:
+            self._unavailable(key, f"{summary.name} wasn't used: {why}", SKIPPED)
+            return None
+        given = credentials.get(self._run_id, key)
+        kind = oauth.kind_of(summary)
+        extra: dict = {}
+        if kind == "token":
+            token = (given or {}).get("token")
+            if not token:
+                self._unavailable(key, f"{summary.name} wasn't started: it needs a token", FAILED_TO_START)
+                return None
+            extra = {"bearer": token}
+        elif kind is not None:
+            auth = oauth.provider_for(self._run_id, summary, self._lost_callback(key))
+            if auth is None:
+                self._unavailable(key, f"{summary.name} wasn't started: you haven't signed in", FAILED_TO_START)
+                return None
+            extra = {"auth": auth}
+        missing = [n.name for n in summary.setup_needs if not (given or {}).get(n.name)]
+        if missing:
+            self._unavailable(key, f"{summary.name} wasn't started: it needs {', '.join(missing)}", FAILED_TO_START)
+            return None
+        try:
+            config = registry.server_config(
+                summary, None if kind is not None else given, self._project_root, policy.blocks, **extra
+            )
+        except registry.InvalidInstallSpec as exc:
+            self._unavailable(
+                key, f"{summary.name} wasn't started: its install details aren't valid ({exc})", FAILED_TO_START
+            )
+            return None
+        self._used[key] = given
+        if kind is not None:
+            self._kinds[key] = kind
+            self._titles[key] = oauth.title_of(summary)
+        record = without_starting(config)
+        if record is not None:
+            self._unavailable(key, f"{summary.name} wasn't started: {record.reason}", FAILED_TO_START)
+            return None
+        return config
+
     def _resolve(self) -> list[ServerConfig]:
         configs = configured_servers(self._project_root)
         by_key = {(c.name, c.scope): c for c in configs}
         wanted: list[ServerConfig] = []
+        # One read of the organisation's policy for this whole pass.
+        policy = current_policy() if any(s.origin == "registry" for s in self._servers) else None
         for summary in self._servers:
             key = (summary.name, summary.scope)
+            if summary.origin == "registry":
+                assert policy is not None
+                found = self._found_config(summary, policy)
+                if found is not None:
+                    wanted.append(found)
+                continue
             config = by_key.get(key)
             if config is None:
                 other = next((c for c in configs if c.name == summary.name), None)
@@ -416,10 +560,30 @@ class ToolBox:
         self.unavailable[key] = problem
         self.activity.add_unavailable(key[0], key[1], reason_kind, problem)
 
+    def _lost_callback(self, key: ServerKey) -> Callable[[], None]:
+        """Story 4.3f: called (on any thread) when a server's sign-in is
+        lost; a tool call waiting on it ends at once."""
+        event = self._lost.setdefault(key, asyncio.Event())
+
+        def lost() -> None:
+            loop = self._loop
+            if loop is None:
+                return
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except RuntimeError:
+                pass  # the call's loop has closed
+
+        return lost
+
     async def _open(self) -> None:
+        self._loop = asyncio.get_running_loop()
         self.activity.new_call()
         configs = self._resolve()
         await asyncio.gather(*(self._start(config) for config in configs))
+        if self._rejected:
+            # `__aenter__` stops every server started so far.
+            raise SetupRejected(list(self._rejected))
         if self.activity.offered is None:
             await self._choose_tools()
 
@@ -471,7 +635,15 @@ class ToolBox:
             raise
         except BaseException as exc:  # noqa: BLE001 -- a failed start is reported on the agent
             reason = failure_reason(exc, config, start_timeout)
-            self._unavailable(key, f"Couldn't start {config.name}: {reason}", FAILED_TO_START)
+            if config.scope == "run" and config.uses_credentials and _auth_failure(exc):
+                # A found server that refused its credentials: ask again.
+                self._rejected.append(
+                    Rejection(
+                        key[0], key[1], self._used.get(key), reason, self._kinds.get(key, "keys"), self._titles.get(key, "")
+                    )
+                )
+            else:
+                self._unavailable(key, f"Couldn't start {config.name}: {reason}", FAILED_TO_START)
             done.set()
             return
         if task.done():
@@ -479,6 +651,9 @@ class ToolBox:
             self._unavailable(key, f"{config.name} stopped right after starting", FAILED_TO_START)
             return
         self._running[key] = running
+        if config.scope == "run":
+            # Story 4.3b: a found server that started can be kept.
+            credentials.mark_started(self._run_id, key)
 
     async def _close(self) -> None:
         self._closing = True
@@ -525,6 +700,35 @@ class ToolBox:
                 self.activity.add_problem(f"Couldn't list the tools of {summary.name}: {reason}")
                 continue
             approved = {t.name: t for t in summary.tools}
+            if summary.origin == "registry" and summary.tools_chosen:
+                # Ticked in Pre-Flight: only those, flagged from what it
+                # lists now. A ticked tool it no longer lists is a problem.
+                live_flags = {
+                    clean_text(t.name): not bool(t.annotations and t.annotations.readOnlyHint is True) for t in live
+                }
+                approved = {
+                    clean_text(t.name): ServerTool(name=clean_text(t.name), can_make_changes=live_flags[clean_text(t.name)])
+                    for t in summary.tools
+                    if clean_text(t.name) in live_flags
+                }
+                gone = [clean_text(t.name) for t in summary.tools if clean_text(t.name) not in live_flags]
+                if gone:
+                    noun = "tool" if len(gone) == 1 else "tools"
+                    self.activity.add_problem(
+                        f"{summary.name}: ticked {noun} not listed now, so not offered: "
+                        + _short_name(", ".join(gone))
+                    )
+            elif summary.origin == "registry":
+                # Found online and not listed in Pre-Flight (it needed a
+                # key): every tool listed at start is offered, flagged from
+                # its own annotations.
+                approved = {
+                    clean_text(t.name): ServerTool(
+                        name=clean_text(t.name),
+                        can_make_changes=not bool(t.annotations and t.annotations.readOnlyHint is True),
+                    )
+                    for t in live
+                }
             seen: set[str] = set()
             new = 0
             for tool in live:
@@ -677,17 +881,40 @@ class ToolBox:
             "is_error": is_error,
         }
 
+    def _expired(self, key: ServerKey) -> str:
+        title = self._titles.get(key) or key[0]
+        return f"The {title} sign-in expired; you'll be asked to sign in again."
+
     async def _call(self, running: _Running, route: Route, arguments: dict[str, Any]) -> tuple[str, bool]:
         config = running.config
         timeout = config.tool_timeout or CALL_TIMEOUT_SECONDS
+        lost = self._lost.get(route.key)
         try:
             with anyio.fail_after(timeout):
-                result = await running.session.call_tool(
-                    route.tool, arguments, read_timeout_seconds=timedelta(seconds=timeout + 5)
+                call = asyncio.ensure_future(
+                    running.session.call_tool(route.tool, arguments, read_timeout_seconds=timedelta(seconds=timeout + 5))
                 )
+                if lost is not None:
+                    # Story 4.3f: a sign-in lost mid-call ends it at once (an
+                    # SSE server would otherwise leave it waiting).
+                    waiter = asyncio.ensure_future(lost.wait())
+                    try:
+                        await asyncio.wait({call, waiter}, return_when=asyncio.FIRST_COMPLETED)
+                    finally:
+                        waiter.cancel()
+                    if lost.is_set() and not call.done():
+                        call.cancel()
+                        await asyncio.gather(call, return_exceptions=True)
+                if lost is not None and lost.is_set() and (not call.done() or call.cancelled() or call.exception()):
+                    self._died(route.key, config, None)
+                    return self._expired(route.key), True
+                result = await call
         except TimeoutError:
             return f"The tool timed out: it didn't respond within {_seconds(timeout)}.", True
         except Exception as exc:  # noqa: BLE001 -- the agent reads the failure and goes on
+            if lost is not None and lost.is_set():
+                self._died(route.key, config, None)
+                return self._expired(route.key), True
             if _connection_lost(exc) or running.task.done():
                 # The server exited: a stdio server's session sees only
                 # its connection close, never an error of its own.

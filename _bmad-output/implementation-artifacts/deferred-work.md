@@ -278,3 +278,16 @@ Findings surfaced incidentally during review that are pre-existing or out of sco
 - source_spec: `_bmad-output/implementation-artifacts/spec-4-1b-agents-call-tools.md`
   summary: The pre-run estimate doesn't account for tool rounds: each round resends the whole conversation (input grows), plus tool definitions and results.
   evidence: Left out of Story 4.1b by design (developer approved, 2026-12-20). estimate.py still charges 500 tokens and 1.5 s per required MCP node; tool-heavy agents will run over their estimate. Calibrate from recorded runs with tool calls once there are some.
+- source_spec: `_bmad-output/implementation-artifacts/spec-4-3a-find-public-servers.md`
+  summary: Story 4.3b, "Keep this server": after a run that used an approved found server, offer to save it to the project's Claude Code config (`.mcp.json` project scope, with `${VAR}` references and an `enabledMcpjsonServers` entry, or local scope in `~/.claude.json` with the given credentials), so future plans see it as "your server".
+  evidence: Split from Story 4.3 by the developer (2026-12-21); same PR as 4.3a. Writes the developer's Claude Code config, so it gets its own review: read-modify-write only the one server entry atomically, preserve every other key, back up first, never write a secret into `.mcp.json`.
+- source_spec: `_bmad-output/implementation-artifacts/spec-4-3a-find-public-servers.md`
+  summary: Planning docs to update after Story 4.3: registry search is on by default (epics.md and the change proposal say off/opt-in), and missing credentials are asked for mid-run with a Pre-Flight warning (the AC said they block approval).
+  evidence: Developer decisions of 2026-12-21; PR #29 holds the epics text.
+
+## Story 4.3a (find public MCP servers) — deferred
+
+- Agent-initiated discovery is not covered by 4.3a or 4.3b: a running agent can't propose a new server mid-run. Only planning (pass 1's missing capabilities) searches the MCP Registry.
+- The second planning pass's cost (a second Claude call when found servers are offered) isn't included in the plan's estimate or shown in the UI.
+
+- **Sign-in (OAuth) for hosted MCP servers (new story, after 4.4)** — from Story 4.3d, 2026-12-22. Official hosted servers that need a browser sign-in are shown in Pre-Flight with "Needs a <domain> sign-in, which this app can't do yet" and can't be approved. Build the MCP OAuth flow (authorization-server discovery from `WWW-Authenticate`, PKCE, tokens kept in memory or the OS keychain, never in Redis, logs or Claude's context) so they can be used in a run.

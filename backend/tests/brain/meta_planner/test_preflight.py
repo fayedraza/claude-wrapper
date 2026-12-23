@@ -334,6 +334,35 @@ def test_checklist_endpoint(api_client, mixed_blueprint, claude_dir, fake_redis)
         "tools_truncated": False,
         "uses_credentials": False,
         "grant_name_only": False,
+        "found_server": False,
+        "capability": None,
+        "reason": None,
+        "description": None,
+        "publisher": None,
+        "repo_url": None,
+        "version": None,
+        "runs": None,
+        "runs_locally": None,
+        "setup_needs": [],
+        "host": None,
+        "version_note": None,
+        "blocked_by_policy": False,
+        # Story 4.3d.
+        "official": None,
+        "official_line": None,
+        "recommended": False,
+        "recommendation": None,
+        "alternative_of": None,
+        "needs_sign_in": False,
+        "sign_in_note": None,
+        # Story 4.3f.
+        "sign_in_warning": None,
+        # Story 4.3e.
+        "access_need": None,
+        "signup_url": None,
+        "without_official": [],
+        "not_offered": False,
+        "not_offered_note": None,
     }
 
 

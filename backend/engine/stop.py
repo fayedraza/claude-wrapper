@@ -17,6 +17,21 @@ guidance; Cancel is a stop, which wakes it too.
 Questions (Story 3.8): an agent waiting on a question (`waiting_input`)
 waits the same way. An answer saves `executing` only if it is still
 waiting, then wakes it with the answer; Stop wakes it too.
+
+Setup (Story 4.3a): an agent waiting on a found server's credentials is
+`waiting_input` with a `setup`. Giving them saves `executing` only if it is
+still waiting on that server, keeps the values in this process's memory
+only (`dynamic_tools.credentials`), then wakes it; "continue without"
+does the same, marking the server skipped for the run. When the run ends or
+is stopped its credentials can't be used again; they are held for its Keep
+offer only, then cleared (Story 4.3b).
+
+Sign-in (Story 4.3f): a personal token or your app's client ID (and
+secret) is given the same way, never held for a Keep offer. An agent
+waiting on a sign-in is nudged (`StopSignal.nudge`) whenever the sign-in
+changes, and goes on by itself once signed in. "Continue without it" ends
+the run's flow for that server; Stop, and the run ending, end every flow of
+the run and drop its tokens.
 """
 
 from __future__ import annotations
@@ -24,13 +39,20 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Mapping
 
 import redis
 
-from .errors import AgentNotInTroubleError, AgentNotWaitingError, RunNotFoundError, StoreUnavailableError
+from dynamic_tools import credentials, oauth
+
+from .errors import (
+    AgentNotInTroubleError,
+    AgentNotWaitingError,
+    RunNotFoundError,
+    StoreUnavailableError,
+)
 from .mirror import Mirror, utc_now
-from .models import TERMINAL_STATUSES, RunView
+from .models import TERMINAL_STATUSES, RunAgentView, RunView
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +65,32 @@ NOT_RESUMABLE_MESSAGE = "This agent can no longer be resumed — cancel it inste
 NOT_WAITING_MESSAGE = "This agent isn't waiting for an answer any more."
 
 NOT_ANSWERABLE_MESSAGE = "This agent can no longer be answered — stop it instead."
+
+NOT_WAITING_SETUP_MESSAGE = "This agent isn't waiting for that server's key any more."
+
+RESTARTED_SETUP_MESSAGE = "The run was restarted; resume it to enter the key again."
+
+# The largest setup request read, in bytes.
+MAX_SETUP_BODY_BYTES = 64 * 1024
+
+WAITING_SETUP_MESSAGE = "This agent is waiting for a server's key, not an answer."
+
+
+class _Nudged:
+    """`StopSignal.await_decision`'s answer when only nudged."""
+
+    def __repr__(self) -> str:
+        return "NUDGED"
+
+
+NUDGED = _Nudged()
+
+SIGN_IN_ONLY_MESSAGE = "Sign in with the link, or continue without this server."
+
+
+class SetupValuesError(ValueError):
+    """The credentials given don't match what the server needs. The
+    message never includes a value."""
 
 
 def dependent_message(agent_id: str) -> str:
@@ -62,6 +110,8 @@ class StopSignal:
         self._decided = threading.Event()
         self._waiting = False
         self._guidance = ""
+        # Story 4.3f: woken by a sign-in changing, not by a decision.
+        self._nudged = False
 
     @property
     def stopped(self) -> bool:
@@ -88,6 +138,7 @@ class StopSignal:
         with self._lock:
             self._decided.clear()
             self._guidance = ""
+            self._nudged = False
             self._waiting = True
             if self._stopped:
                 self._decided.set()
@@ -97,21 +148,40 @@ class StopSignal:
         with self._lock:
             self._waiting = False
 
-    def await_decision(self) -> str | None:
+    def await_decision(self) -> str | _Nudged | None:
         """Wait, with no time limit, for a push or a stop. The guidance
-        pushed, or None if the agent was stopped."""
+        pushed, or None if the agent was stopped. Story 4.3f: `NUDGED` if
+        only nudged; the agent then still waits (a push may follow)."""
         self._decided.wait()
         with self._lock:
+            if self._stopped:
+                self._waiting = False
+                return None
+            if self._nudged:
+                self._nudged = False
+                self._decided.clear()
+                return NUDGED
             self._waiting = False
-            return None if self._stopped else self._guidance
+            return self._guidance
 
     def push(self, guidance: str) -> bool:
         """Wake the waiting agent with `guidance` (or an answer). False if it
         isn't waiting."""
         with self._lock:
+            if not self._waiting or self._stopped or (self._decided.is_set() and not self._nudged):
+                return False
+            self._nudged = False
+            self._guidance = guidance
+            self._decided.set()
+            return True
+
+    def nudge(self) -> bool:
+        """Story 4.3f: wake the waiting agent to look again (its sign-in
+        changed), without deciding anything. False if it isn't waiting."""
+        with self._lock:
             if not self._waiting or self._stopped or self._decided.is_set():
                 return False
-            self._guidance = guidance
+            self._nudged = True
             self._decided.set()
             return True
 
@@ -152,11 +222,17 @@ _controls_lock = threading.Lock()
 def register(run_id: str, control: RunControl) -> None:
     with _controls_lock:
         _controls[run_id] = control
+    credentials.open_run(run_id)
 
 
 def unregister(run_id: str) -> None:
+    """The run ended: its credentials can't be used any more (Story 4.3a)
+    and are held for its Keep offer only, then cleared (Story 4.3b). Its
+    sign-ins end, and their tokens go (Story 4.3f)."""
     with _controls_lock:
         _controls.pop(run_id, None)
+    credentials.end_run(run_id)
+    oauth.end_run(run_id)
 
 
 def _control(run_id: str) -> RunControl | None:
@@ -278,6 +354,8 @@ def _resume(
     field: str,
     error: type[Exception],
     messages: tuple[str, str],
+    check: Callable[[RunAgentView], None] | None = None,
+    before_wake: Callable[[], None] | None = None,
 ) -> RunView:
     """Wake an agent paused with `status` with `reply`: save `executing`
     (clearing `field`) only if it still has that status, then wake it.
@@ -289,6 +367,8 @@ def _resume(
     if all(a.agent_id != agent_id for a in run.agents):
         raise RunNotFoundError(f"Run {run_id!r} has no agent {agent_id!r}.")
     not_paused, gone = messages
+    if check is not None:
+        check(next(a for a in run.agents if a.agent_id == agent_id))
     control = _control(run_id)
     signal = control.signal(agent_id) if control is not None and control.has(agent_id) else None
     if signal is None or not signal.waiting:
@@ -303,6 +383,8 @@ def _resume(
     )
     if agent_id not in written:
         raise error(not_paused)
+    if before_wake is not None:
+        before_wake()
     if not signal.push(reply):
         # Stopped in between: the stop decides, and it is saved already.
         logger.warning("resuming %s/%s found it no longer waiting", run_id, agent_id)
@@ -335,6 +417,11 @@ def answer_agent(client: redis.Redis, run_id: str, agent_id: str, answer: str) -
     Raises `AgentNotWaitingError` if it isn't waiting or nothing here is
     waiting on it, changing nothing. Of an answer and a stop, exactly one
     wins."""
+
+    def not_setup(agent: RunAgentView) -> None:
+        if agent.status == "waiting_input" and agent.setup is not None:
+            raise AgentNotWaitingError(WAITING_SETUP_MESSAGE)
+
     return _resume(
         client,
         run_id,
@@ -344,11 +431,116 @@ def answer_agent(client: redis.Redis, run_id: str, agent_id: str, answer: str) -
         field="question",
         error=AgentNotWaitingError,
         messages=(NOT_WAITING_MESSAGE, NOT_ANSWERABLE_MESSAGE),
+        check=not_setup,
     )
 
 
+def give_setup(
+    client: redis.Redis,
+    run_id: str,
+    agent_id: str,
+    server: str,
+    scope: str,
+    values: Mapping[str, str] | None,
+) -> RunView:
+    """Give the credentials a found server needs (Story 4.3a), or with
+    `values` None go on without it. Only while the agent waits on that
+    server: else `AgentNotWaitingError`, changing nothing. Values are kept
+    in memory only, shared by the run's agents, and never returned;
+    `SetupValuesError` if they don't match the server's needs. Every other
+    agent of the run waiting on the same server is woken too."""
+
+    def matches(agent: RunAgentView) -> None:
+        setup = agent.setup if agent.status == "waiting_input" else None
+        if setup is None or setup.server != server or setup.scope != scope:
+            raise AgentNotWaitingError(NOT_WAITING_SETUP_MESSAGE)
+        if values is None:
+            return
+        if setup.kind in ("oauth", "oauth-client") and not setup.needs:
+            # Story 4.3f: a sign-in is done in the browser, never here.
+            raise SetupValuesError(SIGN_IN_ONLY_MESSAGE)
+        names = {need.name for need in setup.needs}
+        required = {need.name for need in setup.needs if not need.optional}
+        if not set(values) <= names or not required <= set(values):
+            raise SetupValuesError("Fill in every field, or continue without this server.")
+        if any(not isinstance(v, str) for v in values.values()) or any(not values[n].strip() for n in required):
+            raise SetupValuesError("Fill in every field, or continue without this server.")
+        kinds[0] = setup.kind
+
+    # Story 4.3f: the pause's kind, once checked.
+    kinds: list[str] = ["keys"]
+
+    def keep() -> None:
+        key = (server, scope)
+        try:
+            if values is None:
+                credentials.skip(run_id, key)
+                # Story 4.3f: its sign-in, if one is running, ends.
+                oauth.cancel(run_id, key)
+            else:
+                given = {name: value.strip() for name, value in values.items() if value.strip()}
+                # Story 4.3f: a token or client details are never held for
+                # a Keep offer.
+                credentials.give(run_id, key, given, hold=kinds[0] == "keys")
+        except credentials.RunNotOpenError:
+            raise AgentNotWaitingError(RESTARTED_SETUP_MESSAGE) from None
+
+    if not credentials.is_open(run_id):
+        current = Mirror(client).read_run(run_id)
+        agent = next((a for a in current.agents if a.agent_id == agent_id), None)
+        if agent is None:
+            raise RunNotFoundError(f"Run {run_id!r} has no agent {agent_id!r}.")
+        raise AgentNotWaitingError(RESTARTED_SETUP_MESSAGE if agent.setup is not None else NOT_WAITING_SETUP_MESSAGE)
+    view = _resume(
+        client,
+        run_id,
+        agent_id,
+        "",
+        status="waiting_input",
+        field="setup",
+        error=AgentNotWaitingError,
+        messages=(NOT_WAITING_SETUP_MESSAGE, RESTARTED_SETUP_MESSAGE),
+        check=matches,
+        before_wake=keep,
+    )
+    # The same server, the same keys: every other agent waiting on it goes on.
+    for other in view.agents:
+        if other.agent_id == agent_id or other.setup is None:
+            continue
+        if (other.setup.server, other.setup.scope) != (server, scope):
+            continue
+        try:
+            view = _resume(
+                client,
+                run_id,
+                other.agent_id,
+                "",
+                status="waiting_input",
+                field="setup",
+                error=AgentNotWaitingError,
+                messages=(NOT_WAITING_SETUP_MESSAGE, RESTARTED_SETUP_MESSAGE),
+                check=lambda a: None if a.setup is not None and a.setup.server == server else _not_waiting(),
+            )
+        except AgentNotWaitingError:
+            continue
+    return view
+
+
+def _not_waiting() -> None:
+    raise AgentNotWaitingError(NOT_WAITING_SETUP_MESSAGE)
+
+
 def stop_run(client: redis.Redis, run_id: str) -> RunView:
-    """Stop every agent that hasn't finished."""
+    """Stop every agent that hasn't finished. The run's credentials for
+    found servers can't be used any more (Story 4.3a); they are held for
+    its Keep offer only (Story 4.3b)."""
     mirror = Mirror(client)
     run = mirror.read_run(run_id)
-    return _stop(mirror, run, {a.agent_id: STOPPED_MESSAGE for a in run.agents})
+    try:
+        return _stop(mirror, run, {a.agent_id: STOPPED_MESSAGE for a in run.agents})
+    finally:
+        # Its agents may still be stopping: every value given stays
+        # registered with scrubbing until the run's thread ends.
+        credentials.end_run(run_id, final=False)
+        # Story 4.3f: its sign-ins end now, and their tokens go.
+        oauth.end_run(run_id, final=False)

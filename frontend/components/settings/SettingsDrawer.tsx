@@ -10,6 +10,7 @@ import {
   type SettingAction,
 } from "@/lib/settings-api";
 import { isAbortError } from "@/lib/api-fetch";
+import { getAppSettings, saveAppSettings } from "@/lib/app-settings-api";
 import ConfigSummaryItem from "./ConfigSummaryItem";
 import ProposedChangeCard, { type ProposedChangeStatus } from "./ProposedChangeCard";
 
@@ -35,6 +36,86 @@ type CurrentConfigState =
   | { phase: "loading" }
   | { phase: "error"; message: string }
   | { phase: "loaded"; items: ConfigSummaryItemData[] };
+
+/** Story 4.3a: the "Search the MCP Registry" switch (on by default). */
+type RegistryState =
+  | { phase: "loading" }
+  | { phase: "error"; message: string; on: boolean | null }
+  | { phase: "loaded"; on: boolean; saving: boolean };
+
+/** Mounted only while the drawer is open, so each opening reads afresh. */
+function RegistrySwitch() {
+  const [state, setState] = useState<RegistryState>({ phase: "loading" });
+
+  useEffect(() => {
+    const controller = new AbortController();
+    getAppSettings(controller.signal)
+      .then((settings) => setState({ phase: "loaded", on: settings.registry_search, saving: false }))
+      .catch((error: unknown) => {
+        if (isAbortError(error) || controller.signal.aborted) return;
+        setState({ phase: "error", message: error instanceof Error ? error.message : "Loading failed.", on: null });
+      });
+    return () => controller.abort();
+  }, []);
+
+  const on = state.phase === "loaded" ? state.on : state.phase === "error" ? state.on : null;
+  const saving = state.phase === "loaded" && state.saving;
+
+  async function toggle() {
+    if (on === null || saving) return;
+    const next = !on;
+    setState({ phase: "loaded", on: next, saving: true });
+    try {
+      const saved = await saveAppSettings({ registry_search: next });
+      setState({ phase: "loaded", on: saved.registry_search, saving: false });
+    } catch (error) {
+      setState({ phase: "error", message: error instanceof Error ? error.message : "Saving failed.", on });
+    }
+  }
+
+  return (
+    <div className="mt-space-6 border-t border-black/5 pt-space-5 dark:border-white/10">
+      <p className="mb-space-2 text-label font-bold uppercase tracking-wide text-text2 dark:text-text2-dark">MCP servers</p>
+      <div className="flex items-start justify-between gap-space-4">
+        <div>
+          <p id="registry-search-label" className="text-small font-semibold text-text1 dark:text-text1-dark">
+            Search the MCP Registry
+          </p>
+          <p id="registry-search-hint" className="mt-[2px] text-small leading-relaxed text-text2 dark:text-text2-dark">
+            When none of your own servers fits a task, planning searches the public MCP Registry for companies&apos;
+            own servers. Only short service names are sent, never your task, files or code. The app&apos;s built-in
+            list of official servers is used either way, and community servers are never offered.
+          </p>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={on === true}
+          aria-labelledby="registry-search-label"
+          aria-describedby="registry-search-hint"
+          aria-disabled={on === null || saving}
+          onClick={() => void toggle()}
+          className={`relative mt-[2px] h-[24px] w-[42px] flex-shrink-0 rounded-full transition-colors aria-disabled:opacity-60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 ${
+            on ? "bg-accent" : "bg-black/20 dark:bg-white/20"
+          }`}
+        >
+          <span
+            aria-hidden
+            className={`absolute top-[3px] h-[18px] w-[18px] rounded-full bg-white shadow transition-all ${on ? "left-[21px]" : "left-[3px]"}`}
+          />
+        </button>
+      </div>
+      <p className="mt-space-1 text-label text-text2 dark:text-text2-dark">
+        {state.phase === "loading" ? "Loading…" : on ? "On" : on === false ? "Off" : ""}
+      </p>
+      {state.phase === "error" && (
+        <p role="alert" className="mt-space-1 text-small text-status-failed dark:text-status-failed-dark">
+          {state.message}
+        </p>
+      )}
+    </div>
+  );
+}
 
 interface SettingsDrawerProps {
   open: boolean;
@@ -349,6 +430,8 @@ export default function SettingsDrawer({ open, onClose }: SettingsDrawerProps) {
               Nothing submitted yet — describe a rule or preference above to get started.
             </p>
           )}
+
+          <RegistrySwitch />
 
           <div className="mt-space-6 border-t border-black/5 pt-space-5 dark:border-white/10">
             <p className="mb-space-2 text-label font-bold uppercase tracking-wide text-text2 dark:text-text2-dark">

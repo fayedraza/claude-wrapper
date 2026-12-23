@@ -1,0 +1,349 @@
+"""Story 4.3d: a company's own server -- its registry namespace is a domain
+(`com.example`) and it is hosted on that domain (`mcp.example.com`) -- is
+offered and run only from that remote; one that asks for a sign-in when
+listed can't be ticked. Story 4.3e: it is the only kind search offers.
+Example domains only; the registry and every remote are stand-ins."""
+
+from __future__ import annotations
+
+import asyncio
+import http.server
+import threading
+from pathlib import Path
+
+import httpx
+import pytest
+from mcp import McpError
+from mcp.types import ErrorData
+
+from dynamic_tools import registry, trust
+from dynamic_tools.models import InstallSpec, ServerSummary
+from dynamic_tools.registry import summary_of
+from tests.dynamic_tools.test_mcp_registry import find, npm_entry, serving
+
+
+def hosted(name: str = "com.example/mcp", url: str = "https://mcp.example.com/mcp", **server) -> dict:
+    """A registry entry with one keyless remote and no repository."""
+    return {
+        "server": {
+            "name": name,
+            "description": "Example notes.",
+            "version": "1.0.0",
+            "remotes": [{"type": "streamable-http", "url": url}],
+            **server,
+        },
+        "_meta": {"io.modelcontextprotocol.registry/official": {"status": "active", "isLatest": True}},
+    }
+
+
+def names(result: registry.SearchResult) -> list[str]:
+    return [s.name for s in result.servers]
+
+
+# --- the official check: every row of the matrix ------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "url", "domain"),
+    [
+        ("com.example/mcp", "https://mcp.example.com/mcp", "example.com"),
+        ("com.acme/x", "https://acme.com/mcp", "acme.com"),
+        ("com.example/x", "https://deep.mcp.example.com/mcp", "example.com"),
+        ("com.example/x", "https://mcp.example.com:443/mcp", "example.com"),
+        ("COM.Example/x", "https://MCP.EXAMPLE.COM/mcp", "example.com"),
+    ],
+)
+def test_a_server_hosted_on_its_namespace_domain_is_official(name: str, url: str, domain: str) -> None:
+    assert trust.official_domain(hosted(name, url)) == domain
+    summary = summary_of(hosted(name, url), "notes")
+    assert summary is not None and summary.official == domain
+    assert summary.install is not None and summary.install.remote_url == url
+
+
+@pytest.mark.parametrize(
+    ("name", "url"),
+    [
+        ("com.example/x", "https://mcp.example.com.evil.io/mcp"),  # look-alike host
+        ("com.example/x", "https://evilexample.com/mcp"),  # look-alike host
+        ("com.example/x", "https://example.other.io/mcp"),  # another domain
+        ("com.example/x", "https://example-mcp.other.io/mcp"),
+        ("com.example/x", "http://mcp.example.com/mcp"),  # not https
+        ("com.example/x", "https://mcp.example.com:8443/mcp"),  # another port
+        ("com.example/x", "https://user@mcp.example.com/mcp"),  # userinfo
+        ("app.vercel.example/x", "https://example.vercel.app/mcp"),  # three labels
+        ("ai.payments.managed/x", "https://managed.payments.ai/mcp"),
+        ("io.github/x", "https://github.io/mcp"),
+        ("io.github.ann/x", "https://ann.github.io/mcp"),
+        ("com.example-/x", "https://mcp.example-.com/mcp"),  # not a DNS label
+        ("com.-example/x", "https://mcp.-example.com/mcp"),
+    ],
+)
+def test_anything_else_is_not_official(name: str, url: str) -> None:
+    assert trust.official_domain(hosted(name, url)) is None
+    # Otherwise runnable (a package too): a summary, run from the package.
+    entry = hosted(name, url)
+    entry["server"]["packages"] = npm_entry(name)["server"]["packages"]
+    summary = summary_of(entry, "notes")
+    assert summary is not None and summary.official is None and summary.install.package_type == "npm"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://mcp.example.com.evil.io/mcp",
+        "https://evilexample.com/mcp",
+        "https://example.other.io/mcp",
+        "https://mcp.example.com:8443/mcp",
+    ],
+)
+def test_a_runnable_remote_off_the_domain_is_offered_as_third_party(url: str) -> None:
+    summary = summary_of(hosted("com.example/x", url), "notes")
+
+    assert summary is not None and summary.official is None and summary.install.remote_url == url
+
+
+def test_a_package_only_entry_is_not_official() -> None:
+    entry = npm_entry("com.example/x")
+    entry["server"].pop("repository")
+
+    summary = summary_of(entry, "notes")
+
+    assert summary is not None and summary.official is None and summary.install.package_type == "npm"
+
+
+def test_only_the_official_remote_is_used_never_a_package_or_another_remote() -> None:
+    entry = npm_entry("com.example/x")
+    entry["server"]["remotes"] = [
+        {"type": "streamable-http", "url": "https://elsewhere.other.io/mcp"},
+        {"type": "sse", "url": "https://mcp.example.com/sse"},
+    ]
+
+    summary = summary_of(entry, "notes")
+
+    assert summary is not None and summary.official == "example.com"
+    assert summary.install == InstallSpec(
+        registry_name="com.example/x", version="1.2.0", remote_url="https://mcp.example.com/sse", remote_type="sse"
+    )
+    assert registry.config_entry(summary, None) == {"type": "sse", "url": "https://mcp.example.com/sse"}
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        {"type": "streamable-http", "url": "https://mcp.example.com/{tenant}/mcp", "variables": {"tenant": {}}},
+        {"type": "websocket", "url": "https://mcp.example.com/ws"},
+    ],
+)
+def test_the_first_on_domain_remote_that_can_run_is_used(first: dict) -> None:
+    entry = npm_entry("com.example/x")
+    entry["server"]["remotes"] = [first, {"type": "streamable-http", "url": "https://api.example.com/mcp"}]
+
+    summary = summary_of(entry, "notes")
+
+    assert summary is not None and summary.official == "example.com"
+    assert (summary.install.package_type, summary.install.remote_url) == (None, "https://api.example.com/mcp")
+
+
+def test_an_official_remote_that_cant_be_run_makes_it_not_official() -> None:
+    entry = hosted()
+    entry["server"]["remotes"][0]["variables"] = {"tenant": {"isRequired": True}}
+
+    assert summary_of(entry, "notes") is None
+
+
+def test_the_latest_version_decides_and_no_repository_is_needed() -> None:
+    old = hosted()
+    old["_meta"]["io.modelcontextprotocol.registry/official"]["isLatest"] = False
+
+    assert summary_of(old, "notes") is None
+    assert summary_of(hosted(), "notes").repo_url is None
+
+
+def test_the_labels() -> None:
+    assert trust.official_line("example.com") == "official · hosted by example.com"
+    assert trust.sign_in_note("example.com") == "Needs an example.com sign-in"
+    assert trust.sign_in_note("acme.com") == "Needs an acme.com sign-in"
+    assert trust.sign_in_note("notes.dev") == "Needs a notes.dev sign-in"
+
+
+# --- searching: only the service's own official server --------------------------------
+
+
+def test_an_official_server_is_offered() -> None:
+    result = find(["example"], serving({"example": [hosted()]}))
+
+    assert names(result) == ["com.example/mcp"]
+    assert result.servers[0].official == "example.com" and not result.servers[0].listed
+
+
+def test_an_official_server_with_a_repository_is_offered_the_same() -> None:
+    entry = hosted()
+    entry["server"]["repository"] = {"url": "https://github.com/example/mcp", "source": "github"}
+
+    assert names(find(["example"], serving({"example": [entry]}))) == ["com.example/mcp"]
+
+
+def test_a_company_hosting_a_server_for_another_service_is_never_offered() -> None:
+    # `com.hoster` hosts a server on hoster.com for the "example" service: it
+    # is the hoster's, not example's.
+    entry = hosted("com.hoster/example", "https://hoster.com/example/mcp")
+    entry["server"]["repository"] = {"url": "https://github.com/hoster/mcp", "source": "github"}
+
+    assert find(["example"], serving({"example": [entry]})).servers == []
+
+
+def test_a_look_alike_is_never_offered() -> None:
+    look_alike = hosted("com.example/x", "https://mcp.example.com.evil.io/mcp")
+
+    assert find(["example"], serving({"example": [look_alike]})).servers == []
+
+
+def test_a_popular_community_server_is_never_offered() -> None:
+    # io.github.x/slack-mcp with thousands of stars: never offered, and no
+    # GitHub call is made (there is no code for one).
+    popular = npm_entry("io.github.x/slack-mcp", description="Slack.")
+
+    assert find(["slack"], serving({"slack": [popular]})).servers == []
+    assert not hasattr(trust, "check") and not hasattr(registry, "github_repo")
+
+
+def test_the_first_official_server_in_registry_order_is_kept() -> None:
+    entries = {"example": [npm_entry("io.github.a/example"), hosted("com.example/notes"), hosted("com.example/mcp")]}
+
+    assert names(find(["example"], serving(entries))) == ["com.example/notes"]
+
+
+# --- listing: a sign-in it can't do ---------------------------------------------------
+
+
+def official_summary(url: str = "https://mcp.example.com/mcp", official: str | None = "example.com") -> ServerSummary:
+    return ServerSummary(
+        name="com.example/mcp",
+        scope="run",
+        origin="registry",
+        install=InstallSpec(registry_name="com.example/mcp", version="1.0.0", remote_url=url, remote_type="http"),
+        official=official,
+        capability="notes",
+    )
+
+
+def _unauthorized(headers: dict[str, str]) -> httpx.HTTPStatusError:
+    request = httpx.Request("POST", "https://mcp.example.com/mcp")
+    response = httpx.Response(401, headers=headers, request=request)
+    return httpx.HTTPStatusError("401", request=request, response=response)
+
+
+def _listing_raising(monkeypatch, exc: BaseException, root: Path) -> registry.FoundListing:
+    async def failing(config, timeout):
+        raise exc
+
+    monkeypatch.setattr(registry, "list_tools", failing)
+    return asyncio.run(registry.list_found_tools("plan-1", official_summary(), root))
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        _unauthorized({"WWW-Authenticate": 'Bearer resource_metadata="https://mcp.example.com/.well-known/x"'}),
+        ExceptionGroup("tg", [_unauthorized({"www-authenticate": "Bearer"})]),
+        McpError(ErrorData(code=-32001, message="Unauthorized: sign in first")),
+    ],
+)
+def test_a_sign_in_request_says_so(monkeypatch, exc: BaseException, tmp_path: Path) -> None:
+    listing = _listing_raising(monkeypatch, exc, tmp_path)
+
+    assert listing.needs_sign_in and listing.tools == []
+    assert listing.reason == "Needs an example.com sign-in"
+    assert registry.listings_for("plan-1")["com.example/mcp"].needs_sign_in
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [_unauthorized({}), TimeoutError(), httpx.ConnectError("down"), McpError(ErrorData(code=-1, message="boom"))],
+)
+def test_other_failures_are_failed_listings(monkeypatch, exc: BaseException, tmp_path: Path) -> None:
+    listing = _listing_raising(monkeypatch, exc, tmp_path)
+
+    assert not listing.needs_sign_in and listing.reason
+
+
+def test_a_community_server_from_an_old_plan_is_never_started(monkeypatch, tmp_path: Path) -> None:
+    # Story 4.3e: a plan from before may hold one; it never runs.
+    async def never(config, timeout):  # pragma: no cover -- must not be called
+        raise AssertionError("started")
+
+    monkeypatch.setattr(registry, "list_tools", never)
+    listing = asyncio.run(registry.list_found_tools("plan-1", official_summary(official=None), tmp_path))
+
+    assert not listing.needs_sign_in and registry.NOT_OFFERED in (listing.reason or "")
+    with pytest.raises(registry.InvalidInstallSpec, match="No longer offered"):
+        registry.server_config(official_summary(official=None), None, tmp_path)
+
+
+class _SignIn(http.server.BaseHTTPRequestHandler):
+    def do_POST(self) -> None:
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Bearer realm="example"')
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    do_GET = do_POST
+
+    def log_message(self, *args) -> None:
+        pass
+
+
+def test_a_real_401_with_www_authenticate_is_a_sign_in(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv(registry.TEST_LOCAL_URLS_ENV, "1")
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SignIn)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        summary = official_summary(url=f"http://127.0.0.1:{httpd.server_address[1]}/mcp")
+        listing = asyncio.run(registry.list_found_tools("plan-1", summary, tmp_path, timeout=5.0))
+    finally:
+        httpd.shutdown()
+
+    assert listing.needs_sign_in and listing.reason == "Needs an example.com sign-in"
+
+
+class _SseSignIn(_SignIn):
+    """An SSE endpoint that asks for a sign-in on its event stream."""
+
+
+def test_a_real_sse_401_with_www_authenticate_is_a_sign_in(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv(registry.TEST_LOCAL_URLS_ENV, "1")
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SseSignIn)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{httpd.server_address[1]}/sse"
+        summary = official_summary(url=url).model_copy(
+            update={"install": InstallSpec(registry_name="com.example/mcp", version="1.0.0", remote_url=url, remote_type="sse")}
+        )
+        listing = asyncio.run(registry.list_found_tools("plan-1", summary, tmp_path, timeout=5.0))
+    finally:
+        httpd.shutdown()
+
+    assert listing.needs_sign_in and listing.reason == "Needs an example.com sign-in"
+
+
+def test_tests_never_reach_a_remote_mcp_server(tmp_path: Path) -> None:
+    listing = asyncio.run(registry.list_found_tools("plan-2", official_summary(), tmp_path, timeout=1.0))
+
+    assert not listing.needs_sign_in and "connect" in (listing.reason or "")
+
+
+def test_known_tool_names_come_from_an_earlier_listing(monkeypatch, tmp_path: Path) -> None:
+    from dynamic_tools.discovery import ToolListing
+    from dynamic_tools.models import ServerTool
+
+    async def listing(config, timeout):
+        return ToolListing([ServerTool(name="add_note"), ServerTool(name="search_notes")])
+
+    monkeypatch.setattr(registry, "list_tools", listing)
+    assert registry.listed_tool_names("com.example/mcp") is None
+
+    asyncio.run(registry.list_found_tools("plan-1", official_summary(), tmp_path))
+
+    assert registry.listed_tool_names("com.example/mcp") == ["add_note", "search_notes"]
