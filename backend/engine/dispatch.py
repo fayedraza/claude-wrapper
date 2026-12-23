@@ -66,7 +66,7 @@ from langgraph.graph import END, START, StateGraph
 
 from brain.claude_model import ResolvedModel
 from brain.meta_planner.models import AgentSpec, DagBlueprint
-from dynamic_tools import credentials, oauth
+from dynamic_tools import credentials, oauth, revoked
 from dynamic_tools.models import ServerSummary
 from dynamic_tools.runtime import SetupRejected, approved_servers
 
@@ -115,12 +115,12 @@ def setup_needed(run_id: str, agent: AgentSpec) -> ServerSummary | None:
     """The first approved found server of `agent` that needs credentials
     not yet given (or skipped) in this run (Story 4.3a), or (Story 4.3f) a
     token, a client ID or a sign-in not yet done. Story 4.4: a custom
-    server's API key."""
+    server's API key. Story 4.2: never one you revoked during the run."""
     for summary in approved_servers(agent):
         if summary.origin not in ("registry", "custom"):
             continue
         key = (summary.name, summary.scope)
-        if credentials.skipped(run_id, key):
+        if credentials.skipped(run_id, key) or revoked.is_revoked(run_id, key):
             continue
         if oauth.kind_of(summary) is not None:
             if oauth.phase(run_id, summary) is None:

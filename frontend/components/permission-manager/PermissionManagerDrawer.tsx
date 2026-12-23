@@ -4,9 +4,11 @@ import { useEffect, useRef, useState } from "react";
 
 import {
   addPermissionGrant,
+  listGrantCutOffs,
   listPermissionGrants,
   revokePermissionGrant,
   updatePermissionGrant,
+  type GrantCutOffs,
   type GrantScope,
   type PermissionGrant,
   type PermissionGrantKind,
@@ -49,6 +51,12 @@ export default function PermissionManagerDrawer({ open, onClose }: PermissionMan
   // disabled/label state.
   const [revokingIds, setRevokingIds] = useState<Set<string>>(new Set());
   const [revokeError, setRevokeError] = useState<string | null>(null);
+  // Story 4.2: per MCP grant, the agents of running runs revoking it would
+  // cut off; and what the last revoke cut off.
+  const [cutOffs, setCutOffs] = useState<GrantCutOffs>({ agents: {}, without: {} });
+  // The grant whose revoke waits on "Cut off N agents…?".
+  const [confirmingId, setConfirmingId] = useState<string | null>(null);
+  const [cutOffNote, setCutOffNote] = useState<string | null>(null);
   const [movingIds, setMovingIds] = useState<Set<string>>(new Set());
   const [moveError, setMoveError] = useState<string | null>(null);
 
@@ -113,9 +121,14 @@ export default function PermissionManagerDrawer({ open, onClose }: PermissionMan
     // flashing empty.
     setGrantsState((prev) => (prev.phase === "loaded" ? prev : { phase: "loading" }));
     try {
-      const result = await listPermissionGrants();
+      const [result, counts] = await Promise.all([
+        listPermissionGrants(),
+        // Best effort: the grants show even if running runs can't be checked.
+        listGrantCutOffs().catch((): GrantCutOffs => ({ agents: {}, without: {} })),
+      ]);
       if (requestId !== requestIdRef.current) return; // a newer request already landed
       setGrantsState({ phase: "loaded", grants: result.grants });
+      setCutOffs(counts);
     } catch (error) {
       if (requestId !== requestIdRef.current) return;
       setGrantsState({
@@ -162,11 +175,29 @@ export default function PermissionManagerDrawer({ open, onClose }: PermissionMan
   async function handleRevoke(id: string) {
     setRevokingIds((prev) => new Set(prev).add(id));
     setRevokeError(null);
+    setCutOffNote(null);
     try {
-      await revokePermissionGrant(id);
+      const result = await revokePermissionGrant(id);
       setGrantsState((prev) =>
         prev.phase === "loaded" ? { phase: "loaded", grants: prev.grants.filter((g) => g.id !== id) } : prev
       );
+      setCutOffs((prev) => {
+        const agents = { ...prev.agents };
+        const without = { ...prev.without };
+        delete agents[id];
+        delete without[id];
+        return { agents, without };
+      });
+      const stopped = (result.cut_off ?? []).flatMap((run) => run.stopped);
+      if (result.cut_off_error) {
+        setCutOffNote(`Revoked. Running runs couldn't be checked: ${result.cut_off_error}`);
+      } else if ((result.cut_off ?? []).length > 0) {
+        setCutOffNote(
+          stopped.length > 0
+            ? `Revoked, and cut off in the running run. Stopped: ${stopped.join(", ")}.`
+            : "Revoked, and cut off in the running run. No agent had started using it."
+        );
+      }
     } catch (error) {
       setRevokeError(error instanceof Error ? error.message : "Failed to revoke this grant.");
       // I/O matrix: "Revoke unknown/already-revoked id -- error shown, list re-fetches."
@@ -178,6 +209,24 @@ export default function PermissionManagerDrawer({ open, onClose }: PermissionMan
         return next;
       });
     }
+  }
+
+  /** Story 4.2 review: check the running runs again first; if revoking
+   * would stop agents, ask before doing it. */
+  async function handleRevokeClick(id: string) {
+    setConfirmingId(null);
+    let counts = cutOffs;
+    try {
+      counts = await listGrantCutOffs();
+      setCutOffs(counts);
+    } catch {
+      // Keep the last counts: the revoke itself still cuts off.
+    }
+    if ((counts.agents[id] ?? 0) > 0) {
+      setConfirmingId(id);
+      return;
+    }
+    await handleRevoke(id);
   }
 
   async function handleMove(id: string, newScope: GrantScope) {
@@ -316,6 +365,10 @@ export default function PermissionManagerDrawer({ open, onClose }: PermissionMan
               </p>
             )}
 
+            <p aria-live="polite" data-testid="cut-off-note" className="mb-space-2 text-small text-text1 dark:text-text1-dark">
+              {cutOffNote}
+            </p>
+
             {moveError && (
               <p role="alert" className="mb-space-2 text-small text-status-failed dark:text-status-failed-dark">
                 {moveError}
@@ -345,8 +398,16 @@ export default function PermissionManagerDrawer({ open, onClose }: PermissionMan
                     key={grant.id}
                     grant={grant}
                     revoking={revokingIds.has(grant.id)}
+                    cutOff={cutOffs.agents[grant.id] ?? 0}
+                    without={cutOffs.without[grant.id] ?? 0}
+                    confirming={confirmingId === grant.id}
+                    onConfirm={() => {
+                      setConfirmingId(null);
+                      void handleRevoke(grant.id);
+                    }}
+                    onCancelConfirm={() => setConfirmingId(null)}
                     moving={movingIds.has(grant.id)}
-                    onRevoke={() => handleRevoke(grant.id)}
+                    onRevoke={() => void handleRevokeClick(grant.id)}
                     onMove={(newScope) => handleMove(grant.id, newScope)}
                   />
                 ))}

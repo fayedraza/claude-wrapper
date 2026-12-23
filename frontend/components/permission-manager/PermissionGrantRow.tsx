@@ -6,6 +6,14 @@ import type { GrantScope, PermissionGrant } from "@/lib/permission-grants-api";
 interface PermissionGrantRowProps {
   grant: PermissionGrant;
   revoking: boolean;
+  /** Story 4.2: agents of the running run that revoking it stops, and
+   * those that would run without it. */
+  cutOff?: number;
+  without?: number;
+  /** Asking "Cut off N agents in the running run?" before revoking. */
+  confirming?: boolean;
+  onConfirm?: () => void;
+  onCancelConfirm?: () => void;
   moving: boolean;
   onRevoke: () => void;
   onMove: (newScope: GrantScope) => void;
@@ -40,7 +48,18 @@ const OTHER_SCOPE: Record<GrantScope, GrantScope> = {
  * (`.claude/settings.json`, usually committed) -- the same distinction the
  * grant's `path` carries in the Settings summary.
  */
-export default function PermissionGrantRow({ grant, revoking, moving, onRevoke, onMove }: PermissionGrantRowProps) {
+export default function PermissionGrantRow({
+  grant,
+  revoking,
+  cutOff = 0,
+  without = 0,
+  confirming = false,
+  onConfirm,
+  onCancelConfirm,
+  moving,
+  onRevoke,
+  onMove,
+}: PermissionGrantRowProps) {
   const disabled = revoking || moving;
 
   return (
@@ -84,6 +103,38 @@ export default function PermissionGrantRow({ grant, revoking, moving, onRevoke, 
           {revoking ? "Revoking…" : "Revoke"}
         </button>
       </div>
+      {cutOff > 0 && (
+        <p data-testid="grant-cut-off" className="pl-space-3 text-label text-status-trouble dark:text-status-trouble-dark">
+          Also cut off {cutOff} {cutOff === 1 ? "agent" : "agents"} in the running run.
+        </p>
+      )}
+      {without > 0 && (
+        <p data-testid="grant-without" className="pl-space-3 text-label text-text2 dark:text-text2-dark">
+          {without} more will run without it.
+        </p>
+      )}
+      {confirming && (
+        <div role="group" aria-label={`Revoke ${grant.target}?`} className="flex flex-wrap items-center gap-space-2 pl-space-3">
+          <p className="text-small text-text1 dark:text-text1-dark">
+            Cut off {cutOff} {cutOff === 1 ? "agent" : "agents"} in the running run?
+          </p>
+          <button
+            type="button"
+            autoFocus
+            onClick={onConfirm}
+            className="rounded-sm border border-status-failed/40 bg-surface px-space-3 py-[4px] text-small font-semibold text-[#B03A2E] focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 dark:bg-surface-dark dark:text-status-failed-dark"
+          >
+            Revoke and cut off
+          </button>
+          <button
+            type="button"
+            onClick={onCancelConfirm}
+            className="rounded-sm border border-black/10 bg-surface px-space-3 py-[4px] text-small font-semibold text-text2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 dark:border-white/10 dark:bg-surface-dark dark:text-text2-dark"
+          >
+            Cancel
+          </button>
+        </div>
+      )}
       {grant.kind === "file" && grant.exists === false && (
         <p className="pl-space-3 text-label text-status-trouble dark:text-status-trouble-dark">
           This file doesn&apos;t exist in the project.

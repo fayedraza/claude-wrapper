@@ -107,7 +107,18 @@ class SavedToolCall(_Strict):
 class SavedUnavailableServer(_Strict):
     server: Annotated[str, Field(max_length=500)]
     scope: Annotated[str, Field(max_length=50)]
-    reason_kind: Literal["failed_to_start", "not_configured", "moved_scope", "stopped", "skipped"]
+    reason_kind: Literal["failed_to_start", "not_configured", "moved_scope", "stopped", "skipped", "revoked"]
+
+
+class SavedRevocation(_Strict):
+    """Story 4.2 (format 6, unreleased without it): a server revoked
+    during the run, and the agents it stopped."""
+
+    server: Annotated[str, Field(max_length=500)]
+    scope: Annotated[str, Field(max_length=50)]
+    at: Timestamp
+    stopped: Annotated[list[AgentId], Field(max_length=MAX_AGENTS)] = []
+    source: Literal["run", "grant"] = "run"
 
 
 class SavedAgent(_Strict):
@@ -164,6 +175,8 @@ class SavedRun(_Strict):
     # What the run was made from, needed to resume it.
     plan: DagBlueprint | None
     agents: Annotated[list[SavedAgent], Field(min_length=1, max_length=MAX_AGENTS)]
+    # Story 4.2: the servers revoked during the run. Older files had none.
+    revocations: Annotated[list[SavedRevocation], Field(max_length=MAX_AGENTS * 10)] = []
 
     @model_validator(mode="after")
     def _consistent(self) -> SavedRun:

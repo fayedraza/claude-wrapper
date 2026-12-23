@@ -149,7 +149,9 @@ test.describe('Run canvas', () => {
       }),
     );
     await expect(mcp).toHaveText('MCP: github (existing)');
-    expect(await card(page, 'main').boundingBox()).toEqual(before);
+    // The card keeps its size; the run's server list above the canvas may change height.
+    const after = await card(page, 'main').boundingBox();
+    expect({ width: after?.width, height: after?.height }).toEqual({ width: before?.width, height: before?.height });
   });
 
   test('[P1] a server a call could not use is left off the card, whatever the reason', async ({ page }) => {

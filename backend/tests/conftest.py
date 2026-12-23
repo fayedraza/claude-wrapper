@@ -318,6 +318,33 @@ def _no_real_mcp_registry(monkeypatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _as_this_app(monkeypatch) -> None:
+    """Story 4.2 review: state-changing endpoints accept only this app's
+    requests (JSON, this machine's Host). A TestClient made without a
+    `base_url` talks to `localhost:8000`, and its writes say JSON, as the
+    app's page does; tests of the guard itself pass their own `base_url`
+    and headers."""
+    real_init = TestClient.__init__
+    real_request = TestClient.request
+
+    def init(self, app, base_url: str = "http://localhost:8000", *args, **kwargs):
+        real_init(self, app, base_url, *args, **kwargs)
+
+    def request(self, method, url, *args, **kwargs):
+        if str(method).upper() in ("POST", "PUT", "PATCH", "DELETE"):
+            headers = dict(kwargs.get("headers") or {})
+            if not any(k.lower() == "content-type" for k in headers) and not any(
+                kwargs.get(k) is not None for k in ("content", "data", "files", "json")
+            ):
+                headers["content-type"] = "application/json"
+            kwargs["headers"] = headers
+        return real_request(self, method, url, *args, **kwargs)
+
+    monkeypatch.setattr(TestClient, "__init__", init)
+    monkeypatch.setattr(TestClient, "request", request)
+
+
+@pytest.fixture(autouse=True)
 def fake_redis() -> FakeRedis:
     """Every gateway test gets an in-memory Redis instead of a real one."""
     fake = FakeRedis()

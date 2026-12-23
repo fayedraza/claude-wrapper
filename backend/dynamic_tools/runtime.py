@@ -41,6 +41,10 @@ Story 4.3f: a company's own hosted server that signs you in starts with
 the run's personal token (`Authorization: Bearer`) or its sign-in
 (`oauth.provider_for`, memory only); refused, the agent asks again.
 
+Story 4.2: a server you revoked during the run is never started again in
+it; each call records it as unavailable ("You revoked <server> during the
+run.").
+
 Story 4.4: a custom server (origin `custom`) runs the fixed FastMCP
 template on the plan's validated spec, with the backend's own Python, and
 the key given for this run in `CUSTOM_API_KEY` only (`custom.build`). Only
@@ -65,7 +69,7 @@ import anyio
 from brain.meta_planner.models import AgentSpec
 from brain.meta_planner.preflight import checklist_item
 
-from . import credentials, discovery, oauth, registry, scrub
+from . import credentials, discovery, oauth, registry, revoked, scrub
 from .config import Policy, current_policy
 from .discovery import (
     MAX_TOOL_PAGES,
@@ -115,6 +119,8 @@ NOT_CONFIGURED = "not_configured"
 MOVED_SCOPE = "moved_scope"
 STOPPED = "stopped"
 SKIPPED = "skipped"
+# Story 4.2: you revoked it during the run.
+REVOKED = "revoked"
 
 
 @dataclass(frozen=True)
@@ -565,6 +571,10 @@ class ToolBox:
         policy = current_policy() if any(s.origin in ("registry", "custom") for s in self._servers) else None
         for summary in self._servers:
             key = (summary.name, summary.scope)
+            if revoked.is_revoked(self._run_id, key):
+                # Story 4.2: never started again in this run.
+                self._unavailable(key, revoked.problem(summary.name), REVOKED)
+                continue
             if summary.origin == "custom":
                 assert policy is not None
                 built = self._custom_config(summary, policy)

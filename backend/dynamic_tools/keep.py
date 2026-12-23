@@ -312,12 +312,16 @@ def _candidates(run: Any) -> list[_Candidate]:
     if run.status not in _TERMINAL:
         return []
     marked = credentials.started(run.run_id)
+    # Story 4.2: a server you revoked during the run is never offered.
+    revoked = {(r.server, r.scope) for r in getattr(run, "revocations", [])}
     found: dict[tuple[str, str], _Candidate] = {}
     for agent in run.agents:
         if agent.kept_from:
             continue
         for summary in approved_servers(agent):
             if summary.origin != "registry" or summary.install is None:
+                continue
+            if (summary.name, summary.scope) in revoked:
                 continue
             if not _started_in(agent, summary, marked):
                 continue

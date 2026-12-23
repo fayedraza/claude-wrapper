@@ -40,10 +40,11 @@ import asyncio
 import logging
 import threading
 from collections.abc import Callable, Iterable, Mapping
+from pathlib import Path
 
 import redis
 
-from dynamic_tools import credentials, oauth
+from dynamic_tools import credentials, oauth, revoked
 
 from .errors import (
     AgentNotInTroubleError,
@@ -196,6 +197,13 @@ class StopSignal:
         with self._lock:
             self._call = None
 
+    @property
+    def in_call(self) -> bool:
+        """Story 4.2: inside a Claude call now, so its MCP servers may be
+        running."""
+        with self._lock:
+            return self._call is not None
+
     def _cancel_call(self) -> None:
         if self._call is not None:
             loop, task = self._call
@@ -203,10 +211,24 @@ class StopSignal:
 
 
 class RunControl:
-    """The stop signals of every agent in one run."""
+    """The stop signals of every agent in one run. Story 4.2: also, in
+    memory, the run's project and each agent's approved servers, so a
+    revoke can still cut agents off while Redis is down."""
 
-    def __init__(self, agent_ids: Iterable[str]) -> None:
+    def __init__(
+        self,
+        agent_ids: Iterable[str],
+        *,
+        project_root: Path | None = None,
+        servers: Mapping[str, set[tuple[str, str]]] | None = None,
+    ) -> None:
         self._signals = {agent_id: StopSignal() for agent_id in agent_ids}
+        self.project_root = project_root
+        self.servers = {agent_id: set(keys) for agent_id, keys in (servers or {}).items()}
+
+    @property
+    def agent_ids(self) -> list[str]:
+        return list(self._signals)
 
     def signal(self, agent_id: str) -> StopSignal:
         return self._signals[agent_id]
@@ -217,11 +239,39 @@ class RunControl:
 
 _controls: dict[str, RunControl] = {}
 _controls_lock = threading.Lock()
+# Story 4.2: one lock per run, held by every stop and revoke of it, so a
+# revoke is atomic with respect to the run's other stops.
+_run_locks: dict[str, threading.Lock] = {}
+# Runs no thread here works on (ended, or from before a restart) share one
+# lock: never a throwaway one, so their stops still never interleave.
+_unregistered_lock = threading.Lock()
+
+
+def run_lock(run_id: str) -> threading.Lock:
+    """The run's lock, made with it at `register` (before the run is
+    visible), or the lock shared by runs not running here."""
+    with _controls_lock:
+        return _run_locks.get(run_id, _unregistered_lock)
+
+
+def control_of(run_id: str) -> RunControl | None:
+    return _control(run_id)
+
+
+def active_runs() -> list[str]:
+    """The runs whose agents run on this process's threads now."""
+    with _controls_lock:
+        return list(_controls)
+
+
+def is_active(run_id: str) -> bool:
+    return _control(run_id) is not None
 
 
 def register(run_id: str, control: RunControl) -> None:
     with _controls_lock:
         _controls[run_id] = control
+        _run_locks[run_id] = threading.Lock()
     credentials.open_run(run_id)
 
 
@@ -229,8 +279,13 @@ def unregister(run_id: str) -> None:
     """The run ended: its credentials can't be used any more (Story 4.3a)
     and are held for its Keep offer only, then cleared (Story 4.3b). Its
     sign-ins end, and their tokens go (Story 4.3f)."""
-    with _controls_lock:
-        _controls.pop(run_id, None)
+    # Story 4.2: never in the middle of a revoke or a stop of it.
+    with run_lock(run_id):
+        with _controls_lock:
+            _controls.pop(run_id, None)
+            _run_locks.pop(run_id, None)
+        # Its revoked servers are forgotten with it.
+        revoked.end_run(run_id)
     credentials.end_run(run_id)
     oauth.end_run(run_id)
 
@@ -335,13 +390,14 @@ def stop_agent(
     trouble. `only_if_waiting` is Stop on a question (Story 3.8): it raises
     `AgentNotWaitingError`, changing nothing, unless the agent is still
     waiting on an answer, so of an answer and a stop exactly one wins."""
-    mirror = Mirror(client)
-    run = mirror.read_run(run_id)
-    if all(a.agent_id != agent_id for a in run.agents):
-        raise RunNotFoundError(f"Run {run_id!r} has no agent {agent_id!r}.")
-    messages = {agent_id: STOPPED_MESSAGE, **dict.fromkeys(_dependents(run, agent_id), dependent_message(agent_id))}
-    status = "trouble" if only_in_trouble else "waiting_input" if only_if_waiting else None
-    return _stop(mirror, run, messages, only_if_open=agent_id, only_if_status=status)
+    with run_lock(run_id):
+        mirror = Mirror(client)
+        run = mirror.read_run(run_id)
+        if all(a.agent_id != agent_id for a in run.agents):
+            raise RunNotFoundError(f"Run {run_id!r} has no agent {agent_id!r}.")
+        messages = {agent_id: STOPPED_MESSAGE, **dict.fromkeys(_dependents(run, agent_id), dependent_message(agent_id))}
+        status = "trouble" if only_in_trouble else "waiting_input" if only_if_waiting else None
+        return _stop(mirror, run, messages, only_if_open=agent_id, only_if_status=status)
 
 
 def _resume(
@@ -542,13 +598,14 @@ def stop_run(client: redis.Redis, run_id: str) -> RunView:
     """Stop every agent that hasn't finished. The run's credentials for
     found servers can't be used any more (Story 4.3a); they are held for
     its Keep offer only (Story 4.3b)."""
-    mirror = Mirror(client)
-    run = mirror.read_run(run_id)
-    try:
-        return _stop(mirror, run, {a.agent_id: STOPPED_MESSAGE for a in run.agents})
-    finally:
-        # Its agents may still be stopping: every value given stays
-        # registered with scrubbing until the run's thread ends.
-        credentials.end_run(run_id, final=False)
-        # Story 4.3f: its sign-ins end now, and their tokens go.
-        oauth.end_run(run_id, final=False)
+    with run_lock(run_id):
+        mirror = Mirror(client)
+        run = mirror.read_run(run_id)
+        try:
+            return _stop(mirror, run, {a.agent_id: STOPPED_MESSAGE for a in run.agents})
+        finally:
+            # Its agents may still be stopping: every value given stays
+            # registered with scrubbing until the run's thread ends.
+            credentials.end_run(run_id, final=False)
+            # Story 4.3f: its sign-ins end now, and their tokens go.
+            oauth.end_run(run_id, final=False)
