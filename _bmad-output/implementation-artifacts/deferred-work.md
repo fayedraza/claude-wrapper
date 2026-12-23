@@ -289,3 +289,5 @@ Findings surfaced incidentally during review that are pre-existing or out of sco
 
 - Agent-initiated discovery is not covered by 4.3a or 4.3b: a running agent can't propose a new server mid-run. Only planning (pass 1's missing capabilities) searches the MCP Registry.
 - The second planning pass's cost (a second Claude call when found servers are offered) isn't included in the plan's estimate or shown in the UI.
+
+- **Sign-in (OAuth) for hosted MCP servers (new story, after 4.4)** — from Story 4.3d, 2026-12-22. Official hosted servers that need a browser sign-in are shown in Pre-Flight with "Needs a <domain> sign-in, which this app can't do yet" and can't be approved. Build the MCP OAuth flow (authorization-server discovery from `WWW-Authenticate`, PKCE, tokens kept in memory or the OS keychain, never in Redis, logs or Claude's context) so they can be used in a run.
