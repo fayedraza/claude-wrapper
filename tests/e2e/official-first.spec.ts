@@ -62,7 +62,8 @@ function listedRow(node_id: string, target: string, title: string, domain: strin
     saved_grant: false,
     pre_approved: true,
     found_server: true,
-    source_label: 'existing: found online, not installed',
+    // Story 4.5: a server from the built-in list is labelled as such.
+    source_label: `official: ${title}'s own server`,
     scope: 'run',
     reason: 'Does the step',
     description: `${title}'s own hosted MCP server.`,
@@ -112,8 +113,9 @@ const customServer = {
   title: 'lucid',
   named: false,
   label: 'custom: lucid',
-  note: 'no official MCP server; a custom FastMCP server will be built for its API (coming in Story 4.4)',
-  reason: 'lucid has no official MCP server, so a custom one will be built for its API.',
+  // Story 4.4: a placeholder only stays when no custom server was built.
+  note: 'no official MCP server, and no custom server was built for it',
+  reason: 'lucid has no official MCP server.',
   without_official: [{ title: 'Drawio', checked: true }],
 };
 
@@ -212,10 +214,10 @@ test.describe('Pre-Flight: official servers first', () => {
 
     const custom = dialog.getByTestId('custom-server');
     await expect(custom).toContainText(
-      'custom: lucid — no official MCP server; a custom FastMCP server will be built for its API (coming in Story 4.4)',
+      'custom: lucid — no official MCP server, and no custom server was built for it',
     );
     await expect(custom).toContainText(
-      'Needed for: diagrams — lucid has no official MCP server, so a custom one will be built for its API.',
+      'Needed for: diagrams — lucid has no official MCP server.',
     );
     await expect(custom.getByRole('checkbox')).toHaveCount(0);
     await custom.getByText('1 other service does this').click();

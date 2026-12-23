@@ -44,6 +44,10 @@ def _notes_key(plan_id: str) -> str:
     return f"plan:{plan_id}:registry-notes"
 
 
+def new_plan_id() -> str:
+    return uuid.uuid4().hex
+
+
 def save_plan(
     client: redis.Redis,
     blueprint: DagBlueprint,
@@ -51,8 +55,11 @@ def save_plan(
     resume: ResumeNote | None = None,
     project_root: Path | None = None,
     registry_notes: list[str] | None = None,
+    plan_id: str | None = None,
 ) -> str:
-    plan_id = uuid.uuid4().hex
+    """Store a plan; returns its id. Story 4.4: `plan_id` may be chosen
+    beforehand (custom servers are built for it while planning)."""
+    plan_id = plan_id or new_plan_id()
     with redis_call():
         # Story 4.3a: what planning's MCP Registry search came to.
         if registry_notes:

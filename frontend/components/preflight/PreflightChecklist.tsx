@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { isAbortError } from "@/lib/api-fetch";
 import type { PlannedBlueprint } from "@/lib/meta-planner-api";
 import {
+  getCustomSpec,
   getPreflightChecklist,
   listFoundTools,
   type FoundTools,
@@ -15,6 +16,8 @@ import {
   type PreflightItem,
 } from "@/lib/preflight-api";
 import { startRun } from "@/lib/runs-api";
+
+import { CustomServerTest } from "./CustomServerTest";
 
 type ChecklistState =
   | { phase: "loading" }
@@ -49,6 +52,20 @@ function isConfiguredServer(item: PreflightItem): boolean {
 /** Story 4.3a: an MCP item for a server found in the MCP Registry. */
 function isFoundServer(item: PreflightItem): boolean {
   return item.kind === "mcp" && item.found_server === true;
+}
+
+/** Story 4.4: a custom MCP server this app built with FastMCP. */
+function isCustomServer(item: PreflightItem): boolean {
+  return item.kind === "mcp" && item.custom_server === true;
+}
+
+/** Story 4.5: an MCP row's source, then what follows it on the same line
+ * ("calls <host>"), then a configured server's scope. */
+function sourceText(item: PreflightItem): string {
+  let text = item.source_label ?? "";
+  if (item.source_detail) text += ` · ${item.source_detail}`;
+  if (isConfiguredServer(item) && item.scope) text += ` (${item.scope} scope)`;
+  return text;
 }
 
 /** Story 4.3d: another found server for the same capability as a
@@ -99,9 +116,9 @@ function NoOfficialServer({ service }: { service: OtherService }) {
   );
 }
 
-/** Story 4.3e: a capability with no official MCP server: a custom FastMCP
- * server will be built for its API (Story 4.4). Not tickable, and nothing is
- * given to an agent for it. */
+/** Story 4.3e: a capability with no official MCP server. Story 4.4: shown
+ * only when no custom server was built for it; the note says why. Not
+ * tickable, and nothing is given to an agent for it. */
 function CustomServers({ servers }: { servers: CustomServer[] }) {
   return (
     <section aria-labelledby="preflight-custom-servers" className="border-t border-black/5 py-space-4 dark:border-white/10">
@@ -117,6 +134,11 @@ function CustomServers({ servers }: { servers: CustomServer[] }) {
             <p className="text-text2 dark:text-text2-dark">
               Needed for: {server.need} — {server.reason}
             </p>
+            {server.falls_short && (
+              <p data-testid="custom-server-falls-short" className="text-text1 dark:text-text1-dark">
+                {server.falls_short}
+              </p>
+            )}
             {server.without_official.length > 0 && (
               <details className="mt-space-1 rounded-md border border-black/10 dark:border-white/10">
                 <summary className="cursor-pointer rounded-sm px-space-2 py-space-1 font-semibold text-text1 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 dark:text-text1-dark">
@@ -311,12 +333,110 @@ function FoundServerDetails({
   );
 }
 
+/** Story 4.4: what "View spec" shows, per item. */
+type SpecView =
+  | { phase: "loading" }
+  | { phase: "done"; spec: string }
+  | { phase: "error"; message: string };
+
+/** Story 4.4: a custom server's row details: why it was built, why one of
+ * your servers was passed over, the host it calls, the key it will ask
+ * for, its tools (flagged when they can make changes), and its spec, read
+ * only. Outside the row's label, so nothing here toggles the checkbox. */
+function CustomServerDetails({
+  planId,
+  item,
+  spec,
+  onViewSpec,
+}: {
+  planId: string;
+  item: PreflightItem;
+  spec: SpecView | undefined;
+  onViewSpec: () => void;
+}) {
+  const specId = `custom-spec-${item.agent_id}-${item.node_id}`.replace(/[^A-Za-z0-9_-]/g, "_");
+  return (
+    <div data-testid="custom-server-details" className="flex flex-col gap-[3px] pb-space-2 pl-[38px] text-label text-text2 dark:text-text2-dark">
+      <p className="text-text1 dark:text-text1-dark">
+        Needed for: {item.capability || "a missing capability"} — {item.agent_id}: {item.reason || "No further reason given"}
+      </p>
+      {item.recommendation && <p data-testid="custom-server-recommendation">{item.recommendation}</p>}
+      {item.falls_short && (
+        <p data-testid="custom-server-falls-short" className="font-semibold text-text1 dark:text-text1-dark">
+          {item.falls_short}
+        </p>
+      )}
+      <p>Built by this app from a tool spec Claude wrote: no code written by Claude runs.</p>
+      {item.host && (
+        <p className="font-semibold text-status-trouble dark:text-status-trouble-dark">
+          Sends the agent&apos;s tool requests, which may include project details, to {item.host} only.
+        </p>
+      )}
+      {item.key_note && (
+        <p data-testid="custom-server-key-note" className="font-semibold text-status-trouble dark:text-status-trouble-dark">
+          ⚠ {item.key_note}.
+        </p>
+      )}
+      {item.key_note && item.how_to_get && <p data-testid="custom-server-how-to-get">How to get it: {item.how_to_get}</p>}
+      {isHttps(item.signup_url) && (
+        <p data-testid="custom-server-signup">
+          Sign up or read the docs at{" "}
+          <a
+            href={item.signup_url ?? undefined}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="break-all text-accent underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+          >
+            {item.signup_url}
+          </a>
+        </p>
+      )}
+      {item.blocked_by_policy && (
+        <p className="font-semibold text-status-trouble dark:text-status-trouble-dark">{POLICY_NOTE}</p>
+      )}
+      <div className="-ml-[38px]">
+        <ServerTools item={item} />
+      </div>
+      <div>
+        <button
+          type="button"
+          aria-expanded={spec?.phase === "done"}
+          aria-controls={specId}
+          onClick={onViewSpec}
+          className="rounded-md border border-black/15 bg-surface px-space-3 py-[3px] text-label font-semibold text-text1 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 dark:border-white/15 dark:bg-surface-dark dark:text-text1-dark"
+        >
+          {spec?.phase === "done" ? "Hide spec" : "View spec"}
+        </button>
+      </div>
+      {spec?.phase === "loading" && <p role="status">Loading its spec…</p>}
+      {spec?.phase === "error" && (
+        <p role="alert" className="font-semibold text-status-failed dark:text-status-failed-dark">
+          {spec.message}
+        </p>
+      )}
+      {spec?.phase === "done" && (
+        <pre
+          id={specId}
+          aria-label={`Spec of ${item.target}`}
+          data-testid="custom-server-spec"
+          className="mt-space-1 max-h-[280px] overflow-auto whitespace-pre-wrap break-all rounded-md border border-black/10 bg-bg p-space-2 font-mono text-[12px] text-text1 dark:border-white/10 dark:bg-bg-dark dark:text-text1-dark"
+        >
+          {spec.spec}
+        </pre>
+      )}
+      {/* Story 4.6: test it before any agent uses it, approved or not. */}
+      <CustomServerTest planId={planId} item={item} />
+    </div>
+  );
+}
+
 const CREDENTIALS_NOTE =
   "This server uses credentials from your configuration; they're never sent to Claude or shown.";
 const GRANT_NAME_ONLY_NOTE = "Matches a saved permission's name, but it comes from this project's .mcp.json.";
 
 function itemNote(item: PreflightItem): string {
   if (isFoundServer(item)) return "Found online, not installed. Nothing runs unless you tick it.";
+  if (isCustomServer(item)) return "Built for this plan, not ticked for you. Nothing runs unless you tick it.";
   if (isConfiguredServer(item)) {
     // Story 4.1b: the agent calls the approved server's tools while it runs.
     const note = "The agent can call this server's tools while it runs.";
@@ -439,6 +559,8 @@ export default function PreflightChecklist({
   // Story 4.3a: found servers' tool listings and the tools ticked, by item.
   const [listings, setListings] = useState<Record<string, Listing>>({});
   const [chosen, setChosen] = useState<Record<string, Set<string>>>({});
+  // Story 4.4: custom servers' specs, shown by "View spec", by item.
+  const [specs, setSpecs] = useState<Record<string, SpecView>>({});
   const listingControllers = useRef(new Map<string, AbortController>());
   // Closing stops every listing still running.
   useEffect(() => {
@@ -611,6 +733,7 @@ export default function PreflightChecklist({
 
   function toggle(item: PreflightItem, checked: boolean) {
     if (checked && isFoundServer(item) && cantTick(item)) return;
+    if (checked && isCustomServer(item) && item.blocked_by_policy) return;
     if (isFoundServer(item)) toggleFound(item, checked);
     setApproved((prev) => {
       const next = new Set(prev);
@@ -618,6 +741,26 @@ export default function PreflightChecklist({
       else next.delete(itemKey(item));
       return next;
     });
+  }
+
+  function toggleSpec(item: PreflightItem) {
+    const key = itemKey(item);
+    const current = specs[key];
+    if (current?.phase === "done" || current?.phase === "loading") {
+      setSpecs((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      return;
+    }
+    setSpecs((prev) => ({ ...prev, [key]: { phase: "loading" } }));
+    getCustomSpec(blueprint.plan_id, item.agent_id, item.node_id)
+      .then((view) => setSpecs((prev) => (prev[key] ? { ...prev, [key]: { phase: "done", spec: view.spec } } : prev)))
+      .catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : "Loading its spec failed.";
+        setSpecs((prev) => (prev[key] ? { ...prev, [key]: { phase: "error", message } } : prev));
+      });
   }
 
   function handleRetry() {
@@ -673,6 +816,7 @@ export default function PreflightChecklist({
     const checked = approved.has(key);
     const configured = isConfiguredServer(item);
     const foundOnline = isFoundServer(item);
+    const custom = isCustomServer(item);
     const leadUnusable = foundOnline && cantTick(item);
     // Story 4.3e: the services considered that have no official server.
     const withoutOfficial = foundOnline ? (item.without_official ?? []) : [];
@@ -686,7 +830,7 @@ export default function PreflightChecklist({
             type="checkbox"
             checked={checked}
             onChange={(event) => toggle(item, event.target.checked)}
-            disabled={foundOnline && cantTick(item)}
+            disabled={(foundOnline && cantTick(item)) || (custom && item.blocked_by_policy === true)}
             className="mt-[2px] h-[18px] w-[18px] flex-shrink-0 cursor-pointer rounded-sm accent-accent focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
           />
           <span className="min-w-0 flex-1">
@@ -709,12 +853,6 @@ export default function PreflightChecklist({
               >
                 {item.kind === "mcp" ? "mcp server" : "read"}
               </span>
-              {configured && (
-                <span className="text-label text-text2 dark:text-text2-dark">
-                  {item.source_label}
-                  {item.scope ? ` (${item.scope} scope)` : ""}
-                </span>
-              )}
               {foundOnline && item.recommended && (
                 <span
                   data-testid="found-server-recommended"
@@ -723,8 +861,11 @@ export default function PreflightChecklist({
                   Recommended
                 </span>
               )}
-              {foundOnline && (
-                <span className="text-label text-text2 dark:text-text2-dark">{item.source_label}</span>
+              {/* Story 4.5: every MCP row's source, the same way for every kind. */}
+              {item.kind === "mcp" && item.source_label && (
+                <span data-testid="mcp-source-label" className="text-label text-text2 dark:text-text2-dark">
+                  {sourceText(item)}
+                </span>
               )}
               {!item.required && (
                 <span className="rounded-full border border-black/15 px-space-2 py-[1px] text-label text-text2 dark:border-white/15 dark:text-text2-dark">
@@ -758,6 +899,9 @@ export default function PreflightChecklist({
           </span>
         </label>
         {configured && <ServerTools item={item} />}
+        {custom && (
+          <CustomServerDetails planId={blueprint.plan_id} item={item} spec={specs[key]} onViewSpec={() => toggleSpec(item)} />
+        )}
         {foundOnline && (
           <FoundServerDetails
             item={item}

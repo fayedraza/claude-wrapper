@@ -135,20 +135,10 @@ class AgentSpec(BaseModel):
     """One agent in a decomposed task: the main orchestrator or one subagent."""
 
     node_id: str = Field(
-        description=(
-            "A short, descriptive identifier for this agent (e.g. "
-            "'main_orchestrator', 'auth_scaffold_worker'). This is only a "
-            "naming hint -- the server sanitizes it into a unique slug "
-            "before returning; do not rely on it being unique yourself."
-        )
+        description="A short descriptive id, e.g. 'main_orchestrator'; only a hint, made unique server-side."
     )
     parent_id: str | None = Field(
-        description=(
-            "The node_id of this agent's coordinator in the DAG. Exactly "
-            "one agent in the whole response has parent_id=null -- the "
-            "main orchestrator. Every other agent's parent_id must be "
-            "another node_id present in this same response."
-        )
+        description="The node_id of this agent's coordinator; null for exactly one agent, the main orchestrator."
     )
     responsibility: str = Field(
         description="One-line, plain-language description of what this agent is responsible for."
@@ -160,23 +150,11 @@ class AgentSpec(BaseModel):
     )
     depends_on: list[str] = Field(
         default_factory=list,
-        description=(
-            "node_ids of other agents in this same response whose results "
-            "this one needs. It starts after they complete and receives "
-            "only their results. Every entry must be a "
-            "node_id present elsewhere in this same agents list -- never a "
-            "dangling reference."
-        ),
+        description="node_ids of other agents in this response whose results this one needs; it starts after them.",
     )
     nodes: list[Node] = Field(
         default_factory=list,
-        description=(
-            "This agent's context graph: subtopic nodes it will draw from, "
-            "each tagged with its source and connected to topically- "
-            "related neighbors within this same agent's nodes list. Every "
-            "agent, including the main orchestrator, gets a non-empty "
-            "nodes list where the project has any subtopics to name."
-        ),
+        description="This agent's context graph: subtopic nodes it draws from, each with a source and same-agent neighbors.",
     )
     flight_path: list[str] = Field(
         default_factory=list,
@@ -261,6 +239,14 @@ class ServiceCandidate(BaseModel):
     reason: str = Field(default="", description="One short line: why it fits.")
 
 
+class FallsShort(BaseModel):
+    """Story 4.4: one of the developer's servers meant for a capability
+    that lacks what the task needs from it."""
+
+    server: str = Field(description="Its exact name.")
+    missing: str = Field(description="What it lacks, a short phrase.")
+
+
 class MissingCapability(BaseModel):
     """Story 4.3e: a capability the task needs from an outside service that
     none of the developer's servers provides. Sanitised server-side; only
@@ -272,8 +258,12 @@ class MissingCapability(BaseModel):
     )
     candidates: list[ServiceCandidate] = Field(
         default_factory=list,
-        description="Up to 4 services that could do it, best first. Only the named service when one is named.",
+        description="Up to 4 services, best first; only the named one if named.",
     )
+    # Story 4.4: what a custom server for it would need, and a server of
+    # the developer's own that falls short of it.
+    tools_needed: list[str] = Field(default_factory=list, description="Up to 5 short tool phrases.")
+    falls_short: FallsShort | None = None
 
 
 class ServiceMention(BaseModel):
@@ -300,6 +290,14 @@ class ServiceChoice(BaseModel):
     server: str | None = None
     reason: str
     without_official: list[ServiceMention] = Field(default_factory=list)
+    # Story 4.4: the custom FastMCP server built for this capability (its
+    # name), or why none was: `custom_problem` (the build failed) or
+    # `custom_off` (Settings). `falls_short`: one of the developer's own
+    # servers was passed over for it, and what it lacks (cleaned).
+    custom_server: str | None = None
+    custom_problem: str | None = None
+    custom_off: bool = False
+    falls_short: FallsShort | None = None
 
 
 class PlannerOutput(DagBlueprint):
@@ -354,12 +352,13 @@ PlannerReplyAgent = _reply_model(
 PlannerReplyCandidate = _reply_model(
     "PlannerReplyCandidate", ServiceCandidate, ("service", "reason"), "A service that could do it."
 )
+PlannerReplyFallsShort = _reply_model("PlannerReplyFallsShort", FallsShort, ("server", "missing"), "Your server lacking it.")
 PlannerReplyCapability = _reply_model(
     "PlannerReplyCapability",
     MissingCapability,
-    ("need", "named_service", "candidates"),
+    ("need", "named_service", "candidates", "tools_needed", "falls_short"),
     "A missing capability.",
-    {"candidates": list[PlannerReplyCandidate]},
+    {"candidates": list[PlannerReplyCandidate], "falls_short": PlannerReplyFallsShort | None},
 )
 PlannerReply = _reply_model(
     "PlannerReply",

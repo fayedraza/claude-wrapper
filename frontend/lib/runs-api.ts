@@ -78,6 +78,8 @@ export interface AgentSetup {
   redirect_uri?: string | null;
   signup_url?: string | null;
   docs_url?: string | null;
+  /** Story 4.4: the API key of a custom server this app built. */
+  custom?: boolean;
 }
 
 /** A server an agent's current or last call couldn't use (Story 4.1c). Its

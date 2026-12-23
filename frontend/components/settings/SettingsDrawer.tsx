@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import {
   applySettingsChange,
@@ -10,7 +10,7 @@ import {
   type SettingAction,
 } from "@/lib/settings-api";
 import { isAbortError } from "@/lib/api-fetch";
-import { getAppSettings, saveAppSettings } from "@/lib/app-settings-api";
+import { getAppSettings, saveAppSettings, type AppSettings } from "@/lib/app-settings-api";
 import ConfigSummaryItem from "./ConfigSummaryItem";
 import ProposedChangeCard, { type ProposedChangeStatus } from "./ProposedChangeCard";
 
@@ -37,64 +37,57 @@ type CurrentConfigState =
   | { phase: "error"; message: string }
   | { phase: "loaded"; items: ConfigSummaryItemData[] };
 
-/** Story 4.3a: the "Search the MCP Registry" switch (on by default). */
-type RegistryState =
+/** Story 4.3a: the "Search the MCP Registry" switch (on by default).
+ * Story 4.4: and "Build custom servers" (on by default). Both are saved
+ * together, so changing one never resets the other. */
+type McpSettingsState =
   | { phase: "loading" }
-  | { phase: "error"; message: string; on: boolean | null }
-  | { phase: "loaded"; on: boolean; saving: boolean };
+  | { phase: "error"; message: string; settings: AppSettings | null }
+  | { phase: "loaded"; settings: AppSettings; saving: boolean };
 
-/** Mounted only while the drawer is open, so each opening reads afresh. */
-function RegistrySwitch() {
-  const [state, setState] = useState<RegistryState>({ phase: "loading" });
+type SwitchKey = keyof AppSettings;
 
-  useEffect(() => {
-    const controller = new AbortController();
-    getAppSettings(controller.signal)
-      .then((settings) => setState({ phase: "loaded", on: settings.registry_search, saving: false }))
-      .catch((error: unknown) => {
-        if (isAbortError(error) || controller.signal.aborted) return;
-        setState({ phase: "error", message: error instanceof Error ? error.message : "Loading failed.", on: null });
-      });
-    return () => controller.abort();
-  }, []);
+function withDefaults(settings: Partial<AppSettings>): AppSettings {
+  return {
+    registry_search: settings.registry_search ?? true,
+    build_custom_servers: settings.build_custom_servers ?? true,
+  };
+}
 
-  const on = state.phase === "loaded" ? state.on : state.phase === "error" ? state.on : null;
-  const saving = state.phase === "loaded" && state.saving;
-
-  async function toggle() {
-    if (on === null || saving) return;
-    const next = !on;
-    setState({ phase: "loaded", on: next, saving: true });
-    try {
-      const saved = await saveAppSettings({ registry_search: next });
-      setState({ phase: "loaded", on: saved.registry_search, saving: false });
-    } catch (error) {
-      setState({ phase: "error", message: error instanceof Error ? error.message : "Saving failed.", on });
-    }
-  }
-
+function SettingSwitch({
+  id,
+  label,
+  hint,
+  on,
+  disabled,
+  onToggle,
+}: {
+  id: string;
+  label: string;
+  hint: ReactNode;
+  on: boolean | null;
+  disabled: boolean;
+  onToggle: () => void;
+}) {
   return (
-    <div className="mt-space-6 border-t border-black/5 pt-space-5 dark:border-white/10">
-      <p className="mb-space-2 text-label font-bold uppercase tracking-wide text-text2 dark:text-text2-dark">MCP servers</p>
+    <div className="mt-space-3 first:mt-0">
       <div className="flex items-start justify-between gap-space-4">
         <div>
-          <p id="registry-search-label" className="text-small font-semibold text-text1 dark:text-text1-dark">
-            Search the MCP Registry
+          <p id={`${id}-label`} className="text-small font-semibold text-text1 dark:text-text1-dark">
+            {label}
           </p>
-          <p id="registry-search-hint" className="mt-[2px] text-small leading-relaxed text-text2 dark:text-text2-dark">
-            When none of your own servers fits a task, planning searches the public MCP Registry for companies&apos;
-            own servers. Only short service names are sent, never your task, files or code. The app&apos;s built-in
-            list of official servers is used either way, and community servers are never offered.
+          <p id={`${id}-hint`} className="mt-[2px] text-small leading-relaxed text-text2 dark:text-text2-dark">
+            {hint}
           </p>
         </div>
         <button
           type="button"
           role="switch"
           aria-checked={on === true}
-          aria-labelledby="registry-search-label"
-          aria-describedby="registry-search-hint"
-          aria-disabled={on === null || saving}
-          onClick={() => void toggle()}
+          aria-labelledby={`${id}-label`}
+          aria-describedby={`${id}-hint`}
+          aria-disabled={on === null || disabled}
+          onClick={onToggle}
           className={`relative mt-[2px] h-[24px] w-[42px] flex-shrink-0 rounded-full transition-colors aria-disabled:opacity-60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 ${
             on ? "bg-accent" : "bg-black/20 dark:bg-white/20"
           }`}
@@ -106,8 +99,73 @@ function RegistrySwitch() {
         </button>
       </div>
       <p className="mt-space-1 text-label text-text2 dark:text-text2-dark">
-        {state.phase === "loading" ? "Loading…" : on ? "On" : on === false ? "Off" : ""}
+        {on === null ? "Loading…" : on ? "On" : "Off"}
       </p>
+    </div>
+  );
+}
+
+/** Mounted only while the drawer is open, so each opening reads afresh. */
+function McpSettings() {
+  const [state, setState] = useState<McpSettingsState>({ phase: "loading" });
+
+  useEffect(() => {
+    const controller = new AbortController();
+    getAppSettings(controller.signal)
+      .then((settings) => setState({ phase: "loaded", settings: withDefaults(settings), saving: false }))
+      .catch((error: unknown) => {
+        if (isAbortError(error) || controller.signal.aborted) return;
+        setState({ phase: "error", message: error instanceof Error ? error.message : "Loading failed.", settings: null });
+      });
+    return () => controller.abort();
+  }, []);
+
+  const settings = state.phase === "loading" ? null : state.settings;
+  const saving = state.phase === "loaded" && state.saving;
+
+  async function toggle(key: SwitchKey) {
+    if (settings === null || saving) return;
+    const next = { ...settings, [key]: !settings[key] };
+    setState({ phase: "loaded", settings: next, saving: true });
+    try {
+      const saved = await saveAppSettings(next);
+      setState({ phase: "loaded", settings: withDefaults(saved), saving: false });
+    } catch (error) {
+      setState({ phase: "error", message: error instanceof Error ? error.message : "Saving failed.", settings });
+    }
+  }
+
+  return (
+    <div className="mt-space-6 border-t border-black/5 pt-space-5 dark:border-white/10">
+      <p className="mb-space-2 text-label font-bold uppercase tracking-wide text-text2 dark:text-text2-dark">MCP servers</p>
+      <SettingSwitch
+        id="registry-search"
+        label="Search the MCP Registry"
+        hint={
+          <>
+            When none of your own servers fits a task, planning searches the public MCP Registry for companies&apos;
+            own servers. Only short service names are sent, never your task, files or code. The app&apos;s built-in
+            list of official servers is used either way, and community servers are never offered.
+          </>
+        }
+        on={settings ? settings.registry_search : null}
+        disabled={saving}
+        onToggle={() => void toggle("registry_search")}
+      />
+      <SettingSwitch
+        id="build-custom-servers"
+        label="Build custom servers"
+        hint={
+          <>
+            When a service has no official MCP server, or one of yours lacks a needed tool, planning asks Claude for a
+            tool spec for the service&apos;s API (only short service and tool words are sent) and runs it with a fixed
+            FastMCP server that ships with this app. Claude writes no code. You approve each one in Pre-Flight.
+          </>
+        }
+        on={settings ? settings.build_custom_servers : null}
+        disabled={saving}
+        onToggle={() => void toggle("build_custom_servers")}
+      />
       {state.phase === "error" && (
         <p role="alert" className="mt-space-1 text-small text-status-failed dark:text-status-failed-dark">
           {state.message}
@@ -431,7 +489,7 @@ export default function SettingsDrawer({ open, onClose }: SettingsDrawerProps) {
             </p>
           )}
 
-          <RegistrySwitch />
+          <McpSettings />
 
           <div className="mt-space-6 border-t border-black/5 pt-space-5 dark:border-white/10">
             <p className="mb-space-2 text-label font-bold uppercase tracking-wide text-text2 dark:text-text2-dark">

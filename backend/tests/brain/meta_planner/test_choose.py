@@ -108,7 +108,14 @@ def choice(bp: DagBlueprint, need: str) -> ServiceChoice:
 def test_the_reply_schema_has_the_capability_shape_and_stays_small() -> None:
     schema = PlannerReply.model_json_schema()
 
-    assert set(schema["$defs"]["PlannerReplyCapability"]["properties"]) == {"need", "named_service", "candidates"}
+    assert set(schema["$defs"]["PlannerReplyCapability"]["properties"]) == {
+        "need",
+        "named_service",
+        "candidates",
+        # Story 4.4.
+        "tools_needed",
+        "falls_short",
+    }
     assert set(schema["$defs"]["PlannerReplyCandidate"]["properties"]) == {"service", "reason"}
     assert "missing_capabilities" not in schema["properties"] and "recommendations" not in schema["properties"]
     assert "service_choices" not in json.dumps(schema)
@@ -536,7 +543,8 @@ def test_a_placeholder_is_a_row_of_its_own_never_an_item(claude_dir: Path) -> No
     (custom,) = checklist.custom_servers
     assert (custom.label, custom.note, custom.need) == ("custom: evernote", CUSTOM_SERVER_NOTE, "notes")
     assert [o.title for o in custom.without_official] == ["bear"]
-    assert CUSTOM_SERVER_NOTE == "no official MCP server; a custom FastMCP server will be built for its API (coming in Story 4.4)"
+    # Story 4.4: with no builder, nothing was built for it.
+    assert CUSTOM_SERVER_NOTE == "no official MCP server, and no custom server was built for it"
 
 
 def test_a_plan_from_before_has_no_choices(claude_dir: Path) -> None:

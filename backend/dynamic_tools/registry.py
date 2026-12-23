@@ -123,12 +123,28 @@ def local_urls_allowed() -> bool:
     return os.environ.get(TEST_LOCAL_URLS_ENV) == "1"
 
 
+def unwrapped(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """Story 4.4 review: the IPv4 address an IPv4-mapped or 6to4 IPv6
+    address carries, else the address itself."""
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return ip.ipv4_mapped
+        if ip.sixtofour is not None:
+            return ip.sixtofour
+    return ip
+
+
 def _private(address: str) -> bool:
+    """Whether an address literal is anything but a global unicast address
+    (Story 4.4 review: `is_global`, so shared 100.64.0.0/10 and site-local
+    fec0::/10 count too, after unwrapping mapped and 6to4 addresses). A
+    host name isn't an address: False."""
     try:
-        ip = ipaddress.ip_address(address.split("%", 1)[0])
+        ip = unwrapped(ipaddress.ip_address(address.split("%", 1)[0]))
     except ValueError:
         return False
-    return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified
+    site_local = isinstance(ip, ipaddress.IPv6Address) and ip.is_site_local
+    return not ip.is_global or ip.is_multicast or site_local
 
 
 def _local_host(host: str) -> bool:
@@ -168,6 +184,8 @@ def resolves_to_private(url: str) -> bool:
     host = urlsplit(url).hostname or ""
     try:
         addresses = _resolve(host)
+    except UnicodeError:
+        return True  # a host name that can't be looked up is never trusted
     except OSError:
         return False  # it won't connect anyway; reported as a start failure
     return any(_private(address) for address in addresses)

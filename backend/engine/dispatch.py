@@ -114,9 +114,10 @@ SETUP_NOT_SAVED_MESSAGE = "This agent needed a key from you, but that couldn't b
 def setup_needed(run_id: str, agent: AgentSpec) -> ServerSummary | None:
     """The first approved found server of `agent` that needs credentials
     not yet given (or skipped) in this run (Story 4.3a), or (Story 4.3f) a
-    token, a client ID or a sign-in not yet done."""
+    token, a client ID or a sign-in not yet done. Story 4.4: a custom
+    server's API key."""
     for summary in approved_servers(agent):
-        if summary.origin != "registry":
+        if summary.origin not in ("registry", "custom"):
             continue
         key = (summary.name, summary.scope)
         if credentials.skipped(run_id, key):
@@ -144,6 +145,10 @@ def setup_for(run_id: str, summary: ServerSummary, error: str | None) -> AgentSe
         "error": error,
     }
     kind = oauth.kind_of(summary)
+    if summary.origin == "custom":
+        # Story 4.4: the API key, asked for in the keys drawer; the link is
+        # the spec's https sign-up or docs page.
+        return AgentSetup(**base, needs=summary.setup_needs, title=summary.service_title, custom=True)
     if kind is None:
         return AgentSetup(**base, needs=summary.setup_needs)
     title = oauth.title_of(summary)

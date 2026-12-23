@@ -32,6 +32,7 @@ import json
 import sys
 import logging
 import os
+import re
 import threading
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -89,6 +90,8 @@ from brain.settings_router.models import (
 from brain.settings_router.router import SettingsPathError, classify_request
 from brain.settings_router.summary import get_current_configuration
 from dynamic_tools import credentials as mcp_credentials
+from dynamic_tools.custom import build as custom_build
+from dynamic_tools.custom import try_tool as custom_try
 from dynamic_tools import keep as mcp_keep
 from dynamic_tools import processes as mcp_processes
 from dynamic_tools import oauth as mcp_oauth
@@ -131,6 +134,7 @@ from engine.plan_store import (
     load_registry_notes,
     load_resume_note,
     load_sign_in_needed,
+    new_plan_id,
     save_found_tools,
     save_plan,
     save_sign_in_needed,
@@ -197,6 +201,13 @@ async def lifespan(app_: FastAPI) -> AsyncIterator[None]:
             logger.warning("Removed %d unfinished clone(s) left by a restart: %s", len(cleaned), ", ".join(cleaned))
     except Exception as exc:  # noqa: BLE001 -- startup must not depend on it
         logger.warning("Could not clean up unfinished clones at startup: %s", exc)
+    try:
+        # Story 4.4: custom servers of plans that have expired.
+        removed = await anyio.to_thread.run_sync(custom_build.sweep)
+        if removed:
+            logger.info("Removed the custom MCP servers of %d expired plan(s)", removed)
+    except Exception as exc:  # noqa: BLE001 -- startup must not depend on it
+        logger.warning("Could not remove expired custom MCP servers: %s", type(exc).__name__)
     # Story 4.3e: the built-in list of official servers, checked now: an
     # invalid one is logged loudly and treated as empty.
     listed = official_list.servers()
@@ -237,9 +248,10 @@ app = FastAPI(title="Claude Wrapper Gateway", version="0.1.0", lifespan=lifespan
 # Local dev only (AD notes: no staging/production distinction in v1) -- the
 # frontend dev server runs on a different origin (Next.js default :3000)
 # than the gateway (:8000).
+CORS_ORIGINS = ("http://localhost:3000", "http://127.0.0.1:3000")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_origins=list(CORS_ORIGINS),
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -428,6 +440,16 @@ def get_registry_search() -> RegistrySearch:
     it, so they never reach the real registry. Story 4.3e: only service
     words are searched, and only official servers are kept."""
     return mcp_registry.search_sync
+
+
+CustomBuilder = Callable[..., list[custom_build.CustomOutcome]]
+
+
+def get_custom_builder() -> CustomBuilder:
+    """Story 4.4: how planning builds custom MCP servers (a spec call to
+    Claude per server, then a local start to list its tools). Tests may
+    override it."""
+    return custom_build.build_all
 
 
 def get_run_launcher() -> Launcher:
@@ -763,6 +785,7 @@ def decompose(
     model: ResolvedModel = Depends(get_model),
     redis_client: redis.Redis = Depends(get_redis),
     registry_search: RegistrySearch = Depends(get_registry_search),
+    build_servers: CustomBuilder = Depends(get_custom_builder),
 ) -> PlannedBlueprint:
     """Story 2.1: decompose a submitted intent into a `DagBlueprint` preview
     (main orchestrator + subagents). Story 3.1b: the blueprint is stored
@@ -784,6 +807,14 @@ def decompose(
     reached, Pre-Flight says so. Story 4.3e: services the built-in list of
     official servers knows are never searched (the list is used even with
     registry search off), and only official servers are offered.
+
+    Story 4.4: with "Build custom servers" on (Settings), a capability with
+    no official server, or one your server falls short of, gets a custom
+    FastMCP server: one more Claude call per server writes its tool spec
+    (from the sanitised words only), and it is started locally to list its
+    tools (no call to the service). Its files are kept under
+    `~/.claude-wrapper/servers/<plan_id>/` and removed when the plan
+    expires.
     """
     project_root = claude_dir.parent.resolve()
     # Check the plan store first, so a down Redis costs no Claude call.
@@ -793,7 +824,17 @@ def decompose(
     if not payload.intent.strip():
         raise MetaPlannerValidationError("intent must not be blank")
     mcp_servers = _servers_for_planning(project_root)
-    searching = app_settings.load().registry_search
+    settings = app_settings.load()
+    searching = settings.registry_search
+    plan_id = new_plan_id()
+    try:
+        custom_build.sweep()
+    except OSError as exc:
+        logger.warning("Could not remove expired custom MCP servers: %s", type(exc).__name__)
+
+    def build_custom(requests: list[custom_build.CustomRequest]) -> list[custom_build.CustomOutcome]:
+        taken = [server.name for server in mcp_servers]
+        return build_servers(client, model.model, plan_id, requests, taken, project_root)
     outcome: dict = {"searched": False, "off": False, "unreachable": False, "partial": False}
     report: dict = {}
 
@@ -827,15 +868,29 @@ def decompose(
             mcp_servers=mcp_servers,
             find_servers=find_servers,
             report=report,
+            build_custom=build_custom,
+            custom_off=not settings.build_custom_servers,
         )
     except MetaPlannerLLMError as exc:
+        custom_build.remove_plan(plan_id)
         message = model_rejection_message(exc.__cause__, model) if exc.__cause__ else None
         if message is None:
             raise
         raise MetaPlannerLLMError(message) from exc
-    plan_id = save_plan(
-        redis_client, blueprint, project_root=project_root, registry_notes=_registry_notes(outcome, report)
-    )
+    except BaseException:
+        custom_build.remove_plan(plan_id)
+        raise
+    try:
+        save_plan(
+            redis_client,
+            blueprint,
+            project_root=project_root,
+            registry_notes=_registry_notes(outcome, report),
+            plan_id=plan_id,
+        )
+    except BaseException:
+        custom_build.remove_plan(plan_id)
+        raise
     return PlannedBlueprint(**blueprint.model_dump(), plan_id=plan_id)
 
 
@@ -977,6 +1032,128 @@ async def preflight_found_tools(
         lambda: save_found_tools(redis_client, payload.plan_id, server.name, listing.tools)
     )
     return FoundTools(status="listed", tools=listing.tools, tools_truncated=listing.truncated)
+
+
+class CustomSpecRequest(BaseModel):
+    plan_id: str
+    agent_id: str
+    node_id: str
+
+
+class CustomSpecView(BaseModel):
+    server: str
+    host: str
+    # The validated spec.json, as text.
+    spec: str
+
+
+@app.post("/api/preflight/custom-spec", response_model=CustomSpecView)
+def preflight_custom_spec(payload: CustomSpecRequest, redis_client: redis.Redis = Depends(get_redis)) -> CustomSpecView:
+    """Story 4.4: "View spec" -- a custom server's validated tool spec,
+    read only, from the stored plan (never from the client). It holds no
+    key: the key is asked for during the run."""
+    plan = load_plan(redis_client, payload.plan_id)
+    node = next(
+        (n for a in plan.agents if a.node_id == payload.agent_id for n in a.nodes if n.node_id == payload.node_id),
+        None,
+    )
+    server = node.mcp_server if node is not None else None
+    if server is None or server.origin != "custom" or server.custom is None:
+        raise PreflightValidationError(f"Agent {payload.agent_id!r} has no custom server {payload.node_id!r}")
+    return CustomSpecView(server=server.name, host=server.custom.host, spec=server.custom.as_json())
+
+
+# ---- Story 4.6: trying a custom server's tool before approving it ------------
+
+MAX_TRY_BODY_BYTES = 64 * 1024
+TRY_BODY_MESSAGE = "Send the plan, the custom server, its tool, the tool's arguments, and its key if it needs one."
+
+
+class CustomTryResult(BaseModel):
+    ok: bool
+    # The tool's result as plain text (scrubbed and capped by the template).
+    text: str
+
+
+_LOCAL_HOST = re.compile(r"^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$")
+
+
+def _try_request_problem(request: Request) -> JSONResponse | None:
+    """Story 4.6 review: only this app's page may make a try. 415 unless
+    the body is JSON (a cross-site form can't send it without a CORS
+    preflight); 403 for an Origin that isn't the app's, or a Host that
+    isn't this machine (DNS rebinding)."""
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type != "application/json":
+        return _try_error(415, "preflight.try_not_json", "Send the try as application/json.")
+    origin = request.headers.get("origin")
+    if origin is not None and origin not in CORS_ORIGINS:
+        return _try_error(403, "preflight.try_forbidden", "Only this app can try a tool.")
+    if not _LOCAL_HOST.fullmatch(request.headers.get("host", "").lower()):
+        return _try_error(403, "preflight.try_forbidden", "Only this app can try a tool.")
+    return None
+
+
+def _try_error(status_code: int, code: str, message: str) -> JSONResponse:
+    return JSONResponse(status_code=status_code, content=ErrorEnvelope(error_code=code, message=message).model_dump())
+
+
+async def _try_body(request: Request) -> dict | None:
+    """The body, read here (never through FastAPI's validation, whose 422
+    would echo the key). None when it isn't a small JSON object."""
+    declared = request.headers.get("content-length")
+    if declared is not None and (not declared.isdigit() or int(declared) > MAX_TRY_BODY_BYTES):
+        return None
+    raw = bytearray()
+    async for chunk in request.stream():
+        raw += chunk
+        if len(raw) > MAX_TRY_BODY_BYTES:
+            return None
+    try:
+        body = json.loads(bytes(raw) or b"null")
+    except ValueError:
+        return None
+    return body if isinstance(body, dict) else None
+
+
+@app.post("/api/preflight/custom-try", response_model=CustomTryResult)
+async def preflight_custom_try(request: Request, redis_client: redis.Redis = Depends(get_redis)) -> Response:
+    """Story 4.6: "Try a tool" on a custom server of a stored plan, before
+    it is approved (`{plan_id, server, tool, arguments, key?}`). The server
+    is started from the plan's stored spec (never anything the client
+    sends but the tool's arguments), that one tool is called, and the
+    server is stopped: 30 s at most, one call at a time per server, the
+    organisation's policy applies. The key is used for this call only:
+    never stored, logged or returned. 400 names the field that's wrong."""
+    refused = _try_request_problem(request)
+    if refused is not None:
+        return refused
+    body = await _try_body(request)
+    if body is None:
+        return _try_error(400, "preflight.invalid_try", TRY_BODY_MESSAGE)
+    plan_id, name, tool, arguments = body.get("plan_id"), body.get("server"), body.get("tool"), body.get("arguments", {})
+    key = body.get("key") or None
+    for field_name, value in (("plan_id", plan_id), ("server", name), ("tool", tool)):
+        if not isinstance(value, str) or not value or len(value) > 300:
+            return _try_error(400, "preflight.invalid_try", f"{field_name}: required")
+    if key is not None and not isinstance(key, str):
+        return _try_error(400, "preflight.invalid_try", "key: must be text")
+    plan = await anyio.to_thread.run_sync(lambda: load_plan(redis_client, plan_id))
+    project_root = await anyio.to_thread.run_sync(lambda: _plan_project(redis_client, plan_id))
+    server = custom_try.find_server(plan, name)
+    if server is None:
+        return _try_error(400, "preflight.not_custom", custom_try.NOT_CUSTOM)
+    try:
+        result = await custom_try.try_tool(
+            server, tool, arguments, key, blocks=current_policy().blocks, project_root=project_root
+        )
+    except custom_try.TryRefused as exc:
+        return _try_error(400, "preflight.invalid_try", str(exc))
+    except custom_try.TryBusy as exc:
+        return _try_error(409, "preflight.try_busy", str(exc))
+    except custom_build.InsideProject as exc:
+        return _try_error(400, "preflight.invalid_try", str(exc))
+    return JSONResponse(CustomTryResult(ok=result.ok, text=result.text).model_dump(), headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/runs", response_model=StartRunResponse)
@@ -1404,8 +1581,9 @@ def read_app_settings() -> AppSettings:
 @app.put("/api/app-settings", response_model=AppSettings)
 def write_app_settings(payload: AppSettings) -> AppSettings:
     """Story 4.3a: save the app's own settings to
-    `~/.claude-wrapper/settings.json`, atomically."""
-    return app_settings.save(payload)
+    `~/.claude-wrapper/settings.json`, atomically. Story 4.4: a setting
+    left out keeps its saved value."""
+    return app_settings.update(payload.model_dump(include=payload.model_fields_set))
 
 
 @app.post("/api/settings/apply")

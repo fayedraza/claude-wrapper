@@ -9,6 +9,9 @@ import { readErrorMessage } from "@/lib/settings-api";
 export interface AppSettings {
   /** Search the public MCP Registry when none of your servers fits. On by default. */
   registry_search: boolean;
+  /** Story 4.4: build a custom MCP server (FastMCP, from a tool spec) when a
+   * service has no official one. On by default. */
+  build_custom_servers: boolean;
 }
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";

@@ -16,7 +16,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from dynamic_tools import registry
-from gateway.main import app, get_anthropic_client, get_claude_dir, get_registry_search
+from dynamic_tools.custom import build as custom_build
+from gateway.main import app, get_anthropic_client, get_claude_dir, get_custom_builder, get_registry_search
 from projects import app_settings
 from tests.brain.meta_planner.test_decompose_found import FOUND_NAME, TwoPassClient, capability, mcp_node, plan
 from tests.dynamic_tools.test_mcp_registry import npm_entry, official_entry
@@ -32,11 +33,18 @@ def api(tmp_path: Path):
     (root / ".claude").mkdir(parents=True)
     choose_project(root)
     app.dependency_overrides[get_claude_dir] = lambda: root / ".claude"
+    # Story 4.4: no custom server is built here (`test_custom_planning.py`
+    # covers that): the stand-in builder makes no Claude call.
+    app.dependency_overrides[get_custom_builder] = lambda: unbuilt
     try:
         yield TestClient(app)
     finally:
-        for dep in (get_claude_dir, get_anthropic_client, get_registry_search):
+        for dep in (get_claude_dir, get_anthropic_client, get_registry_search, get_custom_builder):
             app.dependency_overrides.pop(dep, None)
+
+
+def unbuilt(client, model, plan_id, requests, taken=(), project_root=None) -> list[custom_build.CustomOutcome]:
+    return [custom_build.CustomOutcome(request, problem="not built in this test") for request in requests]
 
 
 def use_registry(handler) -> list[httpx.Request]:
@@ -68,13 +76,19 @@ def found_reply(request: httpx.Request) -> httpx.Response:
 
 
 def test_registry_search_is_on_by_default_and_persists(api: TestClient) -> None:
-    assert api.get("/api/app-settings").json() == {"registry_search": True}
+    assert api.get("/api/app-settings").json() == {"registry_search": True, "build_custom_servers": True}
 
-    assert api.put("/api/app-settings", json={"registry_search": False}).json() == {"registry_search": False}
+    off = {"registry_search": False, "build_custom_servers": True}
+    assert api.put("/api/app-settings", json={"registry_search": False}).json() == off
 
-    assert api.get("/api/app-settings").json() == {"registry_search": False}
+    assert api.get("/api/app-settings").json() == off
     path = Path.home() / ".claude-wrapper" / "settings.json"
-    assert json.loads(path.read_text()) == {"registry_search": False}
+    assert json.loads(path.read_text()) == off
+    # Story 4.4: a setting left out keeps its saved value.
+    assert api.put("/api/app-settings", json={"build_custom_servers": False}).json() == {
+        "registry_search": False,
+        "build_custom_servers": False,
+    }
     assert not list(path.parent.glob(".settings.json.*.tmp"))
 
 
@@ -83,7 +97,7 @@ def test_a_damaged_settings_file_is_moved_aside(api: TestClient) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("{nope", encoding="utf-8")
 
-    assert api.get("/api/app-settings").json() == {"registry_search": True}
+    assert api.get("/api/app-settings").json() == {"registry_search": True, "build_custom_servers": True}
     assert path.with_name("settings.json.bad").exists()
 
 
@@ -174,10 +188,8 @@ def test_a_named_service_with_no_official_server_is_a_custom_placeholder(api: Te
     assert checklist["agents"][0]["items"] == []
     (custom,) = checklist["custom_servers"]
     assert custom["label"] == "custom: Evernote" and custom["named"]
-    assert custom["note"] == (
-        "no official MCP server; a custom FastMCP server will be built for its API (coming in Story 4.4)"
-    )
-    assert custom["reason"] == "Evernote has no official MCP server, so a custom one will be built for its API."
+    assert custom["note"] == "Couldn't build a custom server for Evernote: not built in this test"
+    assert custom["reason"] == "Evernote has no official MCP server."
     assert checklist["registry_notes"] == []
 
 
@@ -308,7 +320,7 @@ def test_a_settings_save_failure_is_a_500_envelope(api: TestClient, monkeypatch)
     def fail(data):
         raise app_settings.AppSettingsError("The settings could not be saved: disk full.")
 
-    monkeypatch.setattr(app_settings, "save", fail)
+    monkeypatch.setattr(app_settings, "update", fail)
 
     response = api.put("/api/app-settings", json={"registry_search": False})
 
