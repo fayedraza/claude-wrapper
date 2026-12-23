@@ -213,7 +213,7 @@ test.describe('Pre-Flight: every server kind approved alike, and a custom one te
     expect(tries).toEqual([{ plan_id: 'plan-46', server: 'custom-evernote', tool: 'create_note', arguments: { title: 'Hi' }, key: KEY }]);
   });
 
-  test('[P1] a refused try shows which field, and an error result says so', async ({ page }) => {
+  test('[P1] a refused try shows which field, and an error result says so', { annotation: [{ type: 'skipNetworkMonitoring' }] }, async ({ page }) => {
     const tries: unknown[] = [];
     const dialog = await open(page, tries, (sent) =>
       (sent.arguments as Record<string, unknown>).note_id === 'bad'

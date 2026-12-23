@@ -25,9 +25,10 @@ import { cancelledOf, estimated, NONE_YET, REUSED } from "@/components/run/telem
 import { formatTokenCount } from "@/lib/format";
 import type { RunAgentView } from "@/lib/runs-api";
 import { mcpLine } from "@/lib/tool-activity";
+import { ServerNames } from "@/components/run/RunServers";
 import { CARD_HEIGHT, CARD_WIDTH, edgeId, layoutAgents, routePath, type Point } from "./layout";
 
-type AgentNode = Node<{ agent: RunAgentView }, "agent">;
+type AgentNode = Node<{ agent: RunAgentView; revoked: ReadonlySet<string> }, "agent">;
 type RouteEdge = Edge<{ points: Point[] }, "route">;
 
 /** Actual against expected tokens for a card, worded as in the list; the
@@ -58,11 +59,11 @@ function mcpLineId(agentId: string): string {
   return `card-mcp-${agentId}`;
 }
 
-function AgentCard({ data: { agent }, selected }: NodeProps<AgentNode>) {
+function AgentCard({ data: { agent, revoked }, selected }: NodeProps<AgentNode>) {
   const status: RowStatus = agent.status ?? "planned";
   const tokens = tokenSummary(agent);
   const cancelled = cancelledSummary(agent);
-  const mcp = mcpLine(agent);
+  const mcp = mcpLine(agent, revoked);
   const above = tokens || cancelled || mcp;
   return (
     <div
@@ -106,7 +107,9 @@ function AgentCard({ data: { agent }, selected }: NodeProps<AgentNode>) {
             className={`${tokens || cancelled ? "" : "mt-auto"} truncate text-label text-text2 dark:text-text2-dark`}
             title={mcp.text}
           >
-            {mcp.text}
+            {/* Story 4.2: a revoked server crossed out, and saying so. */}
+            MCP: <ServerNames servers={mcp.list} />
+            {mcp.calling}
           </span>
           {/* The card's description: its servers only, which don't change
               as calls start and end. */}
@@ -160,8 +163,12 @@ function useTouchScreen(): boolean {
 
 const LEGEND: RowStatus[] = ["planned", "executing", "completed", "failed", "cancelled", "waiting_input", "trouble"];
 
+const NO_REVOKED: ReadonlySet<string> = new Set();
+
 interface RunCanvasProps {
   agents: RunAgentView[];
+  /** Story 4.2: the servers revoked during the run. */
+  revoked?: ReadonlySet<string>;
   selectedId: string | null;
   onSelect: (agentId: string | null) => void;
 }
@@ -171,7 +178,7 @@ interface RunCanvasProps {
  * with arrows for `depends_on` only, i.e. which agent must finish before
  * which. Not a flight path: context never appears here as lines.
  */
-export default function RunCanvas({ agents, selectedId, onSelect }: RunCanvasProps) {
+export default function RunCanvas({ agents, revoked = NO_REVOKED, selectedId, onSelect }: RunCanvasProps) {
   // Positions depend only on how agents are linked, so a status change never
   // moves a card.
   const shape = JSON.stringify(agents.map((a) => [a.agent_id, a.depends_on]));
@@ -192,7 +199,7 @@ export default function RunCanvas({ agents, selectedId, onSelect }: RunCanvasPro
         id: agent.agent_id,
         type: "agent",
         position: layout.cards.get(agent.agent_id) ?? { x: 0, y: 0 },
-        data: { agent },
+        data: { agent, revoked },
         width: CARD_WIDTH,
         height: CARD_HEIGHT,
         selected: agent.agent_id === selectedId,
@@ -210,10 +217,10 @@ export default function RunCanvas({ agents, selectedId, onSelect }: RunCanvasPro
           "aria-roledescription": "agent",
           // Its MCP line, read as a description after React Flow's own
           // keyboard help: not announced as it changes.
-          ...(mcpLine(agent) ? { "aria-describedby": `${NODE_HELP_ID} ${mcpLineId(agent.agent_id)}` } : {}),
+          ...(mcpLine(agent, revoked) ? { "aria-describedby": `${NODE_HELP_ID} ${mcpLineId(agent.agent_id)}` } : {}),
         },
       })),
-    [agents, layout, selectedId]
+    [agents, layout, selectedId, revoked]
   );
 
   const edges = useMemo<RouteEdge[]>(

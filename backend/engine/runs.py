@@ -20,6 +20,8 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from brain.claude_model import ResolvedModel
 from brain.meta_planner.preflight import PreflightDecision, apply_decisions
 
+from dynamic_tools.runtime import approved_servers
+
 from .agent_call import AgentClientFactory
 from .dispatch import execute_run, settle_unfinished
 from .errors import StoreUnavailableError
@@ -108,6 +110,14 @@ def start_run(
         with redis_call():
             return redis_client.get(_plan_run_key(plan_id)) or run_id
 
+    # Story 4.2: registered before the run is visible, so a revoke of it
+    # always finds its lock and its agents.
+    control = RunControl(
+        (a.node_id for a in approved.agents),
+        project_root=_resolved(project_root),
+        servers={a.node_id: {(s.name, s.scope) for s in approved_servers(a)} for a in approved.agents},
+    )
+    register(run_id, control)
     try:
         winner = mirror.provision_run(
             run_id,
@@ -122,11 +132,13 @@ def start_run(
             project_root=str(_resolved(project_root)),
         )
         if winner != run_id:
+            unregister(run_id)
             # Someone else continued it first: theirs is the one to open.
             with redis_call():
                 redis_client.set(_plan_run_key(plan_id), winner, ex=CHECKPOINT_TTL_SECONDS)
             return winner
     except Exception as exc:
+        unregister(run_id)
         # Release the claim so the plan can be started again. If the run was
         # saved after all (only Redis's reply was lost), nothing is working
         # on it, so don't leave it looking active. All best effort.
@@ -141,8 +153,6 @@ def start_run(
             except Exception:  # noqa: BLE001
                 pass
         raise
-
-    control = RunControl(a.node_id for a in approved.agents)
 
     def execute() -> None:
         try:
@@ -160,7 +170,6 @@ def start_run(
         finally:
             unregister(run_id)
 
-    register(run_id, control)
     try:
         launch(execute)
     except Exception as exc:

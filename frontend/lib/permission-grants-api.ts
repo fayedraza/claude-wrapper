@@ -99,13 +99,53 @@ export async function updatePermissionGrant(
   return (await response.json()) as PermissionGrant;
 }
 
-/** FR-6: revoke one grant by id, regardless of which scope it's in. */
-export async function revokePermissionGrant(id: string): Promise<void> {
+/** Story 4.2: what revoking an MCP grant cut off in one running run. */
+export interface GrantCutOff {
+  run_id: string;
+  server: string;
+  message: string;
+  stopped: string[];
+  cancelled: string[];
+}
+
+export interface RevokeGrantResult {
+  /** Story 4.2: for an MCP grant, the running runs it was cut off in. */
+  cut_off?: GrantCutOff[];
+  /** Set when the grant was revoked but running runs couldn't be checked. */
+  cut_off_error?: string;
+}
+
+/** FR-6: revoke one grant by id, regardless of which scope it's in. Story
+ * 4.2: an MCP grant's server is also cut off in this project's running
+ * runs. */
+export async function revokePermissionGrant(id: string): Promise<RevokeGrantResult> {
   const response = await apiFetch(`${API_BASE_URL}/api/permission-grants/${encodeURIComponent(id)}`, {
     method: "DELETE",
+    // Story 4.2 review: only this app's page can send JSON cross-origin.
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
   });
 
   if (!response.ok) {
     throw new Error(await readErrorMessage(response, `Revoking this grant failed (${response.status}).`));
   }
+  return (await response.json()) as RevokeGrantResult;
+}
+
+/** Story 4.2: for each MCP grant, how many unfinished agents of this
+ * project's running runs revoking it would cut off (only those with any). */
+export interface GrantCutOffs {
+  /** Per grant id: the agents revoking it would stop. */
+  agents: Record<string, number>;
+  /** Per grant id: the unfinished agents that would run without it. */
+  without: Record<string, number>;
+}
+
+export async function listGrantCutOffs(signal?: AbortSignal): Promise<GrantCutOffs> {
+  const response = await apiFetch(`${API_BASE_URL}/api/permission-grants/cut-offs`, {}, { signal });
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response, `Checking running runs failed (${response.status}).`));
+  }
+  const body = (await response.json()) as Partial<GrantCutOffs>;
+  return { agents: body.agents ?? {}, without: body.without ?? {} };
 }

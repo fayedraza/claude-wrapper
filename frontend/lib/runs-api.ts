@@ -53,7 +53,14 @@ export interface ActiveToolCall {
 }
 
 /** Why a server wasn't available to an agent's current or last call. */
-export type UnavailableReason = "failed_to_start" | "not_configured" | "moved_scope" | "stopped" | "skipped";
+export type UnavailableReason =
+  | "failed_to_start"
+  | "not_configured"
+  | "moved_scope"
+  | "stopped"
+  | "skipped"
+  /** Story 4.2: you revoked it during the run. */
+  | "revoked";
 
 /** Story 4.3a: a server found online that an agent waits on credentials for.
  * Names and descriptions only, never values. */
@@ -185,7 +192,32 @@ export interface RunView {
   can_resume?: boolean;
   /** Why an unfinished run can't be resumed, when there is something to say. */
   resume_note?: string | null;
+  /** Story 4.2: the servers revoked during the run, oldest first. */
+  revocations?: ServerRevocation[];
   agents: RunAgentView[];
+}
+
+/** One server revoked during a run (Story 4.2), for its history. */
+export interface ServerRevocation {
+  server: string;
+  scope: string;
+  /** ISO 8601 UTC. */
+  at: string;
+  /** The agents it stopped (not their dependents). */
+  stopped: string[];
+  /** "run": the run view's Revoke; "grant": a Permission Manager grant. */
+  source: "run" | "grant";
+}
+
+/** What a revoke did (Story 4.2). `revoked` false: nothing changed, and
+ * `message` says why (revoked already, or the run has ended). */
+export interface RevokeResult {
+  run_id: string;
+  server: string;
+  revoked: boolean;
+  message: string;
+  stopped: string[];
+  cancelled: string[];
 }
 
 /** One line of the Runs list. */
@@ -330,8 +362,16 @@ export async function createResumePlan(
   return (await response.json()) as PlannedBlueprint;
 }
 
+/** Story 4.2 review: every state-changing request says JSON, which only
+ * this app's page can send without a CORS preflight. */
+const JSON_HEADERS = { "Content-Type": "application/json" };
+
 async function postStop(path: string): Promise<void> {
-  const response = await apiFetch(`${API_BASE_URL}/api/runs/${path}`, { method: "POST" });
+  const response = await apiFetch(`${API_BASE_URL}/api/runs/${path}`, {
+    method: "POST",
+    headers: JSON_HEADERS,
+    body: "{}",
+  });
   if (!response.ok) throw new Error(await readErrorMessage(response, `Stopping failed (${response.status}).`));
 }
 
@@ -342,7 +382,12 @@ export function stopAgent(runId: string, agentId: string): Promise<void> {
 }
 
 async function postDecision(path: string, init: RequestInit, fallback: string): Promise<void> {
-  const response = await apiFetch(`${API_BASE_URL}/api/runs/${path}`, { method: "POST", ...init });
+  const response = await apiFetch(`${API_BASE_URL}/api/runs/${path}`, {
+    method: "POST",
+    headers: JSON_HEADERS,
+    body: "{}",
+    ...init,
+  });
   if (!response.ok) throw new Error(await readErrorMessage(response, `${fallback} (${response.status}).`));
 }
 
@@ -406,6 +451,17 @@ export async function giveSetup(
  * longer in trouble, e.g. because a push got there first. */
 export function cancelAgent(runId: string, agentId: string): Promise<void> {
   return postDecision(agentPath(runId, agentId, "cancel"), {}, "Cancelling failed");
+}
+
+/** Story 4.2: cut `server` off in this run now: every agent using it is
+ * stopped as Stop stops it, and nothing in the run starts it again. */
+export async function revokeServer(runId: string, server: string, scope: string): Promise<RevokeResult> {
+  const response = await apiFetch(
+    `${API_BASE_URL}/api/runs/${encodeURIComponent(runId)}/servers/${encodeURIComponent(server)}/revoke`,
+    { method: "POST", headers: JSON_HEADERS, body: JSON.stringify({ scope }) }
+  );
+  if (!response.ok) throw new Error(await readErrorMessage(response, `Revoking failed (${response.status}).`));
+  return (await response.json()) as RevokeResult;
 }
 
 /** Stop every agent that hasn't finished. */

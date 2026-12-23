@@ -2,11 +2,18 @@
 
 import Link from "next/link";
 import dynamic from "next/dynamic";
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 
 import AgentContextGraph from "@/components/task-list/AgentContextGraph";
 import type { PlannedBlueprint } from "@/lib/meta-planner-api";
-import { activeCalls, callingText, serversText as serversLine, toolCounts } from "@/lib/tool-activity";
+import {
+  activeCalls,
+  callingText,
+  revokedKeys,
+  serversInUse,
+  serversText as serversLine,
+  toolCounts,
+} from "@/lib/tool-activity";
 import {
   isRunFinished,
   runHref,
@@ -21,6 +28,7 @@ import AgentGraphPanel from "./AgentGraphPanel";
 import { KeepOfferLine, useKeepOffers } from "./KeepOffers";
 import KeepServerDialog from "./KeepServerDialog";
 import ResumePanel from "./ResumePanel";
+import RunServers, { ServerNames } from "./RunServers";
 import SavePanel from "./SavePanel";
 import TaskTypeLabel from "./TaskTypeLabel";
 import { agentTelemetry, isRunTiming, isTiming, runEndOf, runTelemetry, useNow } from "./telemetry";
@@ -158,7 +166,11 @@ interface RunAgentRowProps {
   onOpenDrawer?: (button: HTMLButtonElement) => void;
   /** The backend's clock minus this browser's, in ms (`useRun`). */
   clockOffset?: number;
+  /** Story 4.2: the servers revoked during the run. */
+  revoked?: ReadonlySet<string>;
 }
+
+const NO_REVOKED: ReadonlySet<string> = new Set();
 
 // `key-task-list.html`: a live card that needs a decision gets a soft ring,
 // trouble orange or, for a question, amber.
@@ -207,19 +219,28 @@ function AgentToolActivity({ agent }: { agent: RunAgentView }) {
 /** Story 4.1c: the tool call it is making now (live), how many it has made
  * and its server problems, as text on the row. Not a live region: nothing
  * here is announced as it changes. */
-function AgentToolLine({ agent, clockOffset }: { agent: RunAgentView; clockOffset: number }) {
+function AgentToolLine({
+  agent,
+  clockOffset,
+  revoked,
+}: {
+  agent: RunAgentView;
+  clockOffset: number;
+  revoked: ReadonlySet<string>;
+}) {
   const calls = activeCalls(agent);
   const now = useNow(calls.length > 0) + clockOffset;
   const parts = [callingText(calls, now), ...toolCounts(agent)].filter((part): part is string => part !== null);
-  // Story 4.5: each server it uses, labelled existing or custom.
-  const serversText = serversLine(agent);
+  // Story 4.5: each server it uses, labelled existing or custom. Story
+  // 4.2: a revoked one crossed out, and saying so.
+  const serversText = serversLine(agent, revoked);
   if (parts.length === 0 && !serversText) return null;
   const text = parts.join(" · ");
   return (
     <>
       {serversText && (
         <p data-testid="agent-servers" title={serversText} className="mt-space-1 truncate text-label text-text2 dark:text-text2-dark">
-          {serversText}
+          MCP: <ServerNames servers={serversInUse(agent, revoked)} />
         </p>
       )}
       {parts.length > 0 && (
@@ -238,6 +259,7 @@ function RunAgentRow({
   onViewGraph,
   onOpenDrawer,
   clockOffset = 0,
+  revoked = NO_REVOKED,
 }: RunAgentRowProps) {
   const [resultOpen, setResultOpen] = useState(false);
   // Always open on the canvas, which is where its details are shown.
@@ -377,7 +399,7 @@ function RunAgentRow({
         >
           {summary}
         </p>
-        <AgentToolLine agent={agent} clockOffset={clockOffset} />
+        <AgentToolLine agent={agent} clockOffset={clockOffset} revoked={revoked} />
         {stop.error && !finished && (
           <p role="alert" className="mt-space-1 text-small text-status-failed dark:text-status-failed-dark">
             Not stopped. {stop.error}
@@ -598,6 +620,10 @@ export default function RunStatusList({
     target?.focus({ preventScroll: true });
   }, [keeping]);
   const stop = useStop(() => stopRun(runId));
+  // Story 4.2: the same set until a revoke changes it, so the canvas
+  // doesn't redraw its cards on every update.
+  const revokedKey = run ? [...revokedKeys(run)].join("\n") : "";
+  const revoked = useMemo(() => (revokedKey ? new Set(revokedKey.split("\n")) : NO_REVOKED), [revokedKey]);
   const now = useNow(run !== null && isRunTiming(run));
   const totals = run ? runTelemetry(run, now) : null;
   const runEnd = run ? runEndOf(run) : null;
@@ -717,6 +743,7 @@ export default function RunStatusList({
           Run not stopped. {stop.error}
         </p>
       )}
+      {run && <RunServers run={run} />}
       {run?.error && (
         <p className="mt-space-2 text-small font-semibold text-status-failed dark:text-status-failed-dark">
           {run.error}
@@ -800,6 +827,7 @@ export default function RunStatusList({
                   agent={agent}
                   runEnd={runEnd}
                   clockOffset={clockOffset}
+                  revoked={revoked}
                   onViewGraph={(button) => {
                     graphOpenerRef.current = button;
                     setGraphAgentId(agent.agent_id);
@@ -825,7 +853,7 @@ export default function RunStatusList({
               <span aria-hidden="true">← </span>Back to list
             </button>
           </div>
-          <RunCanvas agents={run.agents} selectedId={selectedId} onSelect={setSelectedId} />
+          <RunCanvas agents={run.agents} revoked={revoked} selectedId={selectedId} onSelect={setSelectedId} />
           <div className="mx-auto mt-space-3 w-full max-w-2xl" aria-live="polite">
             {!selected && (
               <p className="text-small text-text2 dark:text-text2-dark">
@@ -841,6 +869,7 @@ export default function RunStatusList({
                 agent={selected}
                 runEnd={runEnd}
                 clockOffset={clockOffset}
+                revoked={revoked}
                 onOpenDrawer={(button) => openDrawer(selected.agent_id, button)}
               />
             </ul>

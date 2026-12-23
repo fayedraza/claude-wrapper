@@ -20,6 +20,8 @@ reads only these (never checkpoint blobs):
   call couldn't use, and `active_tool_calls` the calls running now, read
   only while it executes and never kept or saved. Absent until the agent is
   first touched ("planned").
+  `run:<run_id>` also keeps `revocations` (JSON, Story 4.2): each server
+  revoked during the run, when, and the agents it stopped.
   `pauses` (JSON) holds each wait on the developer as `[start, end]`: a
   write that enters a pause status opens one, and a write that leaves it or
   finishes the agent closes it, in the same transaction.
@@ -51,6 +53,7 @@ from .models import (
     RunAgentView,
     RunSummary,
     RunView,
+    ServerRevocation,
     ToolCallRecord,
     UnavailableServer,
 )
@@ -142,6 +145,19 @@ _TOOL_CALLS = TypeAdapter(list[ToolCallRecord])
 _PROBLEMS = TypeAdapter(list[str])
 _UNAVAILABLE = TypeAdapter(list[UnavailableServer])
 _ACTIVE = TypeAdapter(list[ActiveToolCall])
+_REVOCATIONS = TypeAdapter(list[ServerRevocation])
+
+
+def _revocations(raw: str | None, run_id: str) -> list[ServerRevocation]:
+    """The run's revoke history (Story 4.2); unreadable data is shown as
+    none (and logged), so the rest of the run still loads."""
+    if not raw:
+        return []
+    try:
+        return _REVOCATIONS.validate_python(json.loads(raw))
+    except (ValueError, ValidationError) as exc:
+        logger.warning("unreadable revocations for %s, shown as none: %s", run_id, exc)
+        return []
 
 
 def _json_list(node: dict[str, str], name: str, adapter: TypeAdapter, run_id: str, agent_id: str) -> list:
@@ -381,6 +397,9 @@ class Mirror:
                                     **fields,
                                     "agents": json.dumps(agents),
                                     "plan": plan.model_dump_json() if plan else None,
+                                    "revocations": _REVOCATIONS.dump_json(run.revocations).decode()
+                                    if run.revocations
+                                    else None,
                                 }
                             ),
                         )
@@ -457,6 +476,26 @@ class Mirror:
 
     def write_run(self, run_id: str, **fields: Any) -> None:
         self._write(run_id, run_key(run_id), fields)
+
+    def add_revocation(self, run_id: str, revocation: ServerRevocation) -> None:
+        """Add one line to the run's revoke history (Story 4.2), in one
+        compare-and-set so two revokes never lose one another's line."""
+        key = run_key(run_id)
+        with redis_call():
+            with self._client.pipeline() as pipe:
+                while True:
+                    try:
+                        pipe.watch(key)
+                        history = _revocations(pipe.hget(key, "revocations"), run_id)
+                        history.append(revocation)
+                        pipe.multi()
+                        pipe.hset(key, mapping={"revocations": _REVOCATIONS.dump_json(history).decode()})
+                        pipe.persist(key)
+                        pipe.execute()
+                        break
+                    except redis.exceptions.WatchError:
+                        continue
+        self._announce(run_id)
 
     def write_node(self, run_id: str, agent_id: str, **fields: Any) -> None:
         self._write(run_id, node_key(run_id, agent_id), fields)
@@ -637,6 +676,7 @@ class Mirror:
                 can_resume=unfinished and has_plan and not continued,
                 resume_note=PLAN_GONE_MESSAGE if unfinished and not has_plan and not continued else None,
                 server_time=utc_now(),
+                revocations=_revocations(run.get("revocations"), run_id),
                 agents=views,
             )
         except (ValueError, KeyError, TypeError, ValidationError) as exc:

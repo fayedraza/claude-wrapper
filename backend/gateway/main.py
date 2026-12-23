@@ -38,6 +38,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 import anthropic
 import anyio.to_thread
@@ -120,6 +121,7 @@ from engine.models import (
     PlannedBlueprint,
     ResumePreview,
     ResumeRequest,
+    RevokeResult,
     RunList,
     RunView,
     SavePreview,
@@ -149,6 +151,7 @@ from engine.runs import (
     list_runs,
     start_run,
 )
+from engine.revoke import grant_cut_offs, grant_server, revoke_for_grant, revoke_server
 from engine.saved_runs import import_if_missing, preview_save, save_run
 from engine.stop import (
     MAX_SETUP_BODY_BYTES,
@@ -1094,6 +1097,36 @@ def _try_request_problem(request: Request) -> JSONResponse | None:
     return None
 
 
+class RequestRefusedError(Exception):
+    """A state-changing request that didn't come from this app's page."""
+
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def from_this_app(request: Request) -> None:
+    """Story 4.2 review: the custom-try protections (Story 4.6) for every
+    state-changing run and permission endpoint, as one dependency. 415
+    unless the request says JSON (a cross-site form can't, without a CORS
+    preflight); 403 for an Origin that isn't the app's, or a Host that
+    isn't this machine (DNS rebinding)."""
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type != "application/json":
+        raise RequestRefusedError(415, "Send the request as application/json.")
+    origin = request.headers.get("origin")
+    if origin is not None and origin not in CORS_ORIGINS:
+        raise RequestRefusedError(403, "Only this app can do that.")
+    if not _LOCAL_HOST.fullmatch(request.headers.get("host", "").lower()):
+        raise RequestRefusedError(403, "Only this app can do that.")
+
+
+@app.exception_handler(RequestRefusedError)
+async def handle_request_refused(request: Request, exc: RequestRefusedError) -> JSONResponse:
+    code = "request.not_json" if exc.status_code == 415 else "request.forbidden"
+    return JSONResponse(status_code=exc.status_code, content=ErrorEnvelope(error_code=code, message=str(exc)).model_dump())
+
+
 def _try_error(status_code: int, code: str, message: str) -> JSONResponse:
     return JSONResponse(status_code=status_code, content=ErrorEnvelope(error_code=code, message=message).model_dump())
 
@@ -1282,7 +1315,7 @@ def run_events(run_id: str = Depends(open_run), redis_client: redis.Redis = Depe
     )
 
 
-@app.post("/api/runs/{run_id}/agents/{agent_id}/stop", response_model=RunView)
+@app.post("/api/runs/{run_id}/agents/{agent_id}/stop", response_model=RunView, dependencies=[Depends(from_this_app)])
 def stop_run_agent(run_id: str, agent_id: str, redis_client: redis.Redis = Depends(get_redis)) -> RunView:
     """Story 3.6: stop one agent now and cancel everything that depends on
     it. Does nothing to an agent that already finished."""
@@ -1294,7 +1327,7 @@ class PushRequest(BaseModel):
     guidance: str = Field(default="", max_length=10_000)
 
 
-@app.post("/api/runs/{run_id}/agents/{agent_id}/push", response_model=RunView)
+@app.post("/api/runs/{run_id}/agents/{agent_id}/push", response_model=RunView, dependencies=[Depends(from_this_app)])
 def push_run_agent(
     run_id: str, agent_id: str, payload: PushRequest, redis_client: redis.Redis = Depends(get_redis)
 ) -> RunView:
@@ -1314,7 +1347,7 @@ class AnswerRequest(BaseModel):
         return value
 
 
-@app.post("/api/runs/{run_id}/agents/{agent_id}/answer", response_model=RunView)
+@app.post("/api/runs/{run_id}/agents/{agent_id}/answer", response_model=RunView, dependencies=[Depends(from_this_app)])
 def answer_run_agent(
     run_id: str, agent_id: str, payload: AnswerRequest, redis_client: redis.Redis = Depends(get_redis)
 ) -> RunView:
@@ -1345,7 +1378,7 @@ def _setup_payload(body: object) -> tuple[str, str, dict[str, str] | None]:
     return server, scope, dict(values)
 
 
-@app.post("/api/runs/{run_id}/agents/{agent_id}/setup", response_model=RunView)
+@app.post("/api/runs/{run_id}/agents/{agent_id}/setup", response_model=RunView, dependencies=[Depends(from_this_app)])
 async def setup_run_agent(
     run_id: str, agent_id: str, request: Request, redis_client: redis.Redis = Depends(get_redis)
 ) -> RunView:
@@ -1494,7 +1527,7 @@ def read_keep_offers(
     return mcp_keep.offers(redis_client, run, project_root)
 
 
-@app.post("/api/runs/{run_id}/keep-offers/{server:path}/preview", response_model=mcp_keep.KeepPreview)
+@app.post("/api/runs/{run_id}/keep-offers/{server:path}/preview", response_model=mcp_keep.KeepPreview, dependencies=[Depends(from_this_app)])
 async def preview_keep(
     server: str, request: Request, run_id: str = Depends(open_run), redis_client: redis.Redis = Depends(get_redis)
 ) -> mcp_keep.KeepPreview:
@@ -1509,7 +1542,7 @@ async def preview_keep(
     return await anyio.to_thread.run_sync(work)
 
 
-@app.post("/api/runs/{run_id}/keep-offers/{server:path}/keep", response_model=mcp_keep.KeepOffer)
+@app.post("/api/runs/{run_id}/keep-offers/{server:path}/keep", response_model=mcp_keep.KeepOffer, dependencies=[Depends(from_this_app)])
 async def keep_server(
     server: str, request: Request, run_id: str = Depends(open_run), redis_client: redis.Redis = Depends(get_redis)
 ) -> mcp_keep.KeepOffer:
@@ -1528,7 +1561,7 @@ async def keep_server(
     return await anyio.to_thread.run_sync(work)
 
 
-@app.post("/api/runs/{run_id}/keep-offers/{server:path}/dismiss", response_model=mcp_keep.KeepOffers)
+@app.post("/api/runs/{run_id}/keep-offers/{server:path}/dismiss", response_model=mcp_keep.KeepOffers, dependencies=[Depends(from_this_app)])
 def dismiss_keep(
     server: str,
     scope: str = Query(default="run", max_length=20),
@@ -1541,7 +1574,7 @@ def dismiss_keep(
     return mcp_keep.dismiss(redis_client, run, project_root, server, scope)
 
 
-@app.post("/api/runs/{run_id}/agents/{agent_id}/stop-waiting", response_model=RunView)
+@app.post("/api/runs/{run_id}/agents/{agent_id}/stop-waiting", response_model=RunView, dependencies=[Depends(from_this_app)])
 def stop_waiting_run_agent(run_id: str, agent_id: str, redis_client: redis.Redis = Depends(get_redis)) -> RunView:
     """Story 3.8: Stop on an agent's question, as Stop does, cancelling what
     depends on it. 409 if it isn't waiting on an answer any more (an answer
@@ -1549,17 +1582,36 @@ def stop_waiting_run_agent(run_id: str, agent_id: str, redis_client: redis.Redis
     return stop_agent(redis_client, run_id, agent_id, only_if_waiting=True)
 
 
-@app.post("/api/runs/{run_id}/agents/{agent_id}/cancel", response_model=RunView)
+@app.post("/api/runs/{run_id}/agents/{agent_id}/cancel", response_model=RunView, dependencies=[Depends(from_this_app)])
 def cancel_run_agent(run_id: str, agent_id: str, redis_client: redis.Redis = Depends(get_redis)) -> RunView:
     """Story 3.7: cancel an agent in trouble, as Stop does, cancelling what
     depends on it. 409 if it isn't in trouble (a push got there first)."""
     return stop_agent(redis_client, run_id, agent_id, only_in_trouble=True)
 
 
-@app.post("/api/runs/{run_id}/stop", response_model=RunView)
+@app.post("/api/runs/{run_id}/stop", response_model=RunView, dependencies=[Depends(from_this_app)])
 def stop_whole_run(run_id: str, redis_client: redis.Redis = Depends(get_redis)) -> RunView:
     """Story 3.6: stop every agent that hasn't finished."""
     return stop_run(redis_client, run_id)
+
+
+class RevokeServerRequest(BaseModel):
+    # None: every scope the server was approved in for this run.
+    scope: str | None = Field(default=None, max_length=50)
+
+
+@app.post("/api/runs/{run_id}/servers/{server:path}/revoke", response_model=RevokeResult, dependencies=[Depends(from_this_app)])
+def revoke_run_server(
+    run_id: str,
+    server: str,
+    payload: RevokeServerRequest | None = None,
+    redis_client: redis.Redis = Depends(get_redis),
+) -> RevokeResult:
+    """Story 4.2: cut `server` off in this run now. Every agent using it is
+    stopped through Stop's path, its processes stop, and nothing in the
+    run starts it again. Revoking twice, or after the run ended, changes
+    nothing (`revoked` false, with a message)."""
+    return revoke_server(redis_client, run_id, server, payload.scope if payload else None)
 
 
 @app.get("/api/settings/current", response_model=CurrentConfiguration)
@@ -1612,7 +1664,7 @@ def get_permission_grants(claude_dir: Path = Depends(get_claude_dir)) -> Permiss
     return list_grants(claude_dir)
 
 
-@app.post("/api/permission-grants", response_model=PermissionGrant)
+@app.post("/api/permission-grants", response_model=PermissionGrant, dependencies=[Depends(from_this_app)])
 def create_permission_grant(
     payload: AddPermissionGrantRequest,
     claude_dir: Path = Depends(get_claude_dir),
@@ -1626,27 +1678,106 @@ def create_permission_grant(
     return add_grant(claude_dir, payload.kind, payload.target, payload.scope)
 
 
-@app.patch("/api/permission-grants/{grant_id}", response_model=PermissionGrant)
+def _granted_server(grant: PermissionGrant | None) -> str | None:
+    """The server an MCP grant names, or None."""
+    return grant_server(grant.target) if grant is not None and grant.kind == "mcp" else None
+
+
+def _still_granted(claude_dir: Path, server: str) -> bool:
+    """Story 4.2: whether any grant, in either file and in any form
+    (`x`, `mcp__x`, `mcp__x__*`, `mcp__x__tool`), still names the server."""
+    return any(_granted_server(g) == server for g in list_grants(claude_dir).grants)
+
+
+def _cut_off_ungranted(redis_client: redis.Redis, claude_dir: Path, server: str | None) -> dict[str, Any]:
+    """Story 4.2: once no grant names `server`, cut it off in this
+    project's running runs. Never raises: each run's failure is reported
+    in `cut_off_error`, after the rule change is already saved."""
+    if server is None:
+        return {}
+    if _still_granted(claude_dir, server):
+        return {"cut_off": [], "still_granted": True}
+    results, errors = revoke_for_grant(redis_client, claude_dir.parent, server)
+    body: dict[str, Any] = {"cut_off": [r.model_dump(mode="json") for r in results]}
+    if errors:
+        body["cut_off_error"] = "; ".join(errors)
+    return body
+
+
+@app.patch("/api/permission-grants/{grant_id}", dependencies=[Depends(from_this_app)])
 def update_permission_grant(
     grant_id: str,
     payload: UpdatePermissionGrantRequest,
     claude_dir: Path = Depends(get_claude_dir),
-) -> PermissionGrant:
+    redis_client: redis.Redis = Depends(get_redis),
+) -> dict[str, Any]:
     """Edit an existing grant's kind/target, and/or move it between `local`
     and `team` scope -- regardless of which file it currently lives in.
-    Only the provided fields change."""
-    return update_grant(claude_dir, grant_id, kind=payload.kind, target=payload.target, scope=payload.scope)
+    Only the provided fields change. Story 4.2: if the change leaves the
+    old server with no grant, it is cut off in running runs as a revoke
+    would (`cut_off`, alongside the grant's own fields)."""
+    before = next((g for g in list_grants(claude_dir).grants if g.id == grant_id), None)
+    updated = update_grant(claude_dir, grant_id, kind=payload.kind, target=payload.target, scope=payload.scope)
+    body: dict[str, Any] = updated.model_dump(mode="json")
+    old = _granted_server(before)
+    if old is not None and old != _granted_server(updated):
+        body.update(_cut_off_ungranted(redis_client, claude_dir, old))
+    return body
 
 
-@app.delete("/api/permission-grants/{grant_id}")
+@app.get("/api/permission-grants/cut-offs")
+def permission_grant_cut_offs(
+    claude_dir: Path = Depends(get_claude_dir),
+    redis_client: redis.Redis = Depends(get_redis),
+) -> dict[str, dict[str, int]]:
+    """Story 4.2: for each MCP grant whose revoke would cut its server off
+    (no other grant names it), how many agents of this project's running
+    runs it would stop (`agents`), and how many more would run without it
+    (`without`). Only grants with any. Changes nothing."""
+    grants = list_grants(claude_dir).grants
+    named: dict[str, int] = {}
+    for grant in grants:
+        server = _granted_server(grant)
+        if server is not None:
+            named[server] = named.get(server, 0) + 1
+    stopped: dict[str, int] = {}
+    without: dict[str, int] = {}
+    for grant in grants:
+        server = _granted_server(grant)
+        if server is None or named[server] > 1:
+            continue
+        found = grant_cut_offs(redis_client, claude_dir.parent, grant.target)
+        stop = sum(len(s) for s, _ in found.values())
+        rest = sum(len(w) for _, w in found.values())
+        if stop:
+            stopped[grant.id] = stop
+        if rest:
+            without[grant.id] = rest
+    return {"agents": stopped, "without": without}
+
+
+@app.delete("/api/permission-grants/{grant_id}", dependencies=[Depends(from_this_app)])
 def delete_permission_grant(
     grant_id: str,
     claude_dir: Path = Depends(get_claude_dir),
-) -> dict[str, str]:
+    redis_client: redis.Redis = Depends(get_redis),
+) -> dict[str, Any]:
     """FR-6: revoke one grant by id, regardless of which file (`local` or
-    `team`) it currently lives in."""
+    `team`) it currently lives in. Story 4.2: the rule is removed from
+    its file first; then, for an MCP grant whose server no other grant
+    names, the server is cut off in every running run of this project
+    that uses it (`cut_off`). A run that can't be cut off (Redis down) is
+    reported in `cut_off_error`; the server is still revoked in it and its
+    agents signalled. Never a 500 once the rule is removed."""
+    server = _granted_server(next((g for g in list_grants(claude_dir).grants if g.id == grant_id), None))
     revoke_grant(claude_dir, grant_id)
-    return {"status": "revoked", "id": grant_id}
+    body: dict[str, Any] = {"status": "revoked", "id": grant_id}
+    try:
+        body.update(_cut_off_ungranted(redis_client, claude_dir, server))
+    except Exception as exc:  # noqa: BLE001 -- the rule is removed already
+        logger.exception("cutting off the revoked grant's server failed")
+        body["cut_off_error"] = str(exc) or type(exc).__name__
+    return body
 
 
 # --- Story 1.5a: choosing the project -------------------------------------

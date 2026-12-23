@@ -167,6 +167,27 @@ def reject(run_id: str, key: ServerKey, used: Mapping[str, str] | None) -> int:
         return entry.rejections[key]
 
 
+def revoke(run_id: str, key: ServerKey) -> None:
+    """Story 4.2: the server was revoked during the run. What was given
+    for it goes now, held or not, and it is no longer counted as started
+    (so it is never offered to keep). The values stay registered with
+    scrubbing only, until the run's agents have stopped, so a late log
+    line still hides them."""
+    with _lock:
+        entry = _runs.get(run_id)
+        if entry is not None:
+            entry.values.pop(key, None)
+            entry.unheld.discard(key)
+            entry.rejections.pop(key, None)
+            if entry.final and entry.held_until is not None and not entry.values:
+                _drop(run_id)
+            elif entry.final:
+                _rescrub(run_id, entry)
+        started_keys = _started.get(run_id)
+        if started_keys is not None:
+            started_keys[1].discard(key)
+
+
 def _drop(run_id: str) -> None:
     """Forget a run's values (`_lock` held)."""
     entry = _runs.pop(run_id, None)

@@ -167,7 +167,8 @@ class ActiveToolCall(BaseModel):
 
 # Why a server wasn't available to an agent's current or last call.
 # Story 4.3a: `skipped`, a found server the developer chose to go on without.
-UnavailableReason = Literal["failed_to_start", "not_configured", "moved_scope", "stopped", "skipped"]
+# Story 4.2: `revoked`, one you revoked during the run.
+UnavailableReason = Literal["failed_to_start", "not_configured", "moved_scope", "stopped", "skipped", "revoked"]
 
 
 class UnavailableServer(BaseModel):
@@ -285,6 +286,42 @@ class RunAgentView(BaseModel):
     estimated_duration_seconds: float | None = None
 
 
+# Story 4.2: where a revoke came from: the run view's Revoke, or revoking a
+# Permission Manager grant.
+RevokeSource = Literal["run", "grant"]
+
+
+class ServerRevocation(BaseModel):
+    """One server revoked during the run (Story 4.2), for its history:
+    "<server> revoked at <at>; stopped: <stopped>"."""
+
+    server: str
+    scope: str
+    at: str
+    # The agents it stopped (not their dependents).
+    stopped: list[str] = []
+    source: RevokeSource = "run"
+
+
+class RevokeResult(BaseModel):
+    """What a revoke did (Story 4.2). `revoked` False: nothing changed
+    (revoked already, the run has ended, or no such server), and `message`
+    says why."""
+
+    run_id: str
+    server: str
+    revoked: bool
+    message: str
+    # The agents stopped because they were using it.
+    stopped: list[str] = []
+    # Their dependents, cancelled as Stop cancels them.
+    cancelled: list[str] = []
+    # The run's history couldn't be saved (Redis); it is saved with the
+    # next revoke of the run.
+    history_error: str | None = None
+    run: RunView | None = None
+
+
 class RunView(BaseModel):
     run_id: str
     plan_id: str
@@ -312,8 +349,13 @@ class RunView(BaseModel):
     # 4.1c), so the page can time running calls by the backend's clock.
     # Not part of what changed: compare views with `same_as`.
     server_time: str | None = None
+    # Story 4.2: the servers revoked during the run, oldest first.
+    revocations: list[ServerRevocation] = []
     agents: list[RunAgentView]
 
     def same_as(self, other: RunView) -> bool:
         """Equal apart from when each was read."""
         return self.model_copy(update={"server_time": None}) == other.model_copy(update={"server_time": None})
+
+
+RevokeResult.model_rebuild()
