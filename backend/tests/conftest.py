@@ -296,6 +296,10 @@ def _no_real_mcp_registry(monkeypatch) -> None:
     monkeypatch.setattr(runtime, "open_session", local_only)
     monkeypatch.delenv(registry.TEST_COMMAND_ENV, raising=False)
     monkeypatch.delenv(registry.TEST_LOCAL_URLS_ENV, raising=False)
+    # Story 4.3f: the redirect URI is always the default port in tests.
+    from dynamic_tools import oauth
+
+    monkeypatch.delenv(oauth.PORT_ENV, raising=False)
     registry.clear_listings()
     # Story 4.3b: never the real Claude Code CLI; tests that use one give
     # a fake on a temporary PATH.
@@ -309,6 +313,8 @@ def _no_real_mcp_registry(monkeypatch) -> None:
     credentials.clear_all()
     with credentials._lock:
         credentials._started.clear()
+    # Story 4.3f: every sign-in, its tokens and its flows.
+    oauth.clear_all()
 
 
 @pytest.fixture(autouse=True)

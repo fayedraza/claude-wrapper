@@ -48,7 +48,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from brain.settings_router.grants import list_grants
-from dynamic_tools import registry
+from dynamic_tools import registry, trust
 from dynamic_tools.config import current_policy
 from dynamic_tools.discovery import known_servers
 from dynamic_tools.models import (
@@ -59,7 +59,7 @@ from dynamic_tools.models import (
     ServerTool,
     SetupNeed,
 )
-from dynamic_tools.official_list import access_need, blocked_note, official_label
+from dynamic_tools.official_list import access_need, official_label, sign_in_warning
 from dynamic_tools.registry import host_of, runs_on, version_note
 
 from .estimate import estimate_plan
@@ -164,10 +164,14 @@ class PreflightItem(BaseModel):
     recommended: bool = False
     recommendation: str | None = None
     alternative_of: str | None = None
-    # Listing its tools asked for a sign-in (OAuth) this app can't do yet:
-    # it can't be ticked. `sign_in_note` says so.
+    # Listing its tools asked for a sign-in (OAuth), or (Story 4.3e) it is
+    # a server from the built-in list that signs you in. Story 4.3f: it can
+    # be ticked; you sign in (or give a client ID or token) when an agent
+    # first needs it, as `sign_in_warning` says. `sign_in_note` is the
+    # 4.3d note of a registry-only server that asked for a sign-in.
     needs_sign_in: bool = False
     sign_in_note: str | None = None
+    sign_in_warning: str | None = None
     # Story 4.3e, a server from the built-in list: what it needs from you,
     # from how it signs you in ("Needs a Slack sign-in"; none for a server
     # that needs no sign-in), and where to sign up (https, from the list).
@@ -375,10 +379,17 @@ def _official_fields(server: ServerSummary, node: Node, signed_out: bool) -> dic
     }
     if server.official:
         fields |= {"official": server.official, "official_line": official_label(server)}
-    # Story 4.3e: until Story 4.3f, a listed server that signs you in is
-    # shown but can't be ticked, and is never contacted before the run.
+    # Story 4.3f: a server that signs you in can be ticked; it is never
+    # contacted before the run, and you are asked when an agent needs it.
     if server.official and (signed_out or registry.signs_in_first(server)):
-        fields |= {"needs_sign_in": True, "sign_in_note": blocked_note(server)}
+        fields |= {
+            "needs_sign_in": True,
+            # The 4.3d note, for one that asked when it was listed.
+            "sign_in_note": trust.sign_in_note(server.official)
+            if signed_out and not registry.signs_in_first(server)
+            else None,
+            "sign_in_warning": sign_in_warning(server, signed_out),
+        }
     if not registry.offered(server):
         # A plan from before 4.3e may hold a community server.
         fields |= {"not_offered": True, "not_offered_note": registry.NOT_OFFERED}
@@ -484,7 +495,6 @@ def build_checklist(
                     and server.listed
                     and server.official
                     and not policy_blocked
-                    and not official.get("needs_sign_in")
                     and not official.get("not_offered")
                 )
                 server_fields = {
@@ -626,8 +636,10 @@ def apply_decisions(
     decision ticked tools offers only those names, if it lists them at
     start.
 
-    Story 4.3d: approving a found server in `needs_sign_in` (it asked for a
-    sign-in this app can't do yet when listed for this plan) is refused.
+    Story 4.3f: a found server in `needs_sign_in` (it asked for a sign-in
+    when listed for this plan) is approved as "oauth": you sign in when an
+    agent first needs it. One from the built-in list that signs you in
+    offers every tool it lists once you have.
 
     Raises `PreflightBlueprintError` on duplicate agent or node ids, and
     `PreflightValidationError` when a decision references an unknown agent
@@ -666,16 +678,19 @@ def apply_decisions(
         server = nodes_by_key[key].mcp_server
         if server is not None and not registry.offered(server):
             raise PreflightValidationError(f"{server.name}: {registry.NOT_OFFERED}, so it can't be approved")
-        if server is not None and server.origin == "registry" and (
-            server.name in (needs_sign_in or ()) or registry.signs_in_first(server)
-        ):
-            # Story 4.3d: it asked for a sign-in this app can't do yet.
-            raise PreflightValidationError(
-                f"{server.name} needs a sign-in this app can't do yet, so it can't be approved"
-            )
         if key in optional_keys:
             opted_in_by_agent.setdefault(decision.agent_id, set()).add(decision.node_id)
         if server is None or server.origin != "registry" or server.setup_needs:
+            continue
+        if registry.signs_in_first(server):
+            # Never listed before the run: every tool it lists then.
+            continue
+        if server.official and server.name in (needs_sign_in or ()):
+            # Story 4.3f: it asked for a sign-in when listed: you sign in
+            # during the run, and every tool it lists then is offered.
+            chosen_by_agent.setdefault(decision.agent_id, {})[decision.node_id] = server.model_copy(
+                update={"auth": "oauth", "tools": [], "tools_chosen": False}
+            )
             continue
         if server.name in listed:
             chosen = _ticked(server, listed[server.name], decision.tools)

@@ -3,8 +3,9 @@ import { test, expect, log } from '../support/merged-fixtures';
 
 // Story 4.3e: planning with official servers first. A service you named
 // uses its own server (from the app's built-in list), with a reason, what
-// it needs from you and where to sign up; until Story 4.3f one that signs
-// you in can't be ticked. With no service named, the service with an
+// it needs from you and where to sign up; Story 4.3f: one that signs you in
+// is ticked, with a warning of what you'll be asked for during the run, and
+// is never contacted before the run. With no service named, the service with an
 // official server is chosen and the others show as "no official server". A
 // capability with no official server is a "custom" placeholder row. Every
 // backend call is mocked with page.route(): no real Claude call, registry
@@ -59,7 +60,7 @@ function listedRow(node_id: string, target: string, title: string, domain: strin
     unnamed: false,
     required: true,
     saved_grant: false,
-    pre_approved: false,
+    pre_approved: true,
     found_server: true,
     source_label: 'existing: found online, not installed',
     scope: 'run',
@@ -89,14 +90,16 @@ const slackRow = listedRow('post', 'com.slack/mcp', 'Slack', 'slack.com', {
   capability: 'messaging',
   recommendation: "You asked for Slack; this is Slack's own MCP server.",
   access_need: "Needs a Slack app's client ID",
-  sign_in_note: "Needs a Slack app's client ID, which this app can't do yet",
+  sign_in_note: null,
+  sign_in_warning: "You'll be asked for a Slack app's client ID and to sign in when the agent needs it.",
 });
 
 const notionRow = listedRow('notes', 'com.notion/mcp', 'Notion', 'notion.com', {
   capability: 'notes',
   recommendation: 'Notion fits notes best and has an official MCP server: Pages and databases',
   access_need: 'Needs a Notion sign-in',
-  sign_in_note: "Needs a Notion sign-in, which this app can't do yet",
+  sign_in_note: null,
+  sign_in_warning: "You'll be asked to sign in to Notion when the agent needs it.",
   without_official: [
     { title: 'Evernote', checked: true },
     { title: 'Googledocs', checked: false },
@@ -149,18 +152,18 @@ test.describe('Pre-Flight: official servers first', () => {
     const dialog = await open(page, calls, approveBodies);
 
     const slack = dialog.getByRole('checkbox', { name: /com\.slack\/mcp/ });
-    await expect(slack).not.toBeChecked();
-    await expect(slack).toBeDisabled();
+    await expect(slack).toBeChecked();
+    await expect(slack).toBeEnabled();
     const details = dialog.getByTestId('found-server-details').first();
     await expect(details.getByTestId('found-server-official')).toHaveText("official · Slack's server at mcp.slack.com");
     await expect(details.getByTestId('found-server-recommendation')).toHaveText(
       "Recommended: You asked for Slack; this is Slack's own MCP server.",
     );
-    // The need is said once, in the sign-in note.
-    await expect(details.getByTestId('found-server-access-need')).toHaveCount(0);
+    await expect(details.getByTestId('found-server-access-need')).toHaveText("Needs a Slack app's client ID");
     await expect(details.getByTestId('found-server-sign-in')).toHaveText(
-      "Needs a Slack app's client ID, which this app can't do yet",
+      "⚠ You'll be asked for a Slack app's client ID and to sign in when the agent needs it.",
     );
+    await expect(details.getByTestId('found-server-sign-in-note')).toHaveCount(0);
     await expect(details).not.toContainText('version');
 
     await log.step('The sign-up link opens a new tab, without the opener');
@@ -170,15 +173,21 @@ test.describe('Pre-Flight: official servers first', () => {
     await expect(signup).toHaveAttribute('target', '_blank');
     await expect(signup).toHaveAttribute('rel', 'noopener noreferrer');
 
-    await log.step('Nothing is contacted before the run, and both rows are rejected on approve');
+    await log.step('Unticking and ticking it again contacts nothing before the run');
+    await slack.uncheck();
+    await slack.check();
+    await expect(slack).toBeChecked();
     expect(calls).toEqual([]);
+
+    await log.step('Both rows are approved');
     await dialog.getByRole('button', { name: 'Approve & Run' }).click();
     await expect.poll(() => approveBodies.length).toBe(1);
     const decisions = (approveBodies[0] as { decisions: Array<Record<string, unknown>> }).decisions;
     expect(decisions).toEqual([
-      { agent_id: 'main', node_id: 'post', approved: false },
-      { agent_id: 'main', node_id: 'notes', approved: false },
+      { agent_id: 'main', node_id: 'post', approved: true },
+      { agent_id: 'main', node_id: 'notes', approved: true },
     ]);
+    expect(calls).toEqual([]);
   });
 
   test('[P0] an unnamed need shows the chosen service and the others as "no official server"', async ({ page }) => {
@@ -211,7 +220,7 @@ test.describe('Pre-Flight: official servers first', () => {
     await expect(custom.getByRole('checkbox')).toHaveCount(0);
     await custom.getByText('1 other service does this').click();
     await expect(custom.getByTestId('no-official-server')).toHaveText('Drawio — no official server');
-    await expect(dialog.getByText('0 of 2 selected')).toBeVisible();
+    await expect(dialog.getByText('2 of 2 selected')).toBeVisible();
   });
 
   test('[P1] a community server from an older plan is shown but cannot be ticked', async ({ page }) => {
@@ -219,8 +228,10 @@ test.describe('Pre-Flight: official servers first', () => {
       ...listedRow('notes', 'io.github.ann/notes', 'Notes', 'example.com', {}),
       official: null,
       official_line: null,
+      pre_approved: false,
       needs_sign_in: false,
       sign_in_note: null,
+      sign_in_warning: null,
       signup_url: null,
       not_offered: true,
       not_offered_note: "No longer offered: not the service's own server",

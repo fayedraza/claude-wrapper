@@ -136,20 +136,23 @@ function CustomServers({ servers }: { servers: CustomServer[] }) {
   );
 }
 
-/** Story 4.3d: the sign-in an official server asked for, from the checklist
- * or from listing it; null if it didn't. */
-function signInNote(item: PreflightItem, listing: Listing | undefined): string | null {
-  if (item.needs_sign_in) return item.sign_in_note ?? "Needs a sign-in, which this app can't do yet";
+export const SIGN_IN_FALLBACK = "You'll be asked to sign in when the agent needs it.";
+
+/** Story 4.3f: what a server that signs you in will ask for during the run,
+ * from the checklist or from listing it; null if it doesn't. It can be
+ * ticked. */
+function signInWarning(item: PreflightItem, listing: Listing | undefined): string | null {
+  if (item.needs_sign_in) return item.sign_in_warning ?? SIGN_IN_FALLBACK;
   if (listing?.phase === "done" && listing.result.status === "needs_sign_in") {
-    return listing.result.reason ?? "Needs a sign-in, which this app can't do yet";
+    return listing.result.reason ?? SIGN_IN_FALLBACK;
   }
   return null;
 }
 
-/** A found server that can't be ticked: the policy denies it, or it needs
- * a sign-in this app can't do yet. */
-function cantTick(item: PreflightItem, listing: Listing | undefined): boolean {
-  return item.blocked_by_policy === true || item.not_offered === true || signInNote(item, listing) !== null;
+/** A found server that can't be ticked: the policy denies it, or it is a
+ * community server from an old plan. */
+function cantTick(item: PreflightItem): boolean {
+  return item.blocked_by_policy === true || item.not_offered === true;
 }
 
 /** Story 4.3a: why a found server is offered, what it says it does, who
@@ -170,7 +173,7 @@ function FoundServerDetails({
 }) {
   const needs = item.setup_needs ?? [];
   const listed = listing?.phase === "done" && listing.result.status === "listed" ? listing.result : null;
-  const signIn = signInNote(item, listing);
+  const signIn = signInWarning(item, listing);
   const changing = listed ? listed.tools.filter((tool) => tool.can_make_changes).length : 0;
   return (
     <div data-testid="found-server-details" className="flex flex-col gap-[3px] pb-space-2 pl-[38px] text-label text-text2 dark:text-text2-dark">
@@ -193,9 +196,7 @@ function FoundServerDetails({
           {item.official_line}
         </p>
       )}
-      {/* Story 4.3e: shown on its own only when the sign-in note doesn't
-          already say it. */}
-      {item.access_need && !signIn?.startsWith(item.access_need) && (
+      {item.access_need && (
         <p data-testid="found-server-access-need" className="font-semibold text-text1 dark:text-text1-dark">
           {item.access_need}
         </p>
@@ -235,9 +236,16 @@ function FoundServerDetails({
           {item.not_offered_note ?? "No longer offered: not the service's own server"}
         </p>
       )}
+      {/* Story 4.3d: a registry-only server that asked for a sign-in. */}
+      {item.sign_in_note && (
+        <p data-testid="found-server-sign-in-note" className="font-semibold text-text1 dark:text-text1-dark">
+          {item.sign_in_note}
+        </p>
+      )}
+      {/* Story 4.3f: tickable; what you'll be asked for during the run. */}
       {signIn && (
         <p data-testid="found-server-sign-in" className="font-semibold text-status-trouble dark:text-status-trouble-dark">
-          {signIn}
+          ⚠ {signIn}
         </p>
       )}
       {item.runs_locally && (
@@ -254,7 +262,7 @@ function FoundServerDetails({
           {need.description ? ` — ${need.description}` : ""}. You&apos;ll be asked for it during the run.
         </p>
       ))}
-      {(needs.length > 0 || !listing) && !item.blocked_by_policy && !item.not_offered && !signIn && <p>{FOUND_TOOLS_NOTE}</p>}
+      {(needs.length > 0 || !listing || signIn) && !item.blocked_by_policy && !item.not_offered && <p>{FOUND_TOOLS_NOTE}</p>}
       {listing?.phase === "listing" && <p role="status">Starting it to list its tools…</p>}
       {listing?.phase === "error" && (
         <p role="alert" className="font-semibold text-status-failed dark:text-status-failed-dark">
@@ -503,7 +511,8 @@ export default function PreflightChecklist({
 
   // Story 4.3a: ticking a keyless found server approves running it, so it
   // is started and its tools listed; unticking cancels a listing. Story
-  // 4.3d: one that asks for a sign-in this app can't do is unticked.
+  // 4.3d: one that asks for a sign-in stays ticked (Story 4.3f: you sign
+  // in during the run).
   const listTools = useCallback(
     (item: PreflightItem) => {
       const key = itemKey(item);
@@ -516,13 +525,6 @@ export default function PreflightChecklist({
           if (controller.signal.aborted) return;
           setListings((prev) => ({ ...prev, [key]: { phase: "done", result } }));
           setChosen((prev) => ({ ...prev, [key]: new Set(result.tools.map((tool) => tool.name)) }));
-          if (result.status === "needs_sign_in") {
-            setApproved((prev) => {
-              const next = new Set(prev);
-              next.delete(key);
-              return next;
-            });
-          }
         })
         .catch((error: unknown) => {
           if (isAbortError(error) || controller.signal.aborted) return;
@@ -578,7 +580,9 @@ export default function PreflightChecklist({
   function toggleFound(item: PreflightItem, checked: boolean) {
     const key = itemKey(item);
     if (checked) {
-      if ((item.setup_needs ?? []).length > 0 || cantTick(item, listings[key])) return;
+      // Story 4.3f: a server that signs you in is never contacted before
+      // the run.
+      if ((item.setup_needs ?? []).length > 0 || cantTick(item) || item.needs_sign_in) return;
       const listing = listings[key];
       if (!listing || listing.phase === "error") listTools(item);
       return;
@@ -606,7 +610,7 @@ export default function PreflightChecklist({
   }
 
   function toggle(item: PreflightItem, checked: boolean) {
-    if (checked && isFoundServer(item) && cantTick(item, listings[itemKey(item)])) return;
+    if (checked && isFoundServer(item) && cantTick(item)) return;
     if (isFoundServer(item)) toggleFound(item, checked);
     setApproved((prev) => {
       const next = new Set(prev);
@@ -669,7 +673,7 @@ export default function PreflightChecklist({
     const checked = approved.has(key);
     const configured = isConfiguredServer(item);
     const foundOnline = isFoundServer(item);
-    const leadUnusable = foundOnline && cantTick(item, listings[key]);
+    const leadUnusable = foundOnline && cantTick(item);
     // Story 4.3e: the services considered that have no official server.
     const withoutOfficial = foundOnline ? (item.without_official ?? []) : [];
     const otherCount = alternatives.length + withoutOfficial.length;
@@ -682,7 +686,7 @@ export default function PreflightChecklist({
             type="checkbox"
             checked={checked}
             onChange={(event) => toggle(item, event.target.checked)}
-            disabled={foundOnline && cantTick(item, listings[key])}
+            disabled={foundOnline && cantTick(item)}
             className="mt-[2px] h-[18px] w-[18px] flex-shrink-0 cursor-pointer rounded-sm accent-accent focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
           />
           <span className="min-w-0 flex-1">

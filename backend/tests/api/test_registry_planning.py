@@ -121,11 +121,12 @@ def test_a_named_service_on_the_list_is_used_with_no_search(api: TestClient) -> 
     assert item["recommended"] and item["recommendation"] == "You asked for Slack; this is Slack's own MCP server."
     assert item["access_need"] == "Needs a Slack app's client ID"
     assert item["signup_url"] == "https://slack.com"
-    # Until Story 4.3f: shown, but it can't be ticked.
-    assert item["needs_sign_in"] and not item["pre_approved"]
-    assert item["sign_in_note"] == "Needs a Slack app's client ID, which this app can't do yet"
+    # Story 4.3f: ticked, with what you'll be asked for during the run.
+    assert item["needs_sign_in"] and item["pre_approved"]
+    assert item["sign_in_note"] is None
+    assert item["sign_in_warning"] == "You'll be asked for a Slack app's client ID and to sign in when the agent needs it."
     assert item["without_official"] == [] and checklist["custom_servers"] == [] and checklist["registry_notes"] == []
-    # It is never contacted before the run, and can't be approved.
+    # It is never contacted before the run.
     body = {"plan_id": planned.json()["plan_id"], "agent_id": "main", "node_id": "post"}
     assert api.post("/api/preflight/found-tools", json=body).json()["status"] == "needs_sign_in"
 

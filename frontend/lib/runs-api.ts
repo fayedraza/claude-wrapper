@@ -65,6 +65,19 @@ export interface AgentSetup {
   website_url?: string | null;
   /** Why the last credentials were rejected. */
   error?: string | null;
+  /** Story 4.3f: what is asked for. keys: a found server's credentials;
+   * token: a personal token; oauth-client: your app's client ID (and
+   * secret), then a sign-in; oauth: a sign-in in the browser. */
+  kind?: "keys" | "token" | "oauth-client" | "oauth";
+  /** The company's name, e.g. "Slack". */
+  title?: string | null;
+  /** This app's own link that sends the browser on to the company's
+   * sign-in page, once it is known. */
+  sign_in_url?: string | null;
+  /** The address to add to your own app (oauth-client). */
+  redirect_uri?: string | null;
+  signup_url?: string | null;
+  docs_url?: string | null;
 }
 
 /** A server an agent's current or last call couldn't use (Story 4.1c). Its
@@ -555,6 +568,8 @@ export interface KeepPreview {
   method: "cli" | "file";
   method_note: string | null;
   backup_note: string | null;
+  /** Story 4.3f: kept by its URL only; Claude Code signs you in itself. */
+  sign_in_note?: string | null;
   warnings: string[];
   hold_minutes: number;
   expected_hash: string;

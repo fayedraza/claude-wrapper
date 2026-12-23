@@ -21,7 +21,6 @@ from brain.meta_planner.models import (
 )
 from brain.meta_planner.preflight import (
     PreflightDecision,
-    PreflightValidationError,
     apply_decisions,
     build_checklist,
 )
@@ -261,22 +260,26 @@ def test_a_policy_blocked_official_server_is_not_ticked(claude_dir: Path, monkey
     assert item.blocked_by_policy and not item.pre_approved
 
 
-def test_a_server_that_asked_for_a_sign_in_cant_be_ticked(claude_dir: Path) -> None:
+def test_a_server_that_asked_for_a_sign_in_keeps_its_note_and_can_be_ticked(claude_dir: Path) -> None:
+    # Story 4.3f: a registry-only official server that asked for a sign-in
+    # keeps its 4.3d note, with the oauth warning, and is tickable (a
+    # registry-only server never starts ticked).
     bp = _bp(_found_node(official(recommended=True, recommendation="r"), "notes"))
 
     (item,) = build_checklist(bp, claude_dir, servers=[], needs_sign_in={OFFICIAL}).agents[0].items
 
     assert item.needs_sign_in and not item.pre_approved
-    assert item.sign_in_note == "Needs an example.com sign-in, which this app can't do yet"
+    assert item.sign_in_note == "Needs an example.com sign-in"
+    assert item.sign_in_warning == "You'll be asked to sign in to example.com when the agent needs it."
 
 
-def test_approving_a_server_that_asked_for_a_sign_in_is_refused(project_root: Path) -> None:
+def test_approving_a_server_that_asked_for_a_sign_in_signs_in_during_the_run(project_root: Path) -> None:
     bp = _bp(_found_node(official(recommended=True, recommendation="r"), "notes"))
     yes = PreflightDecision(agent_id="main", node_id="notes", approved=True)
     no = PreflightDecision(agent_id="main", node_id="notes", approved=False)
 
-    with pytest.raises(PreflightValidationError, match="needs a sign-in this app can't do yet"):
-        apply_decisions(bp, [yes], project_root, model="m", needs_sign_in={OFFICIAL})
+    (node,) = apply_decisions(bp, [yes], project_root, model="m", needs_sign_in={OFFICIAL}).agents[0].nodes
+    assert node.mcp_server.auth == "oauth" and node.mcp_server.tools == [] and not node.mcp_server.tools_chosen
     assert apply_decisions(bp, [no], project_root, model="m", needs_sign_in={OFFICIAL}).agents[0].nodes == []
 
 
@@ -301,7 +304,7 @@ def runs_client(claude_dir: Path, make_fake_client):
             app.dependency_overrides.pop(dep, None)
 
 
-def test_a_sign_in_is_reported_kept_with_the_plan_and_refused_at_run_start(
+def test_a_sign_in_is_reported_kept_with_the_plan_and_signed_in_during_the_run(
     claude_dir: Path, fake_redis, monkeypatch, runs_client
 ) -> None:
     request = httpx.Request("POST", "https://mcp.example.com/mcp")
@@ -332,9 +335,11 @@ def test_a_sign_in_is_reported_kept_with_the_plan_and_refused_at_run_start(
         "status": "needs_sign_in",
         "tools": [],
         "tools_truncated": False,
-        "reason": "Needs an example.com sign-in, which this app can't do yet",
+        "reason": "You'll be asked to sign in to Example when the agent needs it.",
     }
-    assert after["needs_sign_in"] and not after["pre_approved"]
+    # Story 4.3f: it stays ticked, with the 4.3d note and the warning.
+    assert after["needs_sign_in"] and after["pre_approved"]
+    assert after["sign_in_note"] == "Needs an example.com sign-in"
 
     # A restart (or the 24 h listing expiring): the plan still knows, and
     # the vendor isn't asked again.
@@ -346,8 +351,9 @@ def test_a_sign_in_is_reported_kept_with_the_plan_and_refused_at_run_start(
     started = client.post(
         "/api/runs", json={"plan_id": plan_id, "decisions": [{"agent_id": "main", "node_id": "notes", "approved": True}]}
     )
-    assert started.status_code == 400
-    assert "needs a sign-in this app can't do yet" in started.json()["message"]
+    assert started.status_code == 200
+    run = fake_redis.hgetall(f"run:{started.json()['run_id']}")
+    assert '"auth": "oauth"' in run["agents"] or '"auth":"oauth"' in run["agents"]
 
 
 def test_an_official_server_that_lists_is_listed(claude_dir: Path, fake_redis, monkeypatch) -> None:

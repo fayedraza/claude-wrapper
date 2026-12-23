@@ -29,7 +29,6 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from . import trust
 from .models import InstallSpec, ServerSummary
 
 logger = logging.getLogger(__name__)
@@ -61,6 +60,8 @@ class ListedServer(BaseModel):
     # on sentry.dev, GitHub's on githubcopilot.com).
     hosts: list[str] = Field(default_factory=list)
     signup_url: str = Field(max_length=300)
+    # Story 4.3f: where to create a personal token ("token"), when known.
+    token_url: str | None = Field(default=None, max_length=300)
     auth: Auth
     verified: date
 
@@ -78,10 +79,10 @@ class ListedServer(BaseModel):
             raise ValueError("aliases must be distinct lower-case words")
         return value
 
-    @field_validator("url", "signup_url")
+    @field_validator("url", "signup_url", "token_url")
     @classmethod
-    def _https(cls, value: str) -> str:
-        if not _URL.match(value):
+    def _https(cls, value: str | None) -> str | None:
+        if value is not None and not _URL.match(value):
             raise ValueError("must be a plain https URL")
         return value
 
@@ -107,6 +108,8 @@ class ListedServer(BaseModel):
             raise ValueError("url must be on its domain or one of its reviewed hosts")
         if not _on(_host(self.signup_url), [self.domain]):
             raise ValueError("signup_url must be on its domain")
+        if self.token_url is not None and not _on(_host(self.token_url), [self.domain]):
+            raise ValueError("token_url must be on its domain")
         return self
 
     @property
@@ -234,6 +237,7 @@ def summary_of(server: ListedServer, capability: str | None = None) -> ServerSum
         service_title=server.title,
         auth=server.auth,
         signup_url=server.signup_url,
+        token_url=server.token_url,
     )
 
 
@@ -256,14 +260,28 @@ def access_need(server: ServerSummary) -> str | None:
     return f"Needs {_article(title)} {title} token"
 
 
-def blocked_note(server: ServerSummary) -> str:
-    """Why a server that needs a sign-in can't be used yet (until Story
-    4.3f): from the list's auth, else (a registry server that asked for a
-    sign-in) the 4.3d note."""
-    need = access_need(server)
-    if need is not None:
-        return f"{need}, which this app can't do yet"
-    return trust.sign_in_note(server.official or "its")
+def sign_in_warning_for(auth: str | None, title: str) -> str | None:
+    """Story 4.3f: what you'll be asked for during the run, from how a
+    server signs you in."""
+    if auth == "oauth":
+        return f"You'll be asked to sign in to {title} when the agent needs it."
+    if auth == "oauth-client":
+        return f"You'll be asked for {_article(title)} {title} app's client ID and to sign in when the agent needs it."
+    if auth == "token":
+        return f"You'll be asked for {_article(title)} {title} token when the agent needs it."
+    return None
+
+
+def sign_in_warning(server: ServerSummary, signed_out: bool = False) -> str | None:
+    """Story 4.3f: the Pre-Flight warning for a server that signs you in
+    during the run: from the list's auth, or (a registry server that asked
+    for a sign-in when listed, `signed_out`) as for "oauth"."""
+    title = server.service_title or server.official or server.name
+    if server.listed and server.auth not in (None, "none"):
+        return sign_in_warning_for(server.auth, title)
+    if signed_out or server.auth in ("oauth", "oauth-client", "token"):
+        return sign_in_warning_for(server.auth if server.auth in ("oauth-client", "token") else "oauth", title)
+    return None
 
 
 def official_label(server: ServerSummary) -> str | None:

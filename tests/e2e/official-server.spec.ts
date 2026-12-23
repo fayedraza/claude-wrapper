@@ -4,8 +4,8 @@ import { test, expect, log } from '../support/merged-fixtures';
 // Story 4.3d: an official server (its registry namespace is the domain it is
 // hosted on) is recommended and ticked in Pre-Flight, labelled
 // "official · hosted by <domain>", with the other servers for the same
-// capability collapsed under it; one that asks for a sign-in can't be
-// ticked. Story 4.3e: the alternatives are other companies' own servers
+// capability collapsed under it. Story 4.3f: one that asks for a sign-in
+// stays tickable, with a warning that you'll sign in during the run. Story 4.3e: the alternatives are other companies' own servers
 // (community servers are never offered). Example domains only. Every backend call is mocked with
 // page.route(): no real Claude call, registry or MCP server.
 
@@ -80,6 +80,7 @@ function found(node_id: string, target: string, more: Record<string, unknown>) {
     alternative_of: null,
     needs_sign_in: false,
     sign_in_note: null,
+    sign_in_warning: null,
     ...more,
   };
 }
@@ -178,24 +179,22 @@ test.describe('Pre-Flight: official servers and recommendations', () => {
     expect(decisions).toContainEqual({ agent_id: 'main', node_id: 'notes_alt_3', approved: false });
   });
 
-  test('[P0] an official server that asks for a sign-in is unticked and cannot be ticked', async ({ page }) => {
+  test('[P0] an official server that asks for a sign-in stays ticked, with a warning', async ({ page }) => {
     const dialog = await open(page, [officialRow], (route) =>
       route.fulfill(
         json({
           status: 'needs_sign_in',
           tools: [],
           tools_truncated: false,
-          reason: "Needs an example.com sign-in, which this app can't do yet",
+          reason: "You'll be asked to sign in to example.com when the agent needs it.",
         }),
       ),
     );
 
     const official = dialog.getByRole('checkbox', { name: /com\.example\/mcp/ });
-    await expect(dialog.getByTestId('found-server-sign-in')).toHaveText(
-      "Needs an example.com sign-in, which this app can't do yet",
-    );
-    await expect(official).not.toBeChecked();
-    await expect(official).toBeDisabled();
+    await expect(dialog.getByTestId('found-server-sign-in')).toHaveText("⚠ You'll be asked to sign in to example.com when the agent needs it.");
+    await expect(official).toBeChecked();
+    await expect(official).toBeEnabled();
   });
 
   test('[P1] one alternative reads "1 other service does this"', async ({ page }) => {
@@ -206,27 +205,28 @@ test.describe('Pre-Flight: official servers and recommendations', () => {
     await expect(dialog.getByTestId('found-server-alternatives').locator('summary')).toHaveText('1 other service does this');
   });
 
-  test('[P0] when the recommended server needs a sign-in, its alternatives open but none is ticked', async ({ page }) => {
+  test('[P0] when the recommended server needs a sign-in, it stays the pick and its alternatives stay unticked', async ({ page }) => {
     const dialog = await open(page, [officialRow, communityRow('notes_alt_2', 'ann')], (route) => {
       const body = route.request().postDataJSON() as { node_id: string };
       return route.fulfill(
         json(
           body.node_id === 'notes'
-            ? { status: 'needs_sign_in', tools: [], tools_truncated: false, reason: "Needs an example.com sign-in, which this app can't do yet" }
+            ? { status: 'needs_sign_in', tools: [], tools_truncated: false, reason: "You'll be asked to sign in to example.com when the agent needs it." }
             : listedTools,
         ),
       );
     });
 
     const alternatives = dialog.getByTestId('found-server-alternatives');
-    await expect(alternatives.locator('summary')).toHaveText("Can't use the recommended server — 1 other service does this");
+    await expect(alternatives.locator('summary')).toHaveText('1 other service does this');
+    await alternatives.locator('summary').click();
     const ann = dialog.getByRole('checkbox', { name: /com\.ann\/notes/ });
     await expect(ann).toBeVisible();
     await expect(ann).not.toBeChecked();
-    await expect(dialog.getByRole('checkbox', { name: /com\.example\/mcp/ })).toBeDisabled();
+    await expect(dialog.getByRole('checkbox', { name: /com\.example\/mcp/ })).toBeChecked();
   });
 
-  test('[P1] a row already known to need a sign-in is disabled and never listed', async ({ page }) => {
+  test('[P1] a row already known to need a sign-in can be ticked and is never listed', async ({ page }) => {
     let listed = 0;
     const dialog = await open(
       page,
@@ -235,7 +235,8 @@ test.describe('Pre-Flight: official servers and recommendations', () => {
           ...officialRow,
           pre_approved: false,
           needs_sign_in: true,
-          sign_in_note: "Needs an example.com sign-in, which this app can't do yet",
+          sign_in_note: 'Needs an example.com sign-in',
+          sign_in_warning: "You'll be asked to sign in to example.com when the agent needs it.",
         },
       ],
       (route) => {
@@ -244,8 +245,12 @@ test.describe('Pre-Flight: official servers and recommendations', () => {
       },
     );
 
-    await expect(dialog.getByRole('checkbox', { name: /com\.example\/mcp/ })).toBeDisabled();
-    await expect(dialog.getByTestId('found-server-sign-in')).toBeVisible();
+    const official = dialog.getByRole('checkbox', { name: /com\.example\/mcp/ });
+    await expect(official).toBeEnabled();
+    await official.check();
+    await expect(official).toBeChecked();
+    await expect(dialog.getByTestId('found-server-sign-in-note')).toHaveText('Needs an example.com sign-in');
+    await expect(dialog.getByTestId('found-server-sign-in')).toHaveText("⚠ You'll be asked to sign in to example.com when the agent needs it.");
     expect(listed).toBe(0);
   });
 

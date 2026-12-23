@@ -39,7 +39,7 @@ import threading
 import time
 import unicodedata
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -661,19 +661,31 @@ def server_config(
     values: Mapping[str, str] | None,
     project_root: Path,
     blocks: Callable[[str, list[str] | None, str | None], bool] | None = None,
+    *,
+    bearer: str | None = None,
+    auth: Any = None,
 ) -> ServerConfig:
     """The config a found server runs with, from its install spec and the
     credentials given for this run. Raises `InvalidInstallSpec` if the spec
-    fails the patterns."""
+    fails the patterns. Story 4.3f: a hosted server's personal token goes
+    in `Authorization: Bearer <bearer>`; `auth` is its sign-in (httpx
+    auth). Both are memory only."""
     built = _build(summary, values)
     install = built.install
     declared_secret = [v.value for v in [*install.fixed_env, *install.fixed_headers] if v.secret]
-    secrets = secret_parts(env=[*built.given_env, *declared_secret], headers=list(built.given_headers))
+    given_headers = list(built.given_headers)
+    if bearer is not None and not install.local:
+        authorization = f"Bearer {bearer}"
+        built = replace(
+            built, headers=(*[(n, v) for n, v in built.headers if n.lower() != "authorization"], ("Authorization", authorization))
+        )
+        given_headers.append(authorization)
+    secrets = secret_parts(env=[*built.given_env, *declared_secret], headers=given_headers)
     base: dict[str, Any] = {
         "name": summary.name,
         "scope": "run",
         "cwd": str(project_root),
-        "uses_credentials": bool(built.given_env or built.given_headers),
+        "uses_credentials": bool(built.given_env or given_headers or auth is not None),
         "secrets": secrets,
     }
     if built.kind == "stdio":
@@ -682,7 +694,7 @@ def server_config(
             **base, kind="stdio", command=built.command, args=built.args, env=built.env, blocked=blocked
         )
     blocked = blocks(summary.name, None, built.url) if blocks is not None else False
-    return ServerConfig(**base, kind=built.kind, url=built.url, headers=built.headers, blocked=blocked)
+    return ServerConfig(**base, kind=built.kind, url=built.url, headers=built.headers, blocked=blocked, auth=auth)
 
 
 def config_entry(
@@ -720,8 +732,8 @@ class FoundListing:
     reason: str | None = None
     # Blocked by the organisation's policy: never started.
     blocked: bool = False
-    # Story 4.3d: an official server that asked for a sign-in (OAuth),
-    # which this app can't do yet: it can't be ticked.
+    # Story 4.3d: an official server that asked for a sign-in (OAuth).
+    # Story 4.3f: it can be ticked; you sign in during the run.
     needs_sign_in: bool = False
 
 
@@ -803,8 +815,9 @@ def offered(summary: ServerSummary) -> bool:
 
 def signs_in_first(summary: ServerSummary) -> bool:
     """Story 4.3e: a server from the built-in list that needs a sign-in, an
-    app's client ID or a token. Until Story 4.3f it is never contacted
-    before the run (its tools aren't listed) and can't be approved."""
+    app's client ID or a token. It is never contacted before the run (its
+    tools aren't listed); Story 4.3f: it can be approved, and you sign in
+    when an agent first needs it."""
     return summary.listed and summary.auth is not None and summary.auth != "none"
 
 
@@ -827,8 +840,8 @@ async def list_found_tools(
     if cached is not None:
         return cached
     if signs_in_first(summary) and summary.official is not None:
-        # Never contacted: its sign-in isn't something this app can do yet.
-        listing = FoundListing([], reason=official_list.blocked_note(summary), needs_sign_in=True)
+        # Never contacted before the run: you sign in when an agent needs it.
+        listing = FoundListing([], reason=official_list.sign_in_warning(summary), needs_sign_in=True)
         _remember(plan_id, summary.name, listing)
         return listing
     try:

@@ -186,7 +186,7 @@ def test_the_need_line_comes_from_how_it_signs_you_in(word: str, line: str | Non
     assert access_need(summary_of(lookup(word))) == line
 
 
-def test_until_4_3f_a_server_that_signs_you_in_is_never_contacted(monkeypatch, tmp_path: Path) -> None:
+def test_a_server_that_signs_you_in_is_never_contacted_before_the_run(monkeypatch, tmp_path: Path) -> None:
     async def never(config, timeout):  # pragma: no cover -- must not be called
         raise AssertionError("contacted before the run")
 
@@ -196,7 +196,8 @@ def test_until_4_3f_a_server_that_signs_you_in_is_never_contacted(monkeypatch, t
         assert registry.signs_in_first(summary)
         listing = asyncio.run(registry.list_found_tools("plan-1", summary, tmp_path))
         assert listing.needs_sign_in and listing.tools == []
-        assert listing.reason == f"{access_need(summary)}, which this app can't do yet"
+        # Story 4.3f: what you'll be asked for during the run.
+        assert listing.reason == official_list.sign_in_warning(summary)
 
 
 def test_a_server_that_needs_no_sign_in_can_be_listed() -> None:
@@ -304,13 +305,16 @@ def test_the_label_shows_the_real_host(word: str, label: str) -> None:
 @pytest.mark.parametrize(
     ("word", "note"),
     [
-        ("notion", "Needs a Notion sign-in, which this app can't do yet"),
-        ("slack", "Needs a Slack app's client ID, which this app can't do yet"),
-        ("github", "Needs a GitHub token, which this app can't do yet"),
+        ("notion", "You'll be asked to sign in to Notion when the agent needs it."),
+        ("slack", "You'll be asked for a Slack app's client ID and to sign in when the agent needs it."),
+        ("asana", "You'll be asked for an Asana app's client ID and to sign in when the agent needs it."),
+        ("github", "You'll be asked for a GitHub token when the agent needs it."),
+        ("huggingface", None),
     ],
 )
-def test_the_blocked_note_comes_from_the_auth(word: str, note: str) -> None:
-    assert official_list.blocked_note(summary_of(lookup(word))) == note
+def test_the_sign_in_warning_comes_from_the_auth(word: str, note: str | None) -> None:
+    # Story 4.3f.
+    assert official_list.sign_in_warning(summary_of(lookup(word))) == note
 
 
 def test_the_default_config_name_of_a_listed_server_is_its_service() -> None:

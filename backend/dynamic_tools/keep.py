@@ -51,7 +51,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from . import credentials, discovery, registry, scrub
+from . import credentials, discovery, oauth, registry, scrub
 from .config import MCP_JSON, _project_entry, _servers_in, load_server_configs, managed_mcp_path
 from .discovery import clean_text
 from .models import FixedValue, ServerSummary
@@ -89,6 +89,25 @@ NOT_OFFERED_MESSAGE = "This server can't be kept from this run."
 VALUES_MESSAGE = "Fill in every field."
 CLI_NOTE = "Saved by Claude Code (claude mcp add-json), so an open Claude Code session won't undo it."
 DIRECT_NOTE = "Close open Claude Code sessions first, or they may undo this."
+SIGN_IN_NOTE = "Claude Code will ask you to sign in."
+
+
+def sign_in_note(summary: ServerSummary) -> str | None:
+    """Story 4.3f: what keeping a server that signs you in means: nothing
+    you gave during the run is saved."""
+    kind = oauth.kind_of(summary)
+    if kind == "oauth":
+        return SIGN_IN_NOTE
+    if kind == "oauth-client":
+        return f"Claude Code will need your {oauth.title_of(summary)} app's client ID when you sign in."
+    if kind == "token":
+        return f"Set {token_var(summary)} to your {oauth.title_of(summary)} token in your environment before using it."
+    return None
+
+
+def token_var(summary: ServerSummary) -> str:
+    """The variable a kept token server's `Authorization` header refers to."""
+    return _as_var(f"{summary.service or config_name(summary.name)}_TOKEN")
 BACKUP_NOTE = (
     "~/.claude.json is backed up to ~/.claude-wrapper/backups first (the last 5 are kept). "
     "Like the file itself, the backups hold every key in it."
@@ -207,6 +226,9 @@ class KeepPreview(BaseModel):
     # Places other than the settings file that still turn it off.
     warnings: list[str] = Field(default_factory=list)
     hold_minutes: int = credentials.HOLD_SECONDS // 60
+    # Story 4.3f: a server that signs you in is kept by its URL only (no
+    # token or client secret); Claude Code signs you in itself.
+    sign_in_note: str | None = None
     expected_hash: str
 
 
@@ -256,7 +278,10 @@ def _vars(summary: ServerSummary) -> dict[VarKey, str]:
 
 
 def _env_notes(summary: ServerSummary) -> list[str]:
-    return [f"Set {var} in your environment before using it" for var in dict.fromkeys(_vars(summary).values())]
+    notes = [f"Set {var} in your environment before using it" for var in dict.fromkeys(_vars(summary).values())]
+    if oauth.kind_of(summary) == "token":
+        notes.append(f"Set {token_var(summary)} in your environment before using it")
+    return notes
 
 
 # ---- the offers -------------------------------------------------------------
@@ -623,7 +648,15 @@ def _backup(file: _File, folder: Path, prefix: str) -> None:
 
 def _entry(summary: ServerSummary, place: Place, values: Mapping[str, str] | None, masked: bool) -> dict[str, Any]:
     """The config entry. Project: `${VAR}` references only. Local: the
-    values, or `••••` for the preview."""
+    values, or `••••` for the preview. Story 4.3f: a server that signs you
+    in is its URL only, in both places; a token server's header refers to
+    a variable you set (`Bearer ${GITHUB_TOKEN}`), never the token."""
+    kind = oauth.kind_of(summary)
+    if kind is not None:
+        entry = registry.config_entry(summary, None)
+        if kind == "token":
+            entry["headers"] = {"Authorization": "Bearer ${" + token_var(summary) + "}"}
+        return entry
     if place == "project":
         variables = _vars(summary)
         refs = {n.name: "${" + variables[(n.kind, n.name)] + "}" for n in summary.setup_needs}
@@ -717,6 +750,8 @@ def preview(
         cli = find_claude() is not None
         extra = {
             "needs_values": [n for n in needs if not n.held],
+            # Story 4.3f: a kept token server refers to a variable here too.
+            "env_notes": _env_notes(summary) if oauth.kind_of(summary) == "token" else [],
             "method": "cli" if cli else "file",
             "method_note": CLI_NOTE if cli and summary.setup_needs else (None if cli else DIRECT_NOTE),
             "backup_note": BACKUP_NOTE,
@@ -731,6 +766,7 @@ def preview(
         file=PLACE_FILES[place],
         preview=shown,
         expected_hash=expected,
+        sign_in_note=sign_in_note(summary),
         **extra,
     )
 

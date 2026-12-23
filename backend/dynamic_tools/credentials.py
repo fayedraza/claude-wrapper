@@ -17,6 +17,11 @@ at once, and the backend stopping clears every hold (`clear_all`). Held
 values are never used to start a server (`get` serves only open runs), and
 a run opened again starts with nothing, so a resumed run asks again. The
 found servers that started in a run are remembered too (names only).
+
+Story 4.3f: a company's own hosted server's personal token, or your app's
+client ID and secret, are given with `hold=False`: they are never held for
+a Keep offer (keeping such a server saves only its URL), so they go as soon
+as the run ends or is stopped. Its sign-in's tokens live in `oauth.py`.
 """
 
 from __future__ import annotations
@@ -53,6 +58,9 @@ class _RunCredentials:
     # Its agents have stopped (the run's thread ended): values given and
     # rejected need no scrubbing any more, only the held ones.
     final: bool = False
+    # Story 4.3f: servers whose values are dropped when the run ends,
+    # never held.
+    unheld: set[ServerKey] = field(default_factory=set)
 
 
 _runs: dict[str, _RunCredentials] = {}
@@ -100,13 +108,18 @@ def _entry(run_id: str) -> _RunCredentials:
     return _runs.setdefault(run_id, _RunCredentials())
 
 
-def give(run_id: str, key: ServerKey, values: Mapping[str, str]) -> None:
+def give(run_id: str, key: ServerKey, values: Mapping[str, str], *, hold: bool = True) -> None:
     """Keep `values` (credential name -> value) for one server of one run.
-    Raises `RunNotOpenError` once the run has ended."""
+    Raises `RunNotOpenError` once the run has ended. `hold=False` (Story
+    4.3f): never held for a Keep offer once the run ends."""
     with _lock:
         entry = _entry(run_id)
         entry.values[key] = dict(values)
         entry.skipped.pop(key, None)
+        if hold:
+            entry.unheld.discard(key)
+        else:
+            entry.unheld.add(key)
         _register(run_id, entry)
 
 
@@ -200,6 +213,9 @@ def end_run(run_id: str, hold_seconds: float | None = None, *, final: bool = Tru
                 scrub.register(_owner(run_id), ())
             return
         entry.final = entry.final or final
+        for key in entry.unheld:
+            # Story 4.3f: tokens and client details are never held.
+            entry.values.pop(key, None)
         if entry.held_until is None:
             entry.skipped.clear()
             entry.rejections.clear()

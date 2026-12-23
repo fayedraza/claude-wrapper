@@ -29,6 +29,8 @@ export interface SetupNeed {
   description: string;
   /** Passed as an environment variable or an HTTP header. */
   kind: "env" | "header";
+  /** Story 4.3f: may be left empty (an app's client secret). */
+  optional?: boolean;
 }
 
 /** A configured server's status (backend `dynamic_tools/models.py`). */
@@ -125,10 +127,13 @@ export interface PreflightItem {
   /** Another server for the same capability: the recommended item's
    * node_id. Shown collapsed after it. */
   alternative_of?: string | null;
-  /** It asked for a sign-in (OAuth) this app can't do yet: it can't be
-   * ticked. `sign_in_note` says so. */
+  /** It signs you in (Story 4.3e), or asked for a sign-in when listed
+   * (4.3d). Story 4.3f: it can be ticked; `sign_in_warning` says what
+   * you'll be asked for during the run, and `sign_in_note` is a
+   * registry-only server's "Needs a <domain> sign-in". */
   needs_sign_in?: boolean;
   sign_in_note?: string | null;
+  sign_in_warning?: string | null;
   /** Story 4.3e, a server from the app's built-in list: what it needs from
    * you ("Needs a Slack sign-in"), and where to sign up (https, from the
    * list). */
@@ -190,8 +195,9 @@ export interface PreflightDecision {
 /** Story 4.3a: what ticking a found server lists. */
 export interface FoundTools {
   /** listed; needs_setup (not started before the run); blocked; failed;
-   * needs_sign_in (Story 4.3d: an official server asked for a sign-in this
-   * app can't do yet, `reason` says so). */
+   * needs_sign_in (an official server that signs you in during the run;
+   * Story 4.3f: it stays ticked, and `reason` says what you'll be asked
+   * for). */
   status: "listed" | "needs_setup" | "blocked" | "failed" | "needs_sign_in";
   tools: ServerTool[];
   tools_truncated: boolean;

@@ -355,6 +355,8 @@ def test_checklist_endpoint(api_client, mixed_blueprint, claude_dir, fake_redis)
         "alternative_of": None,
         "needs_sign_in": False,
         "sign_in_note": None,
+        # Story 4.3f.
+        "sign_in_warning": None,
         # Story 4.3e.
         "access_need": None,
         "signup_url": None,

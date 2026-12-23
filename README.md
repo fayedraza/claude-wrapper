@@ -67,6 +67,21 @@ curl -sf localhost:8000/health
 # -> {"status":"ok"}
 ```
 
+### Signing in to hosted MCP servers (`CLAUDE_WRAPPER_BACKEND_PORT`)
+
+When an agent needs a company's own hosted MCP server that signs you in
+(Slack, Notion, ...), the browser comes back to
+`http://localhost:<port>/api/oauth/callback`. The port comes from
+`CLAUDE_WRAPPER_BACKEND_PORT` (default `8000`), never from the request.
+If you run the backend on another port, set it to match, and add that
+redirect URL to any app you create for a server that needs your own client
+ID. The backend logs the redirect URL at start, and warns when `--port`
+differs from it.
+
+```bash
+CLAUDE_WRAPPER_BACKEND_PORT=8010 uv run uvicorn gateway.main:app --port 8010
+```
+
 ### Settings Router (`/api/settings/propose`)
 
 The Settings feature classifies natural-language requests via Claude

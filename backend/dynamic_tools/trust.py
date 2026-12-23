@@ -85,6 +85,8 @@ def official_line(domain: str) -> str:
 
 
 def sign_in_note(domain: str) -> str:
-    """Why an official server that needs a sign-in can't be ticked."""
+    """An official server that asked for a sign-in when its tools were
+    listed (Story 4.3d). Story 4.3f: it can be ticked; you sign in during
+    the run."""
     article = "an" if domain[:1].lower() in "aeiou" else "a"
-    return f"Needs {article} {domain} sign-in, which this app can't do yet"
+    return f"Needs {article} {domain} sign-in"

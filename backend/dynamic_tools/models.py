@@ -8,8 +8,8 @@ dataclass that is never serialized, logged or sent anywhere.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Literal
+from dataclasses import dataclass, field
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -55,6 +55,9 @@ class SetupNeed(BaseModel):
     description: str = ""
     # Passed as an environment variable, or as an HTTP header.
     kind: Literal["env", "header"] = "env"
+    # Story 4.3f: may be left empty (an app's client secret, when it has
+    # none).
+    optional: bool = False
 
 
 class FixedValue(BaseModel):
@@ -129,12 +132,15 @@ class ServerSummary(BaseModel):
     # registry): the service word it was chosen for and its title, how you
     # sign in ("oauth", "oauth-client", "token" or "none"), and where to
     # sign up. None for a registry server (its sign-in is found by
-    # listing it).
+    # listing it); Story 4.3f: one that asked for a sign-in when it was
+    # listed in Pre-Flight is approved with "oauth".
     listed: bool = False
     service: str | None = None
     service_title: str | None = None
     auth: Literal["oauth", "oauth-client", "token", "none"] | None = None
     signup_url: str | None = None
+    # Story 4.3f: where to create a personal token, when the list names it.
+    token_url: str | None = None
     # A found server listed in Pre-Flight: `tools` are the ones ticked
     # there, and only those are offered (Story 4.3a). False: every tool
     # it lists when it starts is offered.
@@ -194,6 +200,9 @@ class ServerConfig:
     tool_timeout: float | None = None
     # Every value (and part of one) that could carry a credential.
     secrets: tuple[str, ...] = ()
+    # Story 4.3f: the httpx auth (an OAuth sign-in) of a remote found
+    # server, held in memory for its run only.
+    auth: Any = field(default=None, compare=False)
 
     def __repr__(self) -> str:
         return f"ServerConfig(name={self.name!r}, scope={self.scope!r}, kind={self.kind!r})"

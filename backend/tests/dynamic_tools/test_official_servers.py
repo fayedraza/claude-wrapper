@@ -161,9 +161,9 @@ def test_the_latest_version_decides_and_no_repository_is_needed() -> None:
 
 def test_the_labels() -> None:
     assert trust.official_line("example.com") == "official · hosted by example.com"
-    assert trust.sign_in_note("example.com") == "Needs an example.com sign-in, which this app can't do yet"
-    assert trust.sign_in_note("acme.com") == "Needs an acme.com sign-in, which this app can't do yet"
-    assert trust.sign_in_note("notes.dev") == "Needs a notes.dev sign-in, which this app can't do yet"
+    assert trust.sign_in_note("example.com") == "Needs an example.com sign-in"
+    assert trust.sign_in_note("acme.com") == "Needs an acme.com sign-in"
+    assert trust.sign_in_note("notes.dev") == "Needs a notes.dev sign-in"
 
 
 # --- searching: only the service's own official server --------------------------------
@@ -253,7 +253,7 @@ def test_a_sign_in_request_says_so(monkeypatch, exc: BaseException, tmp_path: Pa
     listing = _listing_raising(monkeypatch, exc, tmp_path)
 
     assert listing.needs_sign_in and listing.tools == []
-    assert listing.reason == "Needs an example.com sign-in, which this app can't do yet"
+    assert listing.reason == "Needs an example.com sign-in"
     assert registry.listings_for("plan-1")["com.example/mcp"].needs_sign_in
 
 
@@ -304,7 +304,7 @@ def test_a_real_401_with_www_authenticate_is_a_sign_in(monkeypatch, tmp_path: Pa
     finally:
         httpd.shutdown()
 
-    assert listing.needs_sign_in and listing.reason == "Needs an example.com sign-in, which this app can't do yet"
+    assert listing.needs_sign_in and listing.reason == "Needs an example.com sign-in"
 
 
 class _SseSignIn(_SignIn):
@@ -325,7 +325,7 @@ def test_a_real_sse_401_with_www_authenticate_is_a_sign_in(monkeypatch, tmp_path
     finally:
         httpd.shutdown()
 
-    assert listing.needs_sign_in and listing.reason == "Needs an example.com sign-in, which this app can't do yet"
+    assert listing.needs_sign_in and listing.reason == "Needs an example.com sign-in"
 
 
 def test_tests_never_reach_a_remote_mcp_server(tmp_path: Path) -> None:

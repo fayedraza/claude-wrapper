@@ -29,6 +29,7 @@ to the app's own repo, and a run keeps the project it started in.
 
 import asyncio
 import json
+import sys
 import logging
 import os
 import threading
@@ -42,7 +43,7 @@ import anyio.to_thread
 import redis
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from pydantic import BaseModel, Field, field_validator
 
@@ -90,6 +91,7 @@ from brain.settings_router.summary import get_current_configuration
 from dynamic_tools import credentials as mcp_credentials
 from dynamic_tools import keep as mcp_keep
 from dynamic_tools import processes as mcp_processes
+from dynamic_tools import oauth as mcp_oauth
 from dynamic_tools import official_list
 from dynamic_tools import registry as mcp_registry
 from dynamic_tools.config import current_policy
@@ -215,9 +217,16 @@ async def lifespan(app_: FastAPI) -> AsyncIterator[None]:
             "Test mode: %s=1, so file:// clone URLs are allowed. Never set it outside tests.",
             git_ops.TEST_FILE_URLS_ENV,
         )
+    # Story 4.3f: a sign-in callback's code and state never reach the
+    # access log.
+    mcp_oauth.install_log_filter()
+    for level, note in mcp_oauth.startup_notes(sys.argv):
+        logger.log(level, note)
     yield
     # Story 4.3b: credentials held for Keep offers go with the backend.
     mcp_credentials.clear_all()
+    # Story 4.3f: and every sign-in, with its tokens.
+    mcp_oauth.clear_all()
     close_checkpointer()
 
 
@@ -902,7 +911,8 @@ class FoundTools(BaseModel):
     # it isn't started before the run. blocked: the policy denies it.
     # failed: it couldn't start or list (`reason`, scrubbed).
     # needs_sign_in (Story 4.3d): an official server asked for a sign-in
-    # (OAuth) this app can't do yet; `reason` says so.
+    # (OAuth), or signs you in (Story 4.3e). Story 4.3f: it stays ticked;
+    # `reason` says what you'll be asked for during the run.
     status: str
     tools: list[ServerTool] = []
     tools_truncated: bool = False
@@ -939,7 +949,7 @@ async def preflight_found_tools(
     if server.official and server.name in await anyio.to_thread.run_sync(
         lambda: load_sign_in_needed(redis_client, payload.plan_id)
     ):
-        return FoundTools(status="needs_sign_in", reason=official_list.blocked_note(server))
+        return FoundTools(status="needs_sign_in", reason=official_list.sign_in_warning(server, signed_out=True))
     policy = current_policy()
     listing_task = asyncio.ensure_future(
         mcp_registry.list_found_tools(payload.plan_id, server, project_root, policy.blocks)
@@ -958,7 +968,8 @@ async def preflight_found_tools(
         return FoundTools(status="blocked", reason=listing.reason)
     if listing.needs_sign_in:
         await anyio.to_thread.run_sync(lambda: save_sign_in_needed(redis_client, payload.plan_id, server.name))
-        return FoundTools(status="needs_sign_in", reason=listing.reason)
+        warning = official_list.sign_in_warning(server, signed_out=True)
+        return FoundTools(status="needs_sign_in", reason=warning or listing.reason)
     if listing.reason is not None:
         return FoundTools(status="failed", reason=listing.reason)
     # Kept with the plan, so the ticked tools survive a backend restart.
@@ -1179,6 +1190,68 @@ async def setup_run_agent(
         body = None
     server, scope, values = _setup_payload(body)
     return await anyio.to_thread.run_sync(lambda: give_setup(redis_client, run_id, agent_id, server, scope, values))
+
+
+# ---- Story 4.3f: signing in to a company's hosted server ----------------------
+
+_NO_STORE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff"}
+
+
+def _sign_in_page(message: str, status_code: int) -> HTMLResponse:
+    """A tiny page for the browser tab: never a code, a state or a link."""
+    body = (
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Sign-in</title></head>"
+        f"<body><p>{message}</p></body></html>"
+    )
+    return HTMLResponse(body, status_code=status_code, headers=_NO_STORE)
+
+
+# Not "signed in" yet: the code is exchanged after this; the drawer says how
+# it went.
+SIGNED_IN_PAGE = "Finishing the sign-in — go back to the app."
+NOT_COMPLETED_PAGE = "The sign-in wasn't completed. You can close this tab."
+UNKNOWN_SIGN_IN_PAGE = "This sign-in isn't waiting any more. You can close this tab."
+
+
+@app.get(mcp_oauth.SIGN_IN_PATH + "/{flow_id}")
+def open_sign_in(flow_id: str) -> Response:
+    """Send the browser on to the company's sign-in page of a sign-in that
+    waits on it (checked: https, on the authorization server discovered).
+    The page's URL is never stored or shown; this link carries only the
+    flow's id."""
+    opened = mcp_oauth.open_sign_in(flow_id)
+    if opened is None:
+        return _sign_in_page(UNKNOWN_SIGN_IN_PAGE, 404)
+    url, cookie, nonce = opened
+    # Single use. The redirect necessarily carries the sign-in's `state` to
+    # the browser (OAuth needs it there); the nonce cookie ties the callback
+    # to this browser (login CSRF).
+    response = RedirectResponse(url, status_code=302, headers=_NO_STORE)
+    response.set_cookie(
+        cookie,
+        nonce,
+        max_age=int(mcp_oauth.SIGN_IN_TIMEOUT_SECONDS) + 60,
+        path="/api/oauth",
+        httponly=True,
+        samesite="lax",
+    )
+    return response
+
+
+@app.get(mcp_oauth.CALLBACK_PATH)
+def oauth_callback(request: Request) -> HTMLResponse:
+    """Where the company sends the browser after you approve. Resolves the
+    sign-in only for a known, pending `state`; anything else is a 400.
+    Never echoes, logs or redirects with the code or the state."""
+    query = request.query_params
+    state, code, error = query.get("state"), query.get("code"), query.get("error")
+    if not mcp_oauth.complete(state, code, error, dict(request.cookies)):
+        return _sign_in_page(UNKNOWN_SIGN_IN_PAGE, 400)
+    page = _sign_in_page(NOT_COMPLETED_PAGE if error or not code else SIGNED_IN_PAGE, 200)
+    for name in request.cookies:
+        if name.startswith("cw_sign_in_"):
+            page.delete_cookie(name, path="/api/oauth")
+    return page
 
 
 # ---- Story 4.3b: keep a found server --------------------------------------

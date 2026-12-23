@@ -290,7 +290,7 @@ export default function KeepServerDialog({
                       ))}
                     </ul>
                   )}
-                  {[preview.method_note, preview.backup_note]
+                  {[preview.sign_in_note, preview.method_note, preview.backup_note]
                     .filter((note): note is string => !!note)
                     .map((note) => (
                       <p key={note} data-testid="keep-note" className="mt-space-2 text-text2 dark:text-text2-dark">

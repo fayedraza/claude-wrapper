@@ -493,8 +493,10 @@ def test_a_listed_server_row_says_what_it_needs_and_where_to_sign_up(claude_dir:
 
     assert (item.official, item.official_line) == ("notion.com", "official · Notion's server at mcp.notion.com")
     assert item.access_need == "Needs a Notion sign-in" and item.signup_url == "https://notion.com"
-    assert item.sign_in_note == "Needs a Notion sign-in, which this app can't do yet"
-    assert item.needs_sign_in and not item.pre_approved and item.version is None
+    # Story 4.3f: tickable, ticked when chosen, with a warning.
+    assert item.sign_in_note is None
+    assert item.sign_in_warning == "You'll be asked to sign in to Notion when the agent needs it."
+    assert item.needs_sign_in and item.pre_approved and item.version is None
     assert [o.title for o in item.without_official] == ["evernote"]
 
 
@@ -505,11 +507,12 @@ def test_a_listed_server_that_needs_no_sign_in_is_ticked(claude_dir: Path) -> No
     assert item.signup_url == "https://huggingface.co"
 
 
-def test_approving_a_listed_server_that_signs_you_in_is_refused(project_root: Path) -> None:
+def test_approving_a_listed_server_that_signs_you_in_keeps_it_with_every_tool(project_root: Path) -> None:
     bp = _bp(_node(_listed("slack")))
 
-    with pytest.raises(PreflightValidationError, match="needs a sign-in this app can't do yet"):
-        apply_decisions(bp, [PreflightDecision(agent_id="main", node_id="notes", approved=True)], project_root, model="m")
+    approved = apply_decisions(bp, [PreflightDecision(agent_id="main", node_id="notes", approved=True, tools=["x"])], project_root, model="m")
+    (node,) = approved.agents[0].nodes
+    assert node.mcp_server.auth == "oauth-client" and node.mcp_server.tools == [] and not node.mcp_server.tools_chosen
     rejected = apply_decisions(bp, [PreflightDecision(agent_id="main", node_id="notes", approved=False)], project_root, model="m")
     assert rejected.agents[0].nodes == []
 

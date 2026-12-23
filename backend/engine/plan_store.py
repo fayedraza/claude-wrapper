@@ -131,10 +131,10 @@ def _sign_in_key(plan_id: str) -> str:
 
 
 def save_sign_in_needed(client: redis.Redis, plan_id: str, server: str) -> None:
-    """Story 4.3d: listing a found server for this plan asked for a sign-in
-    this app can't do yet. Kept with the plan (same lifetime), so after a
-    restart, or once the in-memory listing expires, its row stays unticked
-    and it isn't asked again."""
+    """Story 4.3d: listing a found server for this plan asked for a sign-in.
+    Kept with the plan (same lifetime), so after a restart, or once the
+    in-memory listing expires, it isn't asked again; Story 4.3f: approved,
+    it signs you in during the run."""
     key = _sign_in_key(plan_id)
     with redis_call():
         client.hset(key, mapping={server: "1"})

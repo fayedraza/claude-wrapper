@@ -25,6 +25,13 @@ only (`dynamic_tools.credentials`), then wakes it; "continue without"
 does the same, marking the server skipped for the run. When the run ends or
 is stopped its credentials can't be used again; they are held for its Keep
 offer only, then cleared (Story 4.3b).
+
+Sign-in (Story 4.3f): a personal token or your app's client ID (and
+secret) is given the same way, never held for a Keep offer. An agent
+waiting on a sign-in is nudged (`StopSignal.nudge`) whenever the sign-in
+changes, and goes on by itself once signed in. "Continue without it" ends
+the run's flow for that server; Stop, and the run ending, end every flow of
+the run and drop its tokens.
 """
 
 from __future__ import annotations
@@ -36,7 +43,7 @@ from collections.abc import Callable, Iterable, Mapping
 
 import redis
 
-from dynamic_tools import credentials
+from dynamic_tools import credentials, oauth
 
 from .errors import (
     AgentNotInTroubleError,
@@ -69,6 +76,18 @@ MAX_SETUP_BODY_BYTES = 64 * 1024
 WAITING_SETUP_MESSAGE = "This agent is waiting for a server's key, not an answer."
 
 
+class _Nudged:
+    """`StopSignal.await_decision`'s answer when only nudged."""
+
+    def __repr__(self) -> str:
+        return "NUDGED"
+
+
+NUDGED = _Nudged()
+
+SIGN_IN_ONLY_MESSAGE = "Sign in with the link, or continue without this server."
+
+
 class SetupValuesError(ValueError):
     """The credentials given don't match what the server needs. The
     message never includes a value."""
@@ -91,6 +110,8 @@ class StopSignal:
         self._decided = threading.Event()
         self._waiting = False
         self._guidance = ""
+        # Story 4.3f: woken by a sign-in changing, not by a decision.
+        self._nudged = False
 
     @property
     def stopped(self) -> bool:
@@ -117,6 +138,7 @@ class StopSignal:
         with self._lock:
             self._decided.clear()
             self._guidance = ""
+            self._nudged = False
             self._waiting = True
             if self._stopped:
                 self._decided.set()
@@ -126,21 +148,40 @@ class StopSignal:
         with self._lock:
             self._waiting = False
 
-    def await_decision(self) -> str | None:
+    def await_decision(self) -> str | _Nudged | None:
         """Wait, with no time limit, for a push or a stop. The guidance
-        pushed, or None if the agent was stopped."""
+        pushed, or None if the agent was stopped. Story 4.3f: `NUDGED` if
+        only nudged; the agent then still waits (a push may follow)."""
         self._decided.wait()
         with self._lock:
+            if self._stopped:
+                self._waiting = False
+                return None
+            if self._nudged:
+                self._nudged = False
+                self._decided.clear()
+                return NUDGED
             self._waiting = False
-            return None if self._stopped else self._guidance
+            return self._guidance
 
     def push(self, guidance: str) -> bool:
         """Wake the waiting agent with `guidance` (or an answer). False if it
         isn't waiting."""
         with self._lock:
+            if not self._waiting or self._stopped or (self._decided.is_set() and not self._nudged):
+                return False
+            self._nudged = False
+            self._guidance = guidance
+            self._decided.set()
+            return True
+
+    def nudge(self) -> bool:
+        """Story 4.3f: wake the waiting agent to look again (its sign-in
+        changed), without deciding anything. False if it isn't waiting."""
+        with self._lock:
             if not self._waiting or self._stopped or self._decided.is_set():
                 return False
-            self._guidance = guidance
+            self._nudged = True
             self._decided.set()
             return True
 
@@ -186,10 +227,12 @@ def register(run_id: str, control: RunControl) -> None:
 
 def unregister(run_id: str) -> None:
     """The run ended: its credentials can't be used any more (Story 4.3a)
-    and are held for its Keep offer only, then cleared (Story 4.3b)."""
+    and are held for its Keep offer only, then cleared (Story 4.3b). Its
+    sign-ins end, and their tokens go (Story 4.3f)."""
     with _controls_lock:
         _controls.pop(run_id, None)
     credentials.end_run(run_id)
+    oauth.end_run(run_id)
 
 
 def _control(run_id: str) -> RunControl | None:
@@ -413,17 +456,32 @@ def give_setup(
             raise AgentNotWaitingError(NOT_WAITING_SETUP_MESSAGE)
         if values is None:
             return
+        if setup.kind in ("oauth", "oauth-client") and not setup.needs:
+            # Story 4.3f: a sign-in is done in the browser, never here.
+            raise SetupValuesError(SIGN_IN_ONLY_MESSAGE)
         names = {need.name for need in setup.needs}
-        if set(values) != names or any(not isinstance(v, str) or not v.strip() for v in values.values()):
+        required = {need.name for need in setup.needs if not need.optional}
+        if not set(values) <= names or not required <= set(values):
             raise SetupValuesError("Fill in every field, or continue without this server.")
+        if any(not isinstance(v, str) for v in values.values()) or any(not values[n].strip() for n in required):
+            raise SetupValuesError("Fill in every field, or continue without this server.")
+        kinds[0] = setup.kind
+
+    # Story 4.3f: the pause's kind, once checked.
+    kinds: list[str] = ["keys"]
 
     def keep() -> None:
         key = (server, scope)
         try:
             if values is None:
                 credentials.skip(run_id, key)
+                # Story 4.3f: its sign-in, if one is running, ends.
+                oauth.cancel(run_id, key)
             else:
-                credentials.give(run_id, key, {name: value.strip() for name, value in values.items()})
+                given = {name: value.strip() for name, value in values.items() if value.strip()}
+                # Story 4.3f: a token or client details are never held for
+                # a Keep offer.
+                credentials.give(run_id, key, given, hold=kinds[0] == "keys")
         except credentials.RunNotOpenError:
             raise AgentNotWaitingError(RESTARTED_SETUP_MESSAGE) from None
 
@@ -484,3 +542,5 @@ def stop_run(client: redis.Redis, run_id: str) -> RunView:
         # Its agents may still be stopping: every value given stays
         # registered with scrubbing until the run's thread ends.
         credentials.end_run(run_id, final=False)
+        # Story 4.3f: its sign-ins end now, and their tokens go.
+        oauth.end_run(run_id, final=False)

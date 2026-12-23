@@ -36,6 +36,16 @@ const RunCanvas = dynamic(() => import("@/components/canvas/RunCanvas"), {
 });
 
 /** Status notes under a row; telemetry has its own line. */
+
+/** Story 4.3f: what a setup pause waits on, in a few words. */
+function setupNeed(setup: NonNullable<RunAgentView["setup"]>): string {
+  const title = setup.title || setup.server;
+  if (setup.kind === "token") return `${title} needs a token from you`;
+  if (setup.kind === "oauth-client" && setup.needs.length > 0) return `${title} needs your app's client ID`;
+  if (setup.kind === "oauth" || setup.kind === "oauth-client") return `sign in to ${title}`;
+  return `${setup.server} needs a key from you`;
+}
+
 function agentMeta(agent: RunAgentView): string[] {
   const meta: string[] = [];
   if (agent.status === "completed" || agent.status === "failed") meta.push("Finished, nothing to stop");
@@ -64,7 +74,7 @@ function summaryLine(agent: RunAgentView): string {
       return agent.error ?? "Not run.";
     case "waiting_input":
       // Story 4.3a: waiting on a found MCP server's credentials.
-      if (agent.setup && !agent.question) return `Needs setup: ${agent.setup.server} needs a key from you`;
+      if (agent.setup && !agent.question) return `Needs setup: ${setupNeed(agent.setup)}`;
       return `Blocked on a decision: ${agent.question || agent.responsibility}`;
     case "trouble":
       return `Needs your decision: ${agent.trouble_reason || agent.responsibility}`;

@@ -179,10 +179,23 @@ class UnavailableServer(BaseModel):
     reason_kind: UnavailableReason
 
 
+# Story 4.3f: what the setup pause asks for. keys: a found server's
+# credentials (4.3a). token: a personal token. oauth-client: an app's
+# client ID (and secret), then a sign-in. oauth: a sign-in.
+SetupKind = Literal["keys", "token", "oauth-client", "oauth"]
+
+
 class AgentSetup(BaseModel):
     """A found MCP server an agent waits on credentials for (Story 4.3a):
     which credentials (names and descriptions, never values) and where to
-    get them. `error` says why the last ones were rejected."""
+    get them. `error` says why the last ones were rejected.
+
+    Story 4.3f: a company's own hosted server may instead need a token, an
+    app's client ID, or a sign-in in the browser (`kind`). `sign_in_url`
+    is this app's own link that sends the browser on to the company's
+    sign-in page (never that page's URL, which carries the sign-in's
+    `state`), once known; `redirect_uri` is the address to add to your own
+    app. Never a value, a code or a token."""
 
     server: str
     scope: str
@@ -190,6 +203,12 @@ class AgentSetup(BaseModel):
     repo_url: str | None = None
     website_url: str | None = None
     error: str | None = None
+    kind: SetupKind = "keys"
+    title: str | None = None
+    sign_in_url: str | None = None
+    redirect_uri: str | None = None
+    signup_url: str | None = None
+    docs_url: str | None = None
 
 
 class RunAgentView(BaseModel):
