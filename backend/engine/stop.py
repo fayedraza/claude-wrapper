@@ -465,9 +465,17 @@ def give_setup(
             raise SetupValuesError("Fill in every field, or continue without this server.")
         if any(not isinstance(v, str) for v in values.values()) or any(not values[n].strip() for n in required):
             raise SetupValuesError("Fill in every field, or continue without this server.")
-        kinds[0] = setup.kind
+        if setup.custom:
+            # Story 4.4 review: a key goes into an HTTP header or query.
+            from dynamic_tools.custom.build import key_problem
 
-    # Story 4.3f: the pause's kind, once checked.
+            problem = next((p for p in (key_problem(v.strip()) for v in values.values()) if p), None)
+            if problem:
+                raise SetupValuesError(problem)
+        kinds[0] = "custom" if setup.custom else setup.kind
+
+    # Story 4.3f: the pause's kind, once checked (Story 4.4: "custom" for a
+    # custom server's key, which is never held either).
     kinds: list[str] = ["keys"]
 
     def keep() -> None:

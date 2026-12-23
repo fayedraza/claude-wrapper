@@ -363,6 +363,11 @@ def test_checklist_endpoint(api_client, mixed_blueprint, claude_dir, fake_redis)
         "without_official": [],
         "not_offered": False,
         "not_offered_note": None,
+        # Story 4.4.
+        "custom_server": False,
+        "key_note": None,
+        "how_to_get": None,
+        "falls_short": None,
     }
 
 

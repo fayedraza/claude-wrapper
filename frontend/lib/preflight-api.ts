@@ -145,6 +145,15 @@ export interface PreflightItem {
   /** A community server a plan from before holds: it can't be ticked. */
   not_offered?: boolean;
   not_offered_note?: string | null;
+  /** Story 4.4: a custom server this app built with FastMCP, never
+   * pre-approved. `source_label` is "custom: built with FastMCP · calls
+   * <host>"; `tools` are its spec's. `key_note` says it asks for an API
+   * key during the run, `how_to_get` how to get one, `signup_url` (https)
+   * where. `falls_short`: why one of your own servers was passed over. */
+  custom_server?: boolean;
+  key_note?: string | null;
+  how_to_get?: string | null;
+  falls_short?: string | null;
 }
 
 /** Story 4.3e: a service considered that has no official MCP server. */
@@ -154,8 +163,9 @@ export interface OtherService {
   checked: boolean;
 }
 
-/** Story 4.3e: a capability with no official MCP server. A custom FastMCP
- * server will be built for its API (Story 4.4); it can't be ticked. */
+/** Story 4.3e: a capability with no official MCP server. Story 4.4: shown
+ * only when no custom server was built for it (`note` says why); it can't
+ * be ticked. */
 export interface CustomServer {
   need: string;
   service: string;
@@ -167,6 +177,8 @@ export interface CustomServer {
   reason: string;
   /** The other services considered, which have no official server either. */
   without_official: OtherService[];
+  /** Story 4.4: why one of your own servers was passed over for it. */
+  falls_short?: string | null;
 }
 
 export interface PreflightAgentGroup {
@@ -190,6 +202,14 @@ export interface PreflightDecision {
   approved: boolean;
   /** Story 4.3a, a found server listed in Pre-Flight: the tools ticked. */
   tools?: string[];
+}
+
+/** Story 4.4: a custom server's validated tool spec, read only. */
+export interface CustomSpecView {
+  server: string;
+  host: string;
+  /** spec.json as text. */
+  spec: string;
 }
 
 /** Story 4.3a: what ticking a found server lists. */
@@ -247,4 +267,27 @@ export async function listFoundTools(
     throw new Error(await readErrorMessage(response, `Listing its tools failed (${response.status}).`));
   }
   return (await response.json()) as FoundTools;
+}
+
+/** Story 4.4: "View spec" -- a custom server's validated spec.json, from
+ * the stored plan. Read only. */
+export async function getCustomSpec(
+  planId: string,
+  agentId: string,
+  nodeId: string,
+  signal?: AbortSignal
+): Promise<CustomSpecView> {
+  const response = await apiFetch(
+    `${API_BASE_URL}/api/preflight/custom-spec`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ plan_id: planId, agent_id: agentId, node_id: nodeId }),
+    },
+    { signal, mutates: false }
+  );
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response, `Loading its spec failed (${response.status}).`));
+  }
+  return (await response.json()) as CustomSpecView;
 }

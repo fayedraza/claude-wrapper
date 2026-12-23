@@ -125,7 +125,8 @@ test.describe('Settings: Search the MCP Registry', () => {
 
     await toggle.click();
     await expect(toggle).toHaveAttribute('aria-checked', 'false');
-    expect(saved).toEqual([{ registry_search: false }]);
+    // Story 4.4: both settings are saved together.
+    expect(saved).toEqual([{ registry_search: false, build_custom_servers: true }]);
   });
 });
 

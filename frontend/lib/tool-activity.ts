@@ -56,7 +56,7 @@ export function toolCounts(agent: RunAgentView): string[] {
 
 export interface ServerInUse {
   name: string;
-  /** Existing today; "custom" arrives with Story 4.4. */
+  /** "custom" for a server this app built with FastMCP (Story 4.4). */
   origin: "existing" | "custom";
 }
 
@@ -64,14 +64,14 @@ export interface ServerInUse {
  * current or last call couldn't use (`unavailable_servers`). */
 export function serversInUse(agent: RunAgentView): ServerInUse[] {
   const unavailable = agent.unavailable_servers ?? [];
-  const names = new Set<string>();
+  const names = new Map<string, ServerInUse["origin"]>();
   for (const node of agent.nodes) {
     const server = node.mcp_server;
     if (!server) continue;
     if (unavailable.some((u) => u.server === server.name && u.scope === server.scope)) continue;
-    names.add(server.name);
+    if (!names.has(server.name)) names.set(server.name, server.origin === "custom" ? "custom" : "existing");
   }
-  return [...names].map((name) => ({ name, origin: "existing" }));
+  return [...names].map(([name, origin]) => ({ name, origin }));
 }
 
 export interface McpLine {

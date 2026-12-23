@@ -247,4 +247,6 @@ def test_only_servers_shown_to_the_planner_can_be_proposed(project_root: Path, m
         "found": 4,
         "second_pass": "done",
         "used_found": True,
+        # Story 4.4: no custom server was needed.
+        "custom": 0,
     }

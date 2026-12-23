@@ -1,6 +1,7 @@
 """The app's own settings, kept in `~/.claude-wrapper/settings.json`
-(Story 4.3a): for now, whether planning may search the public MCP Registry
-for a missing capability (on by default, developer decision 2026-12-21).
+(Story 4.3a): whether planning may search the public MCP Registry for a
+missing capability (on by default, developer decision 2026-12-21), and
+(Story 4.4) whether it may build custom MCP servers (on by default).
 
 Written atomically (a temporary file moved into place) under a lock shared
 by every process, as `projects.json` is (`store.py`). A damaged file is
@@ -30,6 +31,10 @@ class AppSettingsError(Exception):
 class AppSettings(BaseModel):
     # Search the official MCP Registry when no server of your own fits.
     registry_search: bool = True
+    # Story 4.4: build a custom MCP server (FastMCP, from a tool spec Claude
+    # writes) when a service has no official one, or one of yours falls
+    # short.
+    build_custom_servers: bool = True
 
 
 def settings_path() -> Path:
@@ -96,6 +101,18 @@ def _save(data: AppSettings) -> None:
 def save(data: AppSettings) -> AppSettings:
     try:
         with _locked():
+            _save(data)
+            return data
+    except OSError as exc:
+        raise AppSettingsError(f"The settings could not be saved: {exc.strerror or exc}.") from exc
+
+
+def update(changes: dict) -> AppSettings:
+    """Story 4.4: save `changes` over the saved settings (others kept)."""
+    try:
+        with _locked():
+            data = _read().model_copy(update=changes)
+            data = AppSettings.model_validate(data.model_dump())
             _save(data)
             return data
     except OSError as exc:

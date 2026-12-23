@@ -89,6 +89,7 @@ from brain.settings_router.models import (
 from brain.settings_router.router import SettingsPathError, classify_request
 from brain.settings_router.summary import get_current_configuration
 from dynamic_tools import credentials as mcp_credentials
+from dynamic_tools.custom import build as custom_build
 from dynamic_tools import keep as mcp_keep
 from dynamic_tools import processes as mcp_processes
 from dynamic_tools import oauth as mcp_oauth
@@ -131,6 +132,7 @@ from engine.plan_store import (
     load_registry_notes,
     load_resume_note,
     load_sign_in_needed,
+    new_plan_id,
     save_found_tools,
     save_plan,
     save_sign_in_needed,
@@ -197,6 +199,13 @@ async def lifespan(app_: FastAPI) -> AsyncIterator[None]:
             logger.warning("Removed %d unfinished clone(s) left by a restart: %s", len(cleaned), ", ".join(cleaned))
     except Exception as exc:  # noqa: BLE001 -- startup must not depend on it
         logger.warning("Could not clean up unfinished clones at startup: %s", exc)
+    try:
+        # Story 4.4: custom servers of plans that have expired.
+        removed = await anyio.to_thread.run_sync(custom_build.sweep)
+        if removed:
+            logger.info("Removed the custom MCP servers of %d expired plan(s)", removed)
+    except Exception as exc:  # noqa: BLE001 -- startup must not depend on it
+        logger.warning("Could not remove expired custom MCP servers: %s", type(exc).__name__)
     # Story 4.3e: the built-in list of official servers, checked now: an
     # invalid one is logged loudly and treated as empty.
     listed = official_list.servers()
@@ -428,6 +437,16 @@ def get_registry_search() -> RegistrySearch:
     it, so they never reach the real registry. Story 4.3e: only service
     words are searched, and only official servers are kept."""
     return mcp_registry.search_sync
+
+
+CustomBuilder = Callable[..., list[custom_build.CustomOutcome]]
+
+
+def get_custom_builder() -> CustomBuilder:
+    """Story 4.4: how planning builds custom MCP servers (a spec call to
+    Claude per server, then a local start to list its tools). Tests may
+    override it."""
+    return custom_build.build_all
 
 
 def get_run_launcher() -> Launcher:
@@ -763,6 +782,7 @@ def decompose(
     model: ResolvedModel = Depends(get_model),
     redis_client: redis.Redis = Depends(get_redis),
     registry_search: RegistrySearch = Depends(get_registry_search),
+    build_servers: CustomBuilder = Depends(get_custom_builder),
 ) -> PlannedBlueprint:
     """Story 2.1: decompose a submitted intent into a `DagBlueprint` preview
     (main orchestrator + subagents). Story 3.1b: the blueprint is stored
@@ -784,6 +804,14 @@ def decompose(
     reached, Pre-Flight says so. Story 4.3e: services the built-in list of
     official servers knows are never searched (the list is used even with
     registry search off), and only official servers are offered.
+
+    Story 4.4: with "Build custom servers" on (Settings), a capability with
+    no official server, or one your server falls short of, gets a custom
+    FastMCP server: one more Claude call per server writes its tool spec
+    (from the sanitised words only), and it is started locally to list its
+    tools (no call to the service). Its files are kept under
+    `~/.claude-wrapper/servers/<plan_id>/` and removed when the plan
+    expires.
     """
     project_root = claude_dir.parent.resolve()
     # Check the plan store first, so a down Redis costs no Claude call.
@@ -793,7 +821,17 @@ def decompose(
     if not payload.intent.strip():
         raise MetaPlannerValidationError("intent must not be blank")
     mcp_servers = _servers_for_planning(project_root)
-    searching = app_settings.load().registry_search
+    settings = app_settings.load()
+    searching = settings.registry_search
+    plan_id = new_plan_id()
+    try:
+        custom_build.sweep()
+    except OSError as exc:
+        logger.warning("Could not remove expired custom MCP servers: %s", type(exc).__name__)
+
+    def build_custom(requests: list[custom_build.CustomRequest]) -> list[custom_build.CustomOutcome]:
+        taken = [server.name for server in mcp_servers]
+        return build_servers(client, model.model, plan_id, requests, taken, project_root)
     outcome: dict = {"searched": False, "off": False, "unreachable": False, "partial": False}
     report: dict = {}
 
@@ -827,15 +865,29 @@ def decompose(
             mcp_servers=mcp_servers,
             find_servers=find_servers,
             report=report,
+            build_custom=build_custom,
+            custom_off=not settings.build_custom_servers,
         )
     except MetaPlannerLLMError as exc:
+        custom_build.remove_plan(plan_id)
         message = model_rejection_message(exc.__cause__, model) if exc.__cause__ else None
         if message is None:
             raise
         raise MetaPlannerLLMError(message) from exc
-    plan_id = save_plan(
-        redis_client, blueprint, project_root=project_root, registry_notes=_registry_notes(outcome, report)
-    )
+    except BaseException:
+        custom_build.remove_plan(plan_id)
+        raise
+    try:
+        save_plan(
+            redis_client,
+            blueprint,
+            project_root=project_root,
+            registry_notes=_registry_notes(outcome, report),
+            plan_id=plan_id,
+        )
+    except BaseException:
+        custom_build.remove_plan(plan_id)
+        raise
     return PlannedBlueprint(**blueprint.model_dump(), plan_id=plan_id)
 
 
@@ -977,6 +1029,35 @@ async def preflight_found_tools(
         lambda: save_found_tools(redis_client, payload.plan_id, server.name, listing.tools)
     )
     return FoundTools(status="listed", tools=listing.tools, tools_truncated=listing.truncated)
+
+
+class CustomSpecRequest(BaseModel):
+    plan_id: str
+    agent_id: str
+    node_id: str
+
+
+class CustomSpecView(BaseModel):
+    server: str
+    host: str
+    # The validated spec.json, as text.
+    spec: str
+
+
+@app.post("/api/preflight/custom-spec", response_model=CustomSpecView)
+def preflight_custom_spec(payload: CustomSpecRequest, redis_client: redis.Redis = Depends(get_redis)) -> CustomSpecView:
+    """Story 4.4: "View spec" -- a custom server's validated tool spec,
+    read only, from the stored plan (never from the client). It holds no
+    key: the key is asked for during the run."""
+    plan = load_plan(redis_client, payload.plan_id)
+    node = next(
+        (n for a in plan.agents if a.node_id == payload.agent_id for n in a.nodes if n.node_id == payload.node_id),
+        None,
+    )
+    server = node.mcp_server if node is not None else None
+    if server is None or server.origin != "custom" or server.custom is None:
+        raise PreflightValidationError(f"Agent {payload.agent_id!r} has no custom server {payload.node_id!r}")
+    return CustomSpecView(server=server.name, host=server.custom.host, spec=server.custom.as_json())
 
 
 @app.post("/api/runs", response_model=StartRunResponse)
@@ -1404,8 +1485,9 @@ def read_app_settings() -> AppSettings:
 @app.put("/api/app-settings", response_model=AppSettings)
 def write_app_settings(payload: AppSettings) -> AppSettings:
     """Story 4.3a: save the app's own settings to
-    `~/.claude-wrapper/settings.json`, atomically."""
-    return app_settings.save(payload)
+    `~/.claude-wrapper/settings.json`, atomically. Story 4.4: a setting
+    left out keeps its saved value."""
+    return app_settings.update(payload.model_dump(include=payload.model_fields_set))
 
 
 @app.post("/api/settings/apply")

@@ -13,12 +13,15 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from .custom.spec import CustomSpec
+
 # Story 4.3a: `run` is a server found in the MCP Registry, approved for one
 # run only.
 ServerScope = Literal["project", "local", "user", "managed", "run"]
 # existing: the developer's own configuration. registry: found in the
-# public MCP Registry, not installed (Story 4.3a).
-ServerOrigin = Literal["existing", "registry"]
+# public MCP Registry, not installed (Story 4.3a). custom: built by this
+# app with FastMCP for a service's API, from a validated spec (Story 4.4).
+ServerOrigin = Literal["existing", "registry", "custom"]
 ServerTransport = Literal["local", "remote"]
 # available: started and its tools listed. not_approved: a project server
 # Claude Code hasn't approved. blocked: denied by the organisation's
@@ -145,6 +148,13 @@ class ServerSummary(BaseModel):
     # there, and only those are offered (Story 4.3a). False: every tool
     # it lists when it starts is offered.
     tools_chosen: bool = False
+    # Story 4.4, a custom server: the validated spec the fixed FastMCP
+    # template serves (data only, never code), and the plan it was built
+    # for (its files are under `~/.claude-wrapper/servers/<plan>/<name>/`).
+    # `tools` are the spec's tools. Its key, if it needs one, is the
+    # `CUSTOM_API_KEY` setup need, asked for during the run.
+    custom: CustomSpec | None = None
+    custom_plan: str | None = None
 
 
 class ConfiguredServer(BaseModel):

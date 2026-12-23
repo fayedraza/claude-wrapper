@@ -83,9 +83,12 @@ REGISTRY_UNUSED_NOTE = "Servers were found online, but the plan doesn't use them
 REGISTRY_PASS_FAILED_NOTE = "Found servers couldn't be considered"
 POLICY_BLOCKED_NOTE = "Blocked by your organisation's policy"
 # Story 4.3e: the placeholder row for a capability with no official server.
-CUSTOM_SERVER_NOTE = (
-    "no official MCP server; a custom FastMCP server will be built for its API (coming in Story 4.4)"
-)
+# Story 4.4: a custom server is built in its place; the placeholder stays
+# only when none was, saying why.
+CUSTOM_SERVER_NOTE = "no official MCP server, and no custom server was built for it"
+CUSTOM_OFF_NOTE = "Building custom servers is off in Settings"
+# Story 4.4: a custom server this app built with FastMCP.
+CUSTOM_LABEL = "custom: built with FastMCP"
 # A saved MCP grant pre-approves a server by name only from these scopes:
 # a project's `.mcp.json` could reuse the name of a server you trust.
 GRANT_SCOPES = frozenset({"user", "local"})
@@ -184,6 +187,16 @@ class PreflightItem(BaseModel):
     # ticked or approved, and never runs.
     not_offered: bool = False
     not_offered_note: str | None = None
+    # Story 4.4, a custom server this app built with FastMCP: never
+    # pre-approved. `source_label` is "custom: built with FastMCP · calls
+    # <host>"; `tools` are its spec's (flagged when not GET); `key_note`
+    # says it asks for an API key during the run, `how_to_get` how to get
+    # one, and `signup_url` (https) where. `falls_short` is why one of
+    # your own servers was passed over for it.
+    custom_server: bool = False
+    key_note: str | None = None
+    how_to_get: str | None = None
+    falls_short: str | None = None
 
 
 class OtherService(BaseModel):
@@ -209,6 +222,8 @@ class CustomServer(BaseModel):
     reason: str
     # The other services considered, which have no official server either.
     without_official: list[OtherService] = []
+    # Story 4.4: why one of your own servers was passed over for it.
+    falls_short: str | None = None
 
 
 class PreflightAgentGroup(BaseModel):
@@ -336,8 +351,25 @@ def _policy_blocks(server: ServerSummary) -> bool:
     return policy.blocks(server.name, None, install.remote_url)
 
 
+def falls_short_line(choice: ServiceChoice) -> str | None:
+    """Story 4.4: "Your <server> server was passed over: it has no <missing>"."""
+    if choice.falls_short is None:
+        return None
+    return f"Your {choice.falls_short.server} server was passed over: it has no {choice.falls_short.missing}"
+
+
+def _placeholder_note(choice: ServiceChoice) -> str:
+    if choice.custom_off:
+        return CUSTOM_OFF_NOTE
+    if choice.custom_problem:
+        return f"Couldn't build a custom server for {choice.title}: {choice.custom_problem}"
+    return CUSTOM_SERVER_NOTE
+
+
 def custom_servers(choices: list[ServiceChoice]) -> list[CustomServer]:
-    """Story 4.3e: a placeholder row per capability with no official server."""
+    """Story 4.3e: a placeholder row per capability with no official
+    server. Story 4.4: only where no custom server was built (the note says
+    why), and where one of your servers falls short and none was built."""
     return [
         CustomServer(
             need=choice.need,
@@ -345,13 +377,56 @@ def custom_servers(choices: list[ServiceChoice]) -> list[CustomServer]:
             title=choice.title,
             named=choice.named,
             label=f"custom: {choice.title}",
-            note=CUSTOM_SERVER_NOTE,
-            reason=choice.reason,
+            note=_placeholder_note(choice),
+            reason=choice.reason if choice.server is None else f"{choice.title}'s own server was chosen for {choice.need}.",
             without_official=_others(choice.without_official),
+            falls_short=falls_short_line(choice),
         )
         for choice in choices
-        if choice.server is None
+        if choice.custom_server is None and (choice.server is None or choice.falls_short is not None)
     ]
+
+
+def key_note(server: ServerSummary) -> str | None:
+    """Story 4.4: what a custom server asks for during the run."""
+    if server.custom is None or not server.custom.needs_key:
+        return None
+    return f"You'll be asked for a{_an(server.service_title or server.name)} {server.service_title or server.name} API key when the agent needs it"
+
+
+def _an(title: str) -> str:
+    return "n" if title[:1].lower() in "aeiou" else ""
+
+
+def _custom_fields(server: ServerSummary, node: Node, choices: list[ServiceChoice]) -> dict:
+    """Story 4.4: a custom server's row."""
+    from dynamic_tools.custom import build as custom_build
+
+    spec = server.custom
+    assert spec is not None
+    link = spec.auth.signup_url or spec.docs_url
+    try:
+        blocked = current_policy().blocks(server.name, custom_build.command_of(server), None)
+    except ValueError:
+        blocked = False
+    choice = next((c for c in choices if c.custom_server == server.name), None)
+    return {
+        "custom_server": True,
+        "source_label": f"{CUSTOM_LABEL} · calls {spec.host}",
+        "scope": server.scope,
+        "capability": server.capability,
+        "reason": node.reason or NO_REASON_GIVEN,
+        "recommendation": server.recommendation,
+        "host": spec.host,
+        "tools": server.tools,
+        "setup_needs": server.setup_needs,
+        "uses_credentials": bool(server.setup_needs),
+        "key_note": key_note(server),
+        "how_to_get": spec.auth.how_to_get or None if spec.needs_key else None,
+        "signup_url": link if link and link.startswith("https://") else None,
+        "blocked_by_policy": blocked,
+        "falls_short": falls_short_line(choice) if choice is not None else None,
+    }
 
 
 def _others(mentions) -> list[OtherService]:
@@ -480,7 +555,13 @@ def build_checklist(
             server = node.mcp_server if kind == "mcp" else None
             server_fields: dict = {}
             blocked_item = False
-            if server is not None and server.origin == "registry":
+            if server is not None and server.origin == "custom":
+                # Story 4.4: built by this app, never pre-approved (code the
+                # app built itself is never ticked for you), no grant applies.
+                saved_grant = False
+                blocked_item = True
+                server_fields = _custom_fields(server, node, blueprint.service_choices)
+            elif server is not None and server.origin == "registry":
                 # Found online: never pre-approved (it is still tickable),
                 # no grant applies, and nothing to re-check until it is
                 # ticked.

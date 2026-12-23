@@ -40,6 +40,11 @@ before any Claude call, so the agent can ask for them again.
 Story 4.3f: a company's own hosted server that signs you in starts with
 the run's personal token (`Authorization: Bearer`) or its sign-in
 (`oauth.provider_for`, memory only); refused, the agent asks again.
+
+Story 4.4: a custom server (origin `custom`) runs the fixed FastMCP
+template on the plan's validated spec, with the backend's own Python, and
+the key given for this run in `CUSTOM_API_KEY` only (`custom.build`). Only
+the spec's tools are offered.
 """
 
 from __future__ import annotations
@@ -521,14 +526,51 @@ class ToolBox:
             return None
         return config
 
+    def _custom_config(self, summary: ServerSummary, policy: Policy) -> ServerConfig | None:
+        """Story 4.4: a custom server's config, from the plan's spec and
+        the key given for this run; None (recorded) if it can't start."""
+        from .custom import build as custom_build
+
+        key = (summary.name, summary.scope)
+        why = credentials.skip_reason(self._run_id, key)
+        if why is not None:
+            self._unavailable(key, f"{summary.name} wasn't used: {why}", SKIPPED)
+            return None
+        given = credentials.get(self._run_id, key) or {}
+        missing = [n.name for n in summary.setup_needs if not given.get(n.name)]
+        if missing:
+            self._unavailable(key, f"{summary.name} wasn't started: it needs {', '.join(missing)}", FAILED_TO_START)
+            return None
+        try:
+            config = custom_build.server_config(
+                summary, given.get(custom_build.KEY_ENV), policy.blocks, self._project_root
+            )
+        except (OSError, ValueError) as exc:
+            self._unavailable(
+                key, f"{summary.name} wasn't started: its spec or files aren't valid ({type(exc).__name__})", FAILED_TO_START
+            )
+            return None
+        self._used[key] = given or None
+        record = without_starting(config)
+        if record is not None:
+            self._unavailable(key, f"{summary.name} wasn't started: {record.reason}", FAILED_TO_START)
+            return None
+        return config
+
     def _resolve(self) -> list[ServerConfig]:
         configs = configured_servers(self._project_root)
         by_key = {(c.name, c.scope): c for c in configs}
         wanted: list[ServerConfig] = []
         # One read of the organisation's policy for this whole pass.
-        policy = current_policy() if any(s.origin == "registry" for s in self._servers) else None
+        policy = current_policy() if any(s.origin in ("registry", "custom") for s in self._servers) else None
         for summary in self._servers:
             key = (summary.name, summary.scope)
+            if summary.origin == "custom":
+                assert policy is not None
+                built = self._custom_config(summary, policy)
+                if built is not None:
+                    wanted.append(built)
+                continue
             if summary.origin == "registry":
                 assert policy is not None
                 found = self._found_config(summary, policy)

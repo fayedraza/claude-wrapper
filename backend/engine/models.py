@@ -209,6 +209,9 @@ class AgentSetup(BaseModel):
     redirect_uri: str | None = None
     signup_url: str | None = None
     docs_url: str | None = None
+    # Story 4.4: the key of a custom server this app built (never held for
+    # a Keep offer).
+    custom: bool = False
 
 
 class RunAgentView(BaseModel):
