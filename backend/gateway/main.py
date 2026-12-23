@@ -32,6 +32,7 @@ import json
 import sys
 import logging
 import os
+import re
 import threading
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -90,6 +91,7 @@ from brain.settings_router.router import SettingsPathError, classify_request
 from brain.settings_router.summary import get_current_configuration
 from dynamic_tools import credentials as mcp_credentials
 from dynamic_tools.custom import build as custom_build
+from dynamic_tools.custom import try_tool as custom_try
 from dynamic_tools import keep as mcp_keep
 from dynamic_tools import processes as mcp_processes
 from dynamic_tools import oauth as mcp_oauth
@@ -246,9 +248,10 @@ app = FastAPI(title="Claude Wrapper Gateway", version="0.1.0", lifespan=lifespan
 # Local dev only (AD notes: no staging/production distinction in v1) -- the
 # frontend dev server runs on a different origin (Next.js default :3000)
 # than the gateway (:8000).
+CORS_ORIGINS = ("http://localhost:3000", "http://127.0.0.1:3000")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_origins=list(CORS_ORIGINS),
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -1058,6 +1061,99 @@ def preflight_custom_spec(payload: CustomSpecRequest, redis_client: redis.Redis 
     if server is None or server.origin != "custom" or server.custom is None:
         raise PreflightValidationError(f"Agent {payload.agent_id!r} has no custom server {payload.node_id!r}")
     return CustomSpecView(server=server.name, host=server.custom.host, spec=server.custom.as_json())
+
+
+# ---- Story 4.6: trying a custom server's tool before approving it ------------
+
+MAX_TRY_BODY_BYTES = 64 * 1024
+TRY_BODY_MESSAGE = "Send the plan, the custom server, its tool, the tool's arguments, and its key if it needs one."
+
+
+class CustomTryResult(BaseModel):
+    ok: bool
+    # The tool's result as plain text (scrubbed and capped by the template).
+    text: str
+
+
+_LOCAL_HOST = re.compile(r"^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$")
+
+
+def _try_request_problem(request: Request) -> JSONResponse | None:
+    """Story 4.6 review: only this app's page may make a try. 415 unless
+    the body is JSON (a cross-site form can't send it without a CORS
+    preflight); 403 for an Origin that isn't the app's, or a Host that
+    isn't this machine (DNS rebinding)."""
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type != "application/json":
+        return _try_error(415, "preflight.try_not_json", "Send the try as application/json.")
+    origin = request.headers.get("origin")
+    if origin is not None and origin not in CORS_ORIGINS:
+        return _try_error(403, "preflight.try_forbidden", "Only this app can try a tool.")
+    if not _LOCAL_HOST.fullmatch(request.headers.get("host", "").lower()):
+        return _try_error(403, "preflight.try_forbidden", "Only this app can try a tool.")
+    return None
+
+
+def _try_error(status_code: int, code: str, message: str) -> JSONResponse:
+    return JSONResponse(status_code=status_code, content=ErrorEnvelope(error_code=code, message=message).model_dump())
+
+
+async def _try_body(request: Request) -> dict | None:
+    """The body, read here (never through FastAPI's validation, whose 422
+    would echo the key). None when it isn't a small JSON object."""
+    declared = request.headers.get("content-length")
+    if declared is not None and (not declared.isdigit() or int(declared) > MAX_TRY_BODY_BYTES):
+        return None
+    raw = bytearray()
+    async for chunk in request.stream():
+        raw += chunk
+        if len(raw) > MAX_TRY_BODY_BYTES:
+            return None
+    try:
+        body = json.loads(bytes(raw) or b"null")
+    except ValueError:
+        return None
+    return body if isinstance(body, dict) else None
+
+
+@app.post("/api/preflight/custom-try", response_model=CustomTryResult)
+async def preflight_custom_try(request: Request, redis_client: redis.Redis = Depends(get_redis)) -> Response:
+    """Story 4.6: "Try a tool" on a custom server of a stored plan, before
+    it is approved (`{plan_id, server, tool, arguments, key?}`). The server
+    is started from the plan's stored spec (never anything the client
+    sends but the tool's arguments), that one tool is called, and the
+    server is stopped: 30 s at most, one call at a time per server, the
+    organisation's policy applies. The key is used for this call only:
+    never stored, logged or returned. 400 names the field that's wrong."""
+    refused = _try_request_problem(request)
+    if refused is not None:
+        return refused
+    body = await _try_body(request)
+    if body is None:
+        return _try_error(400, "preflight.invalid_try", TRY_BODY_MESSAGE)
+    plan_id, name, tool, arguments = body.get("plan_id"), body.get("server"), body.get("tool"), body.get("arguments", {})
+    key = body.get("key") or None
+    for field_name, value in (("plan_id", plan_id), ("server", name), ("tool", tool)):
+        if not isinstance(value, str) or not value or len(value) > 300:
+            return _try_error(400, "preflight.invalid_try", f"{field_name}: required")
+    if key is not None and not isinstance(key, str):
+        return _try_error(400, "preflight.invalid_try", "key: must be text")
+    plan = await anyio.to_thread.run_sync(lambda: load_plan(redis_client, plan_id))
+    project_root = await anyio.to_thread.run_sync(lambda: _plan_project(redis_client, plan_id))
+    server = custom_try.find_server(plan, name)
+    if server is None:
+        return _try_error(400, "preflight.not_custom", custom_try.NOT_CUSTOM)
+    try:
+        result = await custom_try.try_tool(
+            server, tool, arguments, key, blocks=current_policy().blocks, project_root=project_root
+        )
+    except custom_try.TryRefused as exc:
+        return _try_error(400, "preflight.invalid_try", str(exc))
+    except custom_try.TryBusy as exc:
+        return _try_error(409, "preflight.try_busy", str(exc))
+    except custom_build.InsideProject as exc:
+        return _try_error(400, "preflight.invalid_try", str(exc))
+    return JSONResponse(CustomTryResult(ok=result.ok, text=result.text).model_dump(), headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/runs", response_model=StartRunResponse)

@@ -132,7 +132,7 @@ def test_the_pre_flight_row_is_unticked_labelled_and_lists_its_tools(project_roo
 
     assert checklist.custom_servers == []  # the placeholder is replaced
     assert item.custom_server and not item.found_server and not item.configured_server
-    assert item.source_label == "custom: built with FastMCP · calls api.evernote.com"
+    assert (item.source_label, item.source_detail) == ("custom: built with FastMCP", "calls api.evernote.com")
     assert item.pre_approved is False and item.required
     assert [(t.name, t.can_make_changes) for t in item.tools] == [("search_notes", False), ("create_note", True)]
     assert item.key_note == "You'll be asked for an Evernote API key when the agent needs it"
@@ -258,7 +258,7 @@ def test_a_server_of_yours_that_falls_short_gets_a_custom_server_beside_it(proje
     custom = by_target["custom-github"]
     assert custom.custom_server and not custom.pre_approved
     assert custom.falls_short == "Your github server was passed over: it has no list workflow runs"
-    assert custom.source_label == "custom: built with FastMCP · calls api.github.com"
+    assert (custom.source_label, custom.source_detail) == ("custom: built with FastMCP", "calls api.github.com")
     assert checklist.custom_servers == []
 
 

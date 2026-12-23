@@ -62,7 +62,8 @@ function listedRow(node_id: string, target: string, title: string, domain: strin
     saved_grant: false,
     pre_approved: true,
     found_server: true,
-    source_label: 'existing: found online, not installed',
+    // Story 4.5: a server from the built-in list is labelled as such.
+    source_label: `official: ${title}'s own server`,
     scope: 'run',
     reason: 'Does the step',
     description: `${title}'s own hosted MCP server.`,

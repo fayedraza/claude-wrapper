@@ -22,6 +22,10 @@ export interface ServerSummary {
   /** Story 4.3a: "registry" for a server found online. Story 4.4:
    * "custom" for one this app built with FastMCP. */
   origin?: "existing" | "registry" | "custom";
+  /** Story 4.3d/e: a company's own server (its domain), and whether it is
+   * on the app's built-in list. */
+  official?: string | null;
+  listed?: boolean;
 }
 
 /** A subtopic node in an agent's context graph (Story 2.2). Execution/

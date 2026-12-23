@@ -78,7 +78,8 @@ function customRow(node_id: string, target: string, host: string, more: Record<s
     custom_server: true,
     found_server: false,
     configured_server: false,
-    source_label: `custom: built with FastMCP · calls ${host}`,
+    source_label: 'custom: built with FastMCP',
+    source_detail: `calls ${host}`,
     scope: 'run',
     capability: 'notes',
     reason: 'Saves the notes.',
@@ -170,7 +171,7 @@ test.describe('Pre-Flight: custom servers built with FastMCP', () => {
     const box = dialog.getByRole('checkbox', { name: /custom-evernote/ });
     await expect(box).not.toBeChecked();
     await expect(box).toBeEnabled();
-    await expect(dialog.getByTestId('custom-server-label').first()).toHaveText(
+    await expect(dialog.getByTestId('mcp-source-label').first()).toHaveText(
       'custom: built with FastMCP · calls api.evernote.com',
     );
     const details = dialog.getByTestId('custom-server-details').first();

@@ -328,6 +328,7 @@ def test_checklist_endpoint(api_client, mixed_blueprint, claude_dir, fake_redis)
         "pre_approved": True,
         "configured_server": False,
         "source_label": None,
+        "source_detail": None,
         "scope": None,
         "status": None,
         "tools": [],
@@ -368,6 +369,9 @@ def test_checklist_endpoint(api_client, mixed_blueprint, claude_dir, fake_redis)
         "key_note": None,
         "how_to_get": None,
         "falls_short": None,
+        # Story 4.6.
+        "try_tools": [],
+        "inspector": None,
     }
 
 

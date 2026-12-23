@@ -56,8 +56,16 @@ export function toolCounts(agent: RunAgentView): string[] {
 
 export interface ServerInUse {
   name: string;
-  /** "custom" for a server this app built with FastMCP (Story 4.4). */
-  origin: "existing" | "custom";
+  /** Story 4.5, as Pre-Flight labels it: "existing" (your server),
+   * "official" (from the app's built-in list), "found" (found online),
+   * "custom" (built with FastMCP). */
+  origin: "existing" | "found" | "official" | "custom";
+}
+
+function originOf(server: NonNullable<RunAgentView["nodes"][number]["mcp_server"]>): ServerInUse["origin"] {
+  if (server.origin === "custom") return "custom";
+  if (server.origin === "registry") return server.listed && server.official ? "official" : "found";
+  return "existing";
 }
 
 /** The agent's approved MCP servers, once each by name, less those its
@@ -69,7 +77,7 @@ export function serversInUse(agent: RunAgentView): ServerInUse[] {
     const server = node.mcp_server;
     if (!server) continue;
     if (unavailable.some((u) => u.server === server.name && u.scope === server.scope)) continue;
-    if (!names.has(server.name)) names.set(server.name, server.origin === "custom" ? "custom" : "existing");
+    if (!names.has(server.name)) names.set(server.name, originOf(server));
   }
   return [...names].map(([name, origin]) => ({ name, origin }));
 }
@@ -83,11 +91,19 @@ export interface McpLine {
   servers: string;
 }
 
+/** e.g. "MCP: github (existing), custom-evernote (custom)"; null when it
+ * uses no server. Story 4.5: on the task-list row and the canvas card. */
+export function serversText(agent: RunAgentView): string | null {
+  const servers = serversInUse(agent);
+  if (servers.length === 0) return null;
+  return `MCP: ${servers.map((s) => `${s.name} (${s.origin})`).join(", ")}`;
+}
+
 /** The card's MCP line; null when it uses no server. */
 export function mcpLine(agent: RunAgentView): McpLine | null {
   const servers = serversInUse(agent);
-  if (servers.length === 0) return null;
-  const listed = `MCP: ${servers.map((s) => `${s.name} (${s.origin})`).join(", ")}`;
+  const listed = serversText(agent);
+  if (listed === null) return null;
   const names = new Set(servers.map((s) => s.name));
   const calls = activeCalls(agent).filter((call) => names.has(call.server));
   const [first, ...rest] = calls;

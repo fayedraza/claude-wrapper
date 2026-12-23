@@ -6,7 +6,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 
 import AgentContextGraph from "@/components/task-list/AgentContextGraph";
 import type { PlannedBlueprint } from "@/lib/meta-planner-api";
-import { activeCalls, callingText, toolCounts } from "@/lib/tool-activity";
+import { activeCalls, callingText, serversText as serversLine, toolCounts } from "@/lib/tool-activity";
 import {
   isRunFinished,
   runHref,
@@ -211,12 +211,23 @@ function AgentToolLine({ agent, clockOffset }: { agent: RunAgentView; clockOffse
   const calls = activeCalls(agent);
   const now = useNow(calls.length > 0) + clockOffset;
   const parts = [callingText(calls, now), ...toolCounts(agent)].filter((part): part is string => part !== null);
-  if (parts.length === 0) return null;
+  // Story 4.5: each server it uses, labelled existing or custom.
+  const serversText = serversLine(agent);
+  if (parts.length === 0 && !serversText) return null;
   const text = parts.join(" · ");
   return (
-    <p data-testid="agent-tools" title={text} className="mt-space-1 truncate text-label text-text2 dark:text-text2-dark">
-      {text}
-    </p>
+    <>
+      {serversText && (
+        <p data-testid="agent-servers" title={serversText} className="mt-space-1 truncate text-label text-text2 dark:text-text2-dark">
+          {serversText}
+        </p>
+      )}
+      {parts.length > 0 && (
+        <p data-testid="agent-tools" title={text} className="mt-space-1 truncate text-label text-text2 dark:text-text2-dark">
+          {text}
+        </p>
+      )}
+    </>
   );
 }
 

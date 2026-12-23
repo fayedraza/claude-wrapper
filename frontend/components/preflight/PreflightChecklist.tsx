@@ -17,6 +17,8 @@ import {
 } from "@/lib/preflight-api";
 import { startRun } from "@/lib/runs-api";
 
+import { CustomServerTest } from "./CustomServerTest";
+
 type ChecklistState =
   | { phase: "loading" }
   | { phase: "error"; message: string }
@@ -55,6 +57,15 @@ function isFoundServer(item: PreflightItem): boolean {
 /** Story 4.4: a custom MCP server this app built with FastMCP. */
 function isCustomServer(item: PreflightItem): boolean {
   return item.kind === "mcp" && item.custom_server === true;
+}
+
+/** Story 4.5: an MCP row's source, then what follows it on the same line
+ * ("calls <host>"), then a configured server's scope. */
+function sourceText(item: PreflightItem): string {
+  let text = item.source_label ?? "";
+  if (item.source_detail) text += ` · ${item.source_detail}`;
+  if (isConfiguredServer(item) && item.scope) text += ` (${item.scope} scope)`;
+  return text;
 }
 
 /** Story 4.3d: another found server for the same capability as a
@@ -333,10 +344,12 @@ type SpecView =
  * for, its tools (flagged when they can make changes), and its spec, read
  * only. Outside the row's label, so nothing here toggles the checkbox. */
 function CustomServerDetails({
+  planId,
   item,
   spec,
   onViewSpec,
 }: {
+  planId: string;
   item: PreflightItem;
   spec: SpecView | undefined;
   onViewSpec: () => void;
@@ -411,6 +424,8 @@ function CustomServerDetails({
           {spec.spec}
         </pre>
       )}
+      {/* Story 4.6: test it before any agent uses it, approved or not. */}
+      <CustomServerTest planId={planId} item={item} />
     </div>
   );
 }
@@ -838,12 +853,6 @@ export default function PreflightChecklist({
               >
                 {item.kind === "mcp" ? "mcp server" : "read"}
               </span>
-              {configured && (
-                <span className="text-label text-text2 dark:text-text2-dark">
-                  {item.source_label}
-                  {item.scope ? ` (${item.scope} scope)` : ""}
-                </span>
-              )}
               {foundOnline && item.recommended && (
                 <span
                   data-testid="found-server-recommended"
@@ -852,12 +861,10 @@ export default function PreflightChecklist({
                   Recommended
                 </span>
               )}
-              {foundOnline && (
-                <span className="text-label text-text2 dark:text-text2-dark">{item.source_label}</span>
-              )}
-              {custom && (
-                <span data-testid="custom-server-label" className="text-label text-text2 dark:text-text2-dark">
-                  {item.source_label}
+              {/* Story 4.5: every MCP row's source, the same way for every kind. */}
+              {item.kind === "mcp" && item.source_label && (
+                <span data-testid="mcp-source-label" className="text-label text-text2 dark:text-text2-dark">
+                  {sourceText(item)}
                 </span>
               )}
               {!item.required && (
@@ -892,7 +899,9 @@ export default function PreflightChecklist({
           </span>
         </label>
         {configured && <ServerTools item={item} />}
-        {custom && <CustomServerDetails item={item} spec={specs[key]} onViewSpec={() => toggleSpec(item)} />}
+        {custom && (
+          <CustomServerDetails planId={blueprint.plan_id} item={item} spec={specs[key]} onViewSpec={() => toggleSpec(item)} />
+        )}
         {foundOnline && (
           <FoundServerDetails
             item={item}

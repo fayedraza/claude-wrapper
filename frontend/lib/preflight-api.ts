@@ -146,14 +146,55 @@ export interface PreflightItem {
   not_offered?: boolean;
   not_offered_note?: string | null;
   /** Story 4.4: a custom server this app built with FastMCP, never
-   * pre-approved. `source_label` is "custom: built with FastMCP · calls
-   * <host>"; `tools` are its spec's. `key_note` says it asks for an API
+   * pre-approved. `source_label` is "custom: built with FastMCP" and
+   * `source_detail` "calls <host>"; `tools` are its spec's. `key_note` says it asks for an API
    * key during the run, `how_to_get` how to get one, `signup_url` (https)
    * where. `falls_short`: why one of your own servers was passed over. */
   custom_server?: boolean;
   key_note?: string | null;
   how_to_get?: string | null;
   falls_short?: string | null;
+  /** Story 4.5: what follows `source_label` on the same line ("calls
+   * <host>" for a custom server). */
+  source_detail?: string | null;
+  /** Story 4.6, "Test it" on a custom server: each tool's params (the
+   * form "Try a tool" builds) and the MCP Inspector command to copy. */
+  try_tools?: TryTool[];
+  inspector?: InspectorInfo | null;
+}
+
+/** Story 4.6: one input of a custom server's tool. `description` is
+ * model-written: shown as text. */
+export interface TryParam {
+  name: string;
+  type: "string" | "integer" | "number" | "boolean";
+  location: "path" | "query" | "body";
+  required: boolean;
+  description: string;
+}
+
+/** Story 4.6: one tool of a custom server, as "Try a tool" shows it. */
+export interface TryTool {
+  name: string;
+  description: string;
+  method: string;
+  can_make_changes: boolean;
+  params: TryParam[];
+}
+
+/** Story 4.6: a command to copy and run in your own terminal (the backend
+ * never runs it). */
+export interface InspectorInfo {
+  folder: string;
+  python: string;
+  command: string;
+  notes: string[];
+}
+
+/** Story 4.6: what trying a tool returned, as plain text. */
+export interface CustomTryResult {
+  ok: boolean;
+  text: string;
 }
 
 /** Story 4.3e: a service considered that has no official MCP server. */
@@ -290,4 +331,31 @@ export async function getCustomSpec(
     throw new Error(await readErrorMessage(response, `Loading its spec failed (${response.status}).`));
   }
   return (await response.json()) as CustomSpecView;
+}
+
+/** Story 4.6: "Run it" -- the backend starts the custom server from the
+ * plan's stored spec, calls this one tool and stops it (30 s at most).
+ * `key` is used for this call only: never stored or returned. */
+export async function tryCustomTool(
+  planId: string,
+  server: string,
+  tool: string,
+  args: Record<string, unknown>,
+  key: string | null,
+  signal?: AbortSignal
+): Promise<CustomTryResult> {
+  const response = await apiFetch(
+    `${API_BASE_URL}/api/preflight/custom-try`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ plan_id: planId, server, tool, arguments: args, ...(key ? { key } : {}) }),
+    },
+    // It makes a request to the API: a timeout may come after it was sent.
+    { signal, mutates: true, timeoutMs: 45_000 }
+  );
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response, `Trying the tool failed (${response.status}).`));
+  }
+  return (await response.json()) as CustomTryResult;
 }

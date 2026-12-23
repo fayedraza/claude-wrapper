@@ -89,6 +89,12 @@ CUSTOM_SERVER_NOTE = "no official MCP server, and no custom server was built for
 CUSTOM_OFF_NOTE = "Building custom servers is off in Settings"
 # Story 4.4: a custom server this app built with FastMCP.
 CUSTOM_LABEL = "custom: built with FastMCP"
+
+
+def official_source_label(title: str) -> str:
+    """Story 4.5: the source of a server from the app's built-in list of
+    companies' own servers."""
+    return f"official: {title}'s own server"
 # A saved MCP grant pre-approves a server by name only from these scopes:
 # a project's `.mcp.json` could reuse the name of a server you trust.
 GRANT_SCOPES = frozenset({"user", "local"})
@@ -122,7 +128,12 @@ class PreflightItem(BaseModel):
     # Claude Code scope, its status and its tools. Never its configuration.
     # `configured_server` is the explicit marker the UI keys off.
     configured_server: bool = False
+    # Story 4.5: every MCP row's source, one of "existing: your server",
+    # "existing: found online, not installed", "official: <Title>'s own
+    # server" or "custom: built with FastMCP"; `source_detail` is what
+    # follows it on the same line ("calls <host>" for a custom server).
     source_label: str | None = None
+    source_detail: str | None = None
     scope: ServerScope | None = None
     status: PlannedServerStatus | None = None
     tools: list[ServerTool] = []
@@ -197,6 +208,39 @@ class PreflightItem(BaseModel):
     key_note: str | None = None
     how_to_get: str | None = None
     falls_short: str | None = None
+    # Story 4.6, "Test it": each tool's params (the form "Try a tool"
+    # builds), and the command that opens it in the MCP Inspector.
+    try_tools: list["TryTool"] = []
+    inspector: "InspectorInfo | None" = None
+
+
+class TryParam(BaseModel):
+    name: str
+    type: str
+    location: str
+    required: bool = False
+    # Model-written: shown as text.
+    description: str = ""
+
+
+class TryTool(BaseModel):
+    """Story 4.6: one tool of a custom server, as "Try a tool" shows it."""
+
+    name: str
+    description: str = ""
+    method: str
+    can_make_changes: bool
+    params: list[TryParam] = []
+
+
+class InspectorInfo(BaseModel):
+    """Story 4.6: a command to copy and run in your own terminal; the
+    backend never runs it."""
+
+    folder: str
+    python: str
+    command: str
+    notes: list[str] = []
 
 
 class OtherService(BaseModel):
@@ -401,6 +445,7 @@ def _an(title: str) -> str:
 def _custom_fields(server: ServerSummary, node: Node, choices: list[ServiceChoice]) -> dict:
     """Story 4.4: a custom server's row."""
     from dynamic_tools.custom import build as custom_build
+    from dynamic_tools.custom import try_tool
 
     spec = server.custom
     assert spec is not None
@@ -410,9 +455,17 @@ def _custom_fields(server: ServerSummary, node: Node, choices: list[ServiceChoic
     except ValueError:
         blocked = False
     choice = next((c for c in choices if c.custom_server == server.name), None)
+    inspector = try_tool.inspector_command(server)
     return {
         "custom_server": True,
-        "source_label": f"{CUSTOM_LABEL} · calls {spec.host}",
+        "source_label": CUSTOM_LABEL,
+        "source_detail": f"calls {spec.host}",
+        "try_tools": [TryTool.model_validate(tool) for tool in try_tool.try_tools(server)],
+        "inspector": InspectorInfo(
+            folder=inspector.folder, python=inspector.python, command=inspector.command, notes=list(inspector.notes)
+        )
+        if inspector is not None
+        else None,
         "scope": server.scope,
         "capability": server.capability,
         "reason": node.reason or NO_REASON_GIVEN,
@@ -580,7 +633,9 @@ def build_checklist(
                 )
                 server_fields = {
                     "found_server": True,
-                    "source_label": FOUND_SERVER_LABEL,
+                    "source_label": official_source_label(server.service_title or server.official or server.name)
+                    if server.listed and server.official
+                    else FOUND_SERVER_LABEL,
                     "scope": server.scope,
                     "capability": server.capability,
                     "reason": node.reason or NO_REASON_GIVEN,
@@ -620,6 +675,10 @@ def build_checklist(
                     "uses_credentials": server.uses_credentials,
                     "grant_name_only": grant_name_only,
                 }
+            if kind == "mcp" and server is None and not unnamed:
+                # Story 4.5 review: a plan from before Story 4.1a names one
+                # of your servers without its record.
+                server_fields = {"source_label": EXISTING_SERVER_LABEL}
             used_by_default = node.required and not (sensitive or outside or unnamed)
             if server is not None and server.origin == "registry":
                 # Story 4.3d: needed or optional, an official recommended

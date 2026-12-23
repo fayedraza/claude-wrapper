@@ -105,7 +105,7 @@ def test_planning_builds_it_and_pre_flight_offers_it_unticked(api: TestClient) -
 
     checklist = api.post("/api/preflight/checklist", json={"plan_id": plan_id}).json()
     (item,) = checklist["agents"][0]["items"]
-    assert item["source_label"] == "custom: built with FastMCP · calls api.evernote.com"
+    assert (item["source_label"], item["source_detail"]) == ("custom: built with FastMCP", "calls api.evernote.com")
     assert item["custom_server"] and item["pre_approved"] is False
     assert [t["name"] for t in item["tools"]] == ["get_note", "create_note"]
     assert checklist["custom_servers"] == []

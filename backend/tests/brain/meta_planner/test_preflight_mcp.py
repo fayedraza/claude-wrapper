@@ -62,7 +62,9 @@ def test_a_legacy_mcp_item_has_no_server_fields(make_node, project_root, claude_
 
     [item] = _items(build_checklist(blueprint, claude_dir, []), "main")
 
-    assert item.configured_server is False and item.status is None and item.source_label is None
+    assert item.configured_server is False and item.status is None
+    # Story 4.5 review: still labelled as one of your servers.
+    assert item.source_label == "existing: your server"
     assert item.pre_approved is True
 
 
