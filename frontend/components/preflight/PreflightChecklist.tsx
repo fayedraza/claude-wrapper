@@ -49,6 +49,23 @@ function isFoundServer(item: PreflightItem): boolean {
   return item.kind === "mcp" && item.found_server === true;
 }
 
+/** Story 4.3d: another found server for the same capability as a
+ * recommended one in the same agent's items (shown under it). */
+function isAlternative(item: PreflightItem, items: PreflightItem[]): boolean {
+  return Boolean(item.alternative_of) && items.some((other) => other.node_id === item.alternative_of);
+}
+
+/** "N other servers do this", led by why when the row above can't be used. */
+function alternativesLine(item: PreflightItem, count: number, unusable: boolean): string {
+  const others = count === 1 ? "1 other server does this" : `${count} other servers do this`;
+  if (!unusable) return others;
+  return `${item.recommended ? "Can't use the recommended server" : "Can't use this server"} — ${others}`;
+}
+
+function alternativesOf(item: PreflightItem, items: PreflightItem[]): PreflightItem[] {
+  return items.filter((other) => other.alternative_of === item.node_id && other.node_id !== item.node_id);
+}
+
 const FOUND_TOOLS_NOTE = "Its tools are listed when it starts. Approving lets the agent use any of them.";
 const THIRD_PARTY_NOTE = "Runs third-party code on your machine with your permissions.";
 
@@ -59,6 +76,22 @@ type Listing =
   | { phase: "error"; message: string };
 
 const POLICY_NOTE = "Blocked by your organisation's policy";
+
+/** Story 4.3d: the sign-in an official server asked for, from the checklist
+ * or from listing it; null if it didn't. */
+function signInNote(item: PreflightItem, listing: Listing | undefined): string | null {
+  if (item.needs_sign_in) return item.sign_in_note ?? "Needs a sign-in, which this app can't do yet";
+  if (listing?.phase === "done" && listing.result.status === "needs_sign_in") {
+    return listing.result.reason ?? "Needs a sign-in, which this app can't do yet";
+  }
+  return null;
+}
+
+/** A found server that can't be ticked: the policy denies it, or it needs
+ * a sign-in this app can't do yet. */
+function cantTick(item: PreflightItem, listing: Listing | undefined): boolean {
+  return item.blocked_by_policy === true || signInNote(item, listing) !== null;
+}
 
 /** Story 4.3a: why a found server is offered, what it says it does, who
  * publishes it, how it runs, the credentials it will ask for, and once it
@@ -78,19 +111,30 @@ function FoundServerDetails({
 }) {
   const needs = item.setup_needs ?? [];
   const listed = listing?.phase === "done" && listing.result.status === "listed" ? listing.result : null;
+  const signIn = signInNote(item, listing);
   const changing = listed ? listed.tools.filter((tool) => tool.can_make_changes).length : 0;
   return (
     <div data-testid="found-server-details" className="flex flex-col gap-[3px] pb-space-2 pl-[38px] text-label text-text2 dark:text-text2-dark">
       <p className="text-text1 dark:text-text1-dark">
         Needed for: {item.capability || "a missing capability"} — {item.agent_id}: {item.reason || "No further reason given"}
       </p>
+      {item.recommended && item.recommendation && (
+        <p data-testid="found-server-recommendation" className="text-text1 dark:text-text1-dark">
+          Recommended: {item.recommendation}
+        </p>
+      )}
       {item.description && <p>From the MCP Registry: {item.description}</p>}
       <p>
         {item.publisher ? `Published by ${item.publisher}` : "Publisher unknown"}
         {item.version ? ` · version ${item.version}` : ""}
         {item.runs ? ` · ${item.runs}` : ""}
       </p>
-      {item.trust_line && (
+      {item.official_line && (
+        <p data-testid="found-server-official" className="font-semibold text-text1 dark:text-text1-dark">
+          {item.official_line}
+        </p>
+      )}
+      {!item.official_line && item.trust_line && (
         <p data-testid="found-server-trust">
           {item.trust_line}
           {item.part_of ? ` · ${item.part_of}` : ""}
@@ -113,6 +157,11 @@ function FoundServerDetails({
       {item.blocked_by_policy && (
         <p className="font-semibold text-status-trouble dark:text-status-trouble-dark">{POLICY_NOTE}</p>
       )}
+      {signIn && (
+        <p data-testid="found-server-sign-in" className="font-semibold text-status-trouble dark:text-status-trouble-dark">
+          {signIn}
+        </p>
+      )}
       {item.runs_locally && (
         <p className="font-semibold text-status-trouble dark:text-status-trouble-dark">{THIRD_PARTY_NOTE}</p>
       )}
@@ -127,14 +176,17 @@ function FoundServerDetails({
           {need.description ? ` — ${need.description}` : ""}. You&apos;ll be asked for it during the run.
         </p>
       ))}
-      {(needs.length > 0 || !listing) && !item.blocked_by_policy && <p>{FOUND_TOOLS_NOTE}</p>}
+      {(needs.length > 0 || !listing) && !item.blocked_by_policy && !signIn && <p>{FOUND_TOOLS_NOTE}</p>}
       {listing?.phase === "listing" && <p role="status">Starting it to list its tools…</p>}
       {listing?.phase === "error" && (
         <p role="alert" className="font-semibold text-status-failed dark:text-status-failed-dark">
           Couldn&apos;t list its tools: {listing.message}
         </p>
       )}
-      {listing?.phase === "done" && listing.result.status !== "listed" && listing.result.status !== "needs_setup" && (
+      {listing?.phase === "done" &&
+        listing.result.status !== "listed" &&
+        listing.result.status !== "needs_setup" &&
+        listing.result.status !== "needs_sign_in" && (
         <p role="alert" className="font-semibold text-status-failed dark:text-status-failed-dark">
           {listing.result.status === "blocked" ? POLICY_NOTE : `Couldn't start it: ${listing.result.reason ?? "unknown reason"}`}
         </p>
@@ -371,16 +423,56 @@ export default function PreflightChecklist({
     };
   }, []);
 
+  // Story 4.3a: ticking a keyless found server approves running it, so it
+  // is started and its tools listed; unticking cancels a listing. Story
+  // 4.3d: one that asks for a sign-in this app can't do is unticked.
+  const listTools = useCallback(
+    (item: PreflightItem) => {
+      const key = itemKey(item);
+      listingControllers.current.get(key)?.abort();
+      const controller = new AbortController();
+      listingControllers.current.set(key, controller);
+      setListings((prev) => ({ ...prev, [key]: { phase: "listing" } }));
+      listFoundTools(blueprint.plan_id, item.agent_id, item.node_id, controller.signal)
+        .then((result) => {
+          if (controller.signal.aborted) return;
+          setListings((prev) => ({ ...prev, [key]: { phase: "done", result } }));
+          setChosen((prev) => ({ ...prev, [key]: new Set(result.tools.map((tool) => tool.name)) }));
+          if (result.status === "needs_sign_in") {
+            setApproved((prev) => {
+              const next = new Set(prev);
+              next.delete(key);
+              return next;
+            });
+          }
+        })
+        .catch((error: unknown) => {
+          if (isAbortError(error) || controller.signal.aborted) return;
+          const message = error instanceof Error ? error.message : "Listing its tools failed.";
+          setListings((prev) => ({ ...prev, [key]: { phase: "error", message } }));
+        })
+        .finally(() => {
+          if (listingControllers.current.get(key) === controller) listingControllers.current.delete(key);
+        });
+    },
+    [blueprint.plan_id]
+  );
+
   useEffect(() => {
     const controller = new AbortController();
 
     getPreflightChecklist(blueprint.plan_id, controller.signal)
       .then((checklist) => {
         if (controller.signal.aborted) return;
-        setApproved(
-          new Set(checklist.agents.flatMap((group) => group.items.filter((i) => i.pre_approved).map(itemKey)))
-        );
+        const ticked = checklist.agents.flatMap((group) => group.items.filter((i) => i.pre_approved));
+        setApproved(new Set(ticked.map(itemKey)));
         setChecklistState({ phase: "loaded", checklist });
+        // Story 4.3d: a found server ticked from the start (an official,
+        // recommended one) lists its tools straight away, as if ticked.
+        for (const item of ticked) {
+          const keyless = (item.setup_needs ?? []).length === 0;
+          if (isFoundServer(item) && keyless && !item.blocked_by_policy && !item.needs_sign_in) listTools(item);
+        }
       })
       .catch((error: unknown) => {
         if (isAbortError(error) || controller.signal.aborted) return;
@@ -392,7 +484,7 @@ export default function PreflightChecklist({
 
     // Closing (or a new plan) drops any in-flight checklist/start call.
     return () => controller.abort();
-  }, [blueprint.plan_id, loadAttempt]);
+  }, [blueprint.plan_id, loadAttempt, listTools]);
 
   const groups = checklistState.phase === "loaded" ? checklistState.checklist.agents : [];
   const otherServers = checklistState.phase === "loaded" ? (checklistState.checklist.other_servers ?? []) : [];
@@ -402,34 +494,10 @@ export default function PreflightChecklist({
   const approvedCount = allItems.filter((item) => approved.has(itemKey(item))).length;
   const agentsById = new Map(blueprint.agents.map((agent) => [agent.node_id, agent]));
 
-  // Story 4.3a: ticking a keyless found server approves running it, so it
-  // is started and its tools listed; unticking cancels a listing.
-  function listTools(item: PreflightItem) {
-    const key = itemKey(item);
-    listingControllers.current.get(key)?.abort();
-    const controller = new AbortController();
-    listingControllers.current.set(key, controller);
-    setListings((prev) => ({ ...prev, [key]: { phase: "listing" } }));
-    listFoundTools(blueprint.plan_id, item.agent_id, item.node_id, controller.signal)
-      .then((result) => {
-        if (controller.signal.aborted) return;
-        setListings((prev) => ({ ...prev, [key]: { phase: "done", result } }));
-        setChosen((prev) => ({ ...prev, [key]: new Set(result.tools.map((tool) => tool.name)) }));
-      })
-      .catch((error: unknown) => {
-        if (isAbortError(error) || controller.signal.aborted) return;
-        const message = error instanceof Error ? error.message : "Listing its tools failed.";
-        setListings((prev) => ({ ...prev, [key]: { phase: "error", message } }));
-      })
-      .finally(() => {
-        if (listingControllers.current.get(key) === controller) listingControllers.current.delete(key);
-      });
-  }
-
   function toggleFound(item: PreflightItem, checked: boolean) {
     const key = itemKey(item);
     if (checked) {
-      if ((item.setup_needs ?? []).length > 0 || item.blocked_by_policy) return;
+      if ((item.setup_needs ?? []).length > 0 || cantTick(item, listings[key])) return;
       const listing = listings[key];
       if (!listing || listing.phase === "error") listTools(item);
       return;
@@ -457,6 +525,7 @@ export default function PreflightChecklist({
   }
 
   function toggle(item: PreflightItem, checked: boolean) {
+    if (checked && isFoundServer(item) && cantTick(item, listings[itemKey(item)])) return;
     if (isFoundServer(item)) toggleFound(item, checked);
     setApproved((prev) => {
       const next = new Set(prev);
@@ -510,6 +579,121 @@ export default function PreflightChecklist({
         setSubmitting(false);
       }
     }
+  }
+
+  /** One checklist row. Story 4.3d: a recommended found server's
+   * alternatives follow it, collapsed. */
+  function renderItem(item: PreflightItem, alternatives: PreflightItem[] = []) {
+    const key = itemKey(item);
+    const checked = approved.has(key);
+    const configured = isConfiguredServer(item);
+    const foundOnline = isFoundServer(item);
+    const leadUnusable = foundOnline && cantTick(item, listings[key]);
+    return (
+      <div key={key}>
+        <label
+          className="flex cursor-pointer items-start gap-space-3 rounded-md px-space-2 py-space-2 hover:bg-bg dark:hover:bg-bg-dark"
+        >
+          <input
+            type="checkbox"
+            checked={checked}
+            onChange={(event) => toggle(item, event.target.checked)}
+            disabled={foundOnline && cantTick(item, listings[key])}
+            className="mt-[2px] h-[18px] w-[18px] flex-shrink-0 cursor-pointer rounded-sm accent-accent focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+          />
+          <span className="min-w-0 flex-1">
+            <span className="flex flex-wrap items-center gap-space-2">
+              <span
+                className={
+                  item.unnamed
+                    ? "text-[13px] font-semibold italic text-text2 dark:text-text2-dark"
+                    : "break-all font-mono text-[13px] font-semibold text-text1 dark:text-text1-dark"
+                }
+              >
+                {item.target}
+              </span>
+              <span
+                className={
+                  item.kind === "mcp"
+                    ? "rounded-full bg-status-completed/15 px-space-2 py-[2px] text-[10px] font-bold uppercase tracking-wide text-[#1F7A45] dark:text-status-completed-dark"
+                    : "rounded-full bg-accent/12 px-space-2 py-[2px] text-[10px] font-bold uppercase tracking-wide text-[#1D6FA0] dark:text-status-executing-dark"
+                }
+              >
+                {item.kind === "mcp" ? "mcp server" : "read"}
+              </span>
+              {configured && (
+                <span className="text-label text-text2 dark:text-text2-dark">
+                  {item.source_label}
+                  {item.scope ? ` (${item.scope} scope)` : ""}
+                </span>
+              )}
+              {foundOnline && item.recommended && (
+                <span
+                  data-testid="found-server-recommended"
+                  className="rounded-full border border-accent px-space-2 py-[1px] text-[11px] font-semibold text-text1 dark:text-text1-dark"
+                >
+                  Recommended
+                </span>
+              )}
+              {foundOnline && (
+                <span className="text-label text-text2 dark:text-text2-dark">{item.source_label}</span>
+              )}
+              {!item.required && (
+                <span className="rounded-full border border-black/15 px-space-2 py-[1px] text-label text-text2 dark:border-white/15 dark:text-text2-dark">
+                  optional
+                </span>
+              )}
+            </span>
+            {sensitiveNote(item) && (
+              <span className="mt-[3px] block text-label font-semibold text-status-trouble dark:text-status-trouble-dark">
+                {sensitiveNote(item)}
+              </span>
+            )}
+            {serverStatusNote(item) && (
+              <span className="mt-[3px] block text-label font-semibold text-status-trouble dark:text-status-trouble-dark">
+                {serverStatusNote(item)}
+              </span>
+            )}
+            {configured && item.grant_name_only && (
+              <span className="mt-[3px] block text-label text-text2 dark:text-text2-dark">
+                {GRANT_NAME_ONLY_NOTE}
+              </span>
+            )}
+            {configured && item.uses_credentials && (
+              <span className="mt-[3px] block text-label text-text2 dark:text-text2-dark">
+                {CREDENTIALS_NOTE}
+              </span>
+            )}
+            <span className="mt-[3px] block text-label text-text2 dark:text-text2-dark">
+              {itemNote(item)}
+            </span>
+          </span>
+        </label>
+        {configured && <ServerTools item={item} />}
+        {foundOnline && (
+          <FoundServerDetails
+            item={item}
+            listing={listings[key]}
+            chosen={chosen[key]}
+            onToggleTool={(tool, on) => toggleTool(item, tool, on)}
+          />
+        )}
+        {alternatives.length > 0 && (
+          <details
+            data-testid="found-server-alternatives"
+            // Story 4.3d: when this row can't be used, the others are shown
+            // straight away (none is ticked for you).
+            open={leadUnusable}
+            className="mb-space-2 ml-[38px] rounded-md border border-black/10 dark:border-white/10"
+          >
+            <summary className="cursor-pointer rounded-sm px-space-2 py-space-1 text-label font-semibold text-text1 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 dark:text-text1-dark">
+              {alternativesLine(item, alternatives.length, leadUnusable)}
+            </summary>
+            <div className="flex flex-col gap-[2px]">{alternatives.map((alternative) => renderItem(alternative))}</div>
+          </details>
+        )}
+      </div>
+    );
   }
 
   return (
@@ -615,95 +799,9 @@ export default function PreflightChecklist({
                   <p className="text-small text-text2 dark:text-text2-dark">No file or MCP access requested</p>
                 ) : (
                   <div className="flex flex-col gap-[2px]">
-                    {group.items.map((item) => {
-                      const key = itemKey(item);
-                      const checked = approved.has(key);
-                      const configured = isConfiguredServer(item);
-                      const foundOnline = isFoundServer(item);
-                      return (
-                        <div key={key}>
-                          <label
-                            className="flex cursor-pointer items-start gap-space-3 rounded-md px-space-2 py-space-2 hover:bg-bg dark:hover:bg-bg-dark"
-                          >
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={(event) => toggle(item, event.target.checked)}
-                              disabled={foundOnline && item.blocked_by_policy === true}
-                              className="mt-[2px] h-[18px] w-[18px] flex-shrink-0 cursor-pointer rounded-sm accent-accent focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                            />
-                            <span className="min-w-0 flex-1">
-                              <span className="flex flex-wrap items-center gap-space-2">
-                                <span
-                                  className={
-                                    item.unnamed
-                                      ? "text-[13px] font-semibold italic text-text2 dark:text-text2-dark"
-                                      : "break-all font-mono text-[13px] font-semibold text-text1 dark:text-text1-dark"
-                                  }
-                                >
-                                  {item.target}
-                                </span>
-                                <span
-                                  className={
-                                    item.kind === "mcp"
-                                      ? "rounded-full bg-status-completed/15 px-space-2 py-[2px] text-[10px] font-bold uppercase tracking-wide text-[#1F7A45] dark:text-status-completed-dark"
-                                      : "rounded-full bg-accent/12 px-space-2 py-[2px] text-[10px] font-bold uppercase tracking-wide text-[#1D6FA0] dark:text-status-executing-dark"
-                                  }
-                                >
-                                  {item.kind === "mcp" ? "mcp server" : "read"}
-                                </span>
-                                {configured && (
-                                  <span className="text-label text-text2 dark:text-text2-dark">
-                                    {item.source_label}
-                                    {item.scope ? ` (${item.scope} scope)` : ""}
-                                  </span>
-                                )}
-                                {foundOnline && (
-                                  <span className="text-label text-text2 dark:text-text2-dark">{item.source_label}</span>
-                                )}
-                                {!item.required && (
-                                  <span className="rounded-full border border-black/15 px-space-2 py-[1px] text-label text-text2 dark:border-white/15 dark:text-text2-dark">
-                                    optional
-                                  </span>
-                                )}
-                              </span>
-                              {sensitiveNote(item) && (
-                                <span className="mt-[3px] block text-label font-semibold text-status-trouble dark:text-status-trouble-dark">
-                                  {sensitiveNote(item)}
-                                </span>
-                              )}
-                              {serverStatusNote(item) && (
-                                <span className="mt-[3px] block text-label font-semibold text-status-trouble dark:text-status-trouble-dark">
-                                  {serverStatusNote(item)}
-                                </span>
-                              )}
-                              {configured && item.grant_name_only && (
-                                <span className="mt-[3px] block text-label text-text2 dark:text-text2-dark">
-                                  {GRANT_NAME_ONLY_NOTE}
-                                </span>
-                              )}
-                              {configured && item.uses_credentials && (
-                                <span className="mt-[3px] block text-label text-text2 dark:text-text2-dark">
-                                  {CREDENTIALS_NOTE}
-                                </span>
-                              )}
-                              <span className="mt-[3px] block text-label text-text2 dark:text-text2-dark">
-                                {itemNote(item)}
-                              </span>
-                            </span>
-                          </label>
-                          {configured && <ServerTools item={item} />}
-                          {foundOnline && (
-                            <FoundServerDetails
-                              item={item}
-                              listing={listings[key]}
-                              chosen={chosen[key]}
-                              onToggleTool={(tool, on) => toggleTool(item, tool, on)}
-                            />
-                          )}
-                        </div>
-                      );
-                    })}
+                    {group.items
+                      .filter((item) => !isAlternative(item, group.items))
+                      .map((item) => renderItem(item, alternativesOf(item, group.items)))}
                   </div>
                 )}
               </section>

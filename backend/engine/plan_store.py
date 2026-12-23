@@ -124,3 +124,25 @@ def load_found_tools(client: redis.Redis, plan_id: str) -> dict[str, list[Server
         except (ValueError, TypeError):
             continue
     return listings
+
+
+def _sign_in_key(plan_id: str) -> str:
+    return f"plan:{plan_id}:sign-in"
+
+
+def save_sign_in_needed(client: redis.Redis, plan_id: str, server: str) -> None:
+    """Story 4.3d: listing a found server for this plan asked for a sign-in
+    this app can't do yet. Kept with the plan (same lifetime), so after a
+    restart, or once the in-memory listing expires, its row stays unticked
+    and it isn't asked again."""
+    key = _sign_in_key(plan_id)
+    with redis_call():
+        client.hset(key, mapping={server: "1"})
+        client.expire(key, PLAN_TTL_SECONDS + 60)
+
+
+def load_sign_in_needed(client: redis.Redis, plan_id: str) -> set[str]:
+    """The found servers of a plan that asked for a sign-in, by name."""
+    with redis_call():
+        raw = client.hgetall(_sign_in_key(plan_id)) or {}
+    return {str(server) for server in raw}

@@ -120,6 +120,22 @@ export interface PreflightItem {
   trust_repo?: string | null;
   /** In a subfolder of a repository (a monorepo): "part of <owner/repo>". */
   part_of?: string | null;
+  /** Story 4.3d: an official server (its registry namespace is the domain
+   * it is hosted on): the domain, and "official · hosted by <domain>",
+   * shown in place of the trust line. */
+  official?: string | null;
+  official_line?: string | null;
+  /** The planner's pick among the servers found for this capability, and
+   * its one-sentence reason. */
+  recommended?: boolean;
+  recommendation?: string | null;
+  /** Another server for the same capability: the recommended item's
+   * node_id. Shown collapsed after it. */
+  alternative_of?: string | null;
+  /** It asked for a sign-in (OAuth) this app can't do yet: it can't be
+   * ticked. `sign_in_note` says so. */
+  needs_sign_in?: boolean;
+  sign_in_note?: string | null;
 }
 
 export interface PreflightAgentGroup {
@@ -145,8 +161,10 @@ export interface PreflightDecision {
 
 /** Story 4.3a: what ticking a found server lists. */
 export interface FoundTools {
-  /** listed; needs_setup (not started before the run); blocked; failed. */
-  status: "listed" | "needs_setup" | "blocked" | "failed";
+  /** listed; needs_setup (not started before the run); blocked; failed;
+   * needs_sign_in (Story 4.3d: an official server asked for a sign-in this
+   * app can't do yet, `reason` says so). */
+  status: "listed" | "needs_setup" | "blocked" | "failed" | "needs_sign_in";
   tools: ServerTool[];
   tools_truncated: boolean;
   reason: string | null;

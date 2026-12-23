@@ -135,6 +135,14 @@ class ServerSummary(BaseModel):
     # Story 4.3c: the GitHub signals it passed the trust gate with. A found
     # server without them is never offered.
     trust: RepoTrust | None = None
+    # Story 4.3d: the domain an official server is hosted on (its registry
+    # namespace is that domain, and its remote is on it). Offered without
+    # the GitHub bar; it runs only from that remote.
+    official: str | None = None
+    # The planner's pick among the servers found for its capability, with
+    # its one-sentence reason (cleaned server-side).
+    recommended: bool = False
+    recommendation: str | None = None
     # A found server listed in Pre-Flight: `tools` are the ones ticked
     # there, and only those are offered (Story 4.3a). False: every tool
     # it lists when it starts is offered.

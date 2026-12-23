@@ -253,6 +253,22 @@ def _no_real_mcp_registry(monkeypatch) -> None:
     # No DNS in tests: every host resolves to a public address unless a
     # test says otherwise.
     monkeypatch.setattr(registry, "_resolve", lambda host: ["93.184.216.34"])
+    # Story 4.3d: nor any remote MCP server (an official server is hosted
+    # on its vendor's domain): only servers on this machine are connected
+    # to. Tests that stand in a session of their own replace this.
+    from urllib.parse import urlsplit
+
+    from dynamic_tools import discovery, runtime
+
+    real_open_session = discovery.open_session
+
+    def local_only(config, *args, **kwargs):
+        if config.kind != "stdio" and urlsplit(config.url).hostname not in ("127.0.0.1", "localhost", "::1"):
+            raise httpx.ConnectError("tests never reach a remote MCP server")
+        return real_open_session(config, *args, **kwargs)
+
+    monkeypatch.setattr(discovery, "open_session", local_only)
+    monkeypatch.setattr(runtime, "open_session", local_only)
     monkeypatch.delenv(registry.TEST_COMMAND_ENV, raising=False)
     monkeypatch.delenv(registry.TEST_LOCAL_URLS_ENV, raising=False)
     registry.clear_listings()

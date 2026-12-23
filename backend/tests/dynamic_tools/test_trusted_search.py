@@ -167,7 +167,9 @@ def test_a_server_with_no_github_repository_is_never_offered() -> None:
     elsewhere["server"]["repository"] = {"url": "https://gitlab.com/n/two", "source": "gitlab"}
     seen: list[httpx.Request] = []
 
-    result = find(["cards"], serving({"cards": [no_repo, elsewhere, remote_entry()]}), github(seen=seen))
+    # Story 4.3d: hosted on another domain than its namespace, so not official.
+    hosted = remote_entry(url="https://cards.other.io/mcp")
+    result = find(["cards"], serving({"cards": [no_repo, elsewhere, hosted]}), github(seen=seen))
 
     assert result.servers == [] and seen == []
     assert result.notes == ["Found 3 servers for cards, none well-established enough"]

@@ -106,6 +106,12 @@ class Node(BaseModel):
     mcp_server: ServerSummary | None = Field(
         default=None, description="Server-filled. Always null from the Meta-Planner."
     )
+    # Story 4.3d: an optional node the server added for another server
+    # found for the same capability: the node_id of the recommended
+    # server's row it is an alternative to. Never from the planner.
+    alternative_of: str | None = Field(
+        default=None, description="Server-filled. Always null from the Meta-Planner."
+    )
 
     # Execution/telemetry fields (AD-2): pre-provisioned, always unset by
     # the Meta-Planner. The Engine (never the Brain) writes these once a
@@ -247,6 +253,15 @@ class PlannedAgent(AgentSpec):
     task_type: TaskType = Field(description="The kind of work this agent does.")
 
 
+class Recommendation(BaseModel):
+    """Story 4.3d: the planner's pick among the servers found online for one
+    capability. Checked server-side: an unknown name is ignored."""
+
+    capability: str = Field(description="A capability under 'Servers found online'.")
+    recommended: str = Field(description="The exact name of the listed server that fits best.")
+    reason: str = Field(description="One sentence: why it fits what the step needs.")
+
+
 class PlannerOutput(DagBlueprint):
     agents: list[PlannedAgent]
     # Story 4.3a: capabilities the task needs that none of the developer's
@@ -264,6 +279,12 @@ class PlannerOutput(DagBlueprint):
             "nothing is missing."
         ),
     )
+    # Story 4.3d: per capability, the found server the planner recommends.
+    # Validated server-side; never stored with the plan.
+    recommendations: list[Recommendation] = Field(
+        default_factory=list,
+        description="Only when 'Servers found online' are listed: one per capability.",
+    )
 
 
 # --- what Claude is asked to write ---------------------------------------------
@@ -277,27 +298,40 @@ class PlannerOutput(DagBlueprint):
 
 _NODE_FIELDS = ("node_id", "topic", "source", "source_ref", "neighbors", "required", "reason")
 _AGENT_FIELDS = ("node_id", "parent_id", "responsibility", "task_type", "depends_on", "nodes")
-_PLAN_FIELDS = ("intent", "agents", "missing_capabilities")
+_PLAN_FIELDS = ("intent", "agents", "missing_capabilities", "recommendations")
 
 
-def _reply_model(name: str, model: type[BaseModel], fields: tuple[str, ...], overrides: dict | None = None) -> type[BaseModel]:
+def _reply_model(
+    name: str, model: type[BaseModel], fields: tuple[str, ...], doc: str, overrides: dict | None = None
+) -> type[BaseModel]:
     """A model with only `fields` of `model` that it actually has, each with
     its own annotation (or the override) and its Field info (description,
-    default)."""
+    default). `doc` is a short description of its own: the models'
+    docstrings are about the server, not for the planner, and would only
+    grow the grammar."""
     overrides = overrides or {}
     kept = {
         field: (overrides.get(field, model.model_fields[field].annotation), model.model_fields[field])
         for field in fields
         if field in model.model_fields
     }
-    return create_model(name, __doc__=model.__doc__, **kept)
+    return create_model(name, __doc__=doc, **kept)
 
 
-PlannerReplyNode = _reply_model("PlannerReplyNode", Node, _NODE_FIELDS)
+PlannerReplyNode = _reply_model("PlannerReplyNode", Node, _NODE_FIELDS, "One subtopic node in an agent's context graph.")
 PlannerReplyAgent = _reply_model(
-    "PlannerReplyAgent", PlannedAgent, _AGENT_FIELDS, {"nodes": list[PlannerReplyNode]}
+    "PlannerReplyAgent", PlannedAgent, _AGENT_FIELDS, "One agent of the plan.", {"nodes": list[PlannerReplyNode]}
 )
-PlannerReply = _reply_model("PlannerReply", PlannerOutput, _PLAN_FIELDS, {"agents": list[PlannerReplyAgent]})
+PlannerReplyRecommendation = _reply_model(
+    "PlannerReplyRecommendation", Recommendation, ("capability", "recommended", "reason"), "A pick per capability."
+)
+PlannerReply = _reply_model(
+    "PlannerReply",
+    PlannerOutput,
+    _PLAN_FIELDS,
+    "The plan.",
+    {"agents": list[PlannerReplyAgent], "recommendations": list[PlannerReplyRecommendation]},
+)
 
 
 def planner_output_from_reply(reply: BaseModel) -> "PlannerOutput":

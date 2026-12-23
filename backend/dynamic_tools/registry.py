@@ -16,8 +16,10 @@ strict patterns, or a streamable-http or sse remote at a plain https URL.
 Story 4.3c: each is ranked by how many of its keyword's words its name or
 description has, then by GitHub stars, and offered only if its GitHub
 repository passes the trust gate (`trust.py`): at most 5 per keyword and
-10 in all, after the gate. Every text the registry returns is untrusted:
-cleaned and capped before it is stored or shown.
+10 in all, after the gate. Story 4.3d: an official server (a two-label
+domain namespace hosted on that domain) skips the GitHub gate, runs only
+from its official remote, and is ranked first. Every text the registry
+returns is untrusted: cleaned and capped before it is stored or shown.
 
 Running: a found server's `ServerConfig` is built here, at run time, from
 fixed templates only (`npx -y <pkg>@<ver>`, `uvx <pkg>==<ver>`,
@@ -50,6 +52,8 @@ from typing import Any
 from urllib.parse import quote, urlsplit
 
 import httpx
+from mcp import McpError
+from mcp.client.auth.exceptions import OAuthFlowError
 
 from .discovery import (
     START_TIMEOUT_SECONDS,
@@ -369,9 +373,18 @@ def summary_of(entry: Any, capability: str) -> ServerSummary | None:
     if not isinstance(version, str) or not VERSION_PATTERN.match(version):
         return None
     spec = None
+    official: str | None = None
+    # Story 4.3d: an official server runs only from its official remote,
+    # never a package or another remote of the same entry.
+    found_official = trust.official_remotes(server)
+    for remote in found_official[1] if found_official is not None else []:
+        spec = _remote_spec(name, version, remote)
+        if spec is not None:
+            official = found_official[0]  # type: ignore[index]
+            break
     packages = server.get("packages") if isinstance(server.get("packages"), list) else []
     remotes = server.get("remotes") if isinstance(server.get("remotes"), list) else []
-    for package in packages:
+    for package in packages if spec is None else []:
         spec = _package_spec(name, version, package)
         if spec is not None:
             break
@@ -396,6 +409,7 @@ def summary_of(entry: Any, capability: str) -> ServerSummary | None:
         website_url=_https_url(server.get("websiteUrl")),
         description=_text(server.get("description"), MAX_DESCRIPTION_CHARS) or None,
         capability=capability,
+        official=official,
     )
 
 
@@ -483,6 +497,12 @@ class _Candidate:
     repo: trust.GitHubRepo | None
     # Its registry name's `io.github.<owner>` is the repository's owner.
     owned: bool = False
+    # Its place in the registry's reply (official servers are ranked by it).
+    order: int = 0
+
+    @property
+    def official(self) -> bool:
+        return self.summary.official is not None
 
 
 def _matches(data: Any, word: str) -> list[_Candidate]:
@@ -497,7 +517,8 @@ def _matches(data: Any, word: str) -> list[_Candidate]:
             continue
         seen.add(summary.name)
         repo = _repo_of(item, summary)
-        owned = repo is not None and trust.owner_matches(summary.name, repo.owner)
+        # Story 4.3d: an official server needs no GitHub check.
+        owned = summary.official is None and repo is not None and trust.owner_matches(summary.name, repo.owner)
         found.append(_Candidate(summary, 0, repo, owned))
     return found
 
@@ -630,7 +651,7 @@ async def search(
                 summary = candidate.summary.model_copy(update={"capability": keyword})
                 score = match_score(summary, words_of(keyword))
                 if score > 0:
-                    matched.append(_Candidate(summary, score, candidate.repo, candidate.owned))
+                    matched.append(_Candidate(summary, score, candidate.repo, candidate.owned, len(matched)))
         if matched:
             per_keyword[keyword] = matched
 
@@ -677,11 +698,16 @@ async def search(
         await _in_thread(lambda: trust.write_redis(redis_client, new), remaining())
 
     # The gate, then at most 5 per keyword and 10 in all, each once.
+    # Story 4.3d: ranked official first (in registry order), then by how
+    # well it matches, stars, and the most recent push.
     offered: set[str] = set()
     for keyword, matched in per_keyword.items():
-        passed: list[tuple[int, int, ServerSummary]] = []
+        passed: list[tuple[tuple, ServerSummary]] = []
         tally = _Tally()
         for candidate in matched:
+            if candidate.official:
+                passed.append(((0, candidate.order, 0, 0.0), candidate.summary))
+                continue
             repo = candidate.repo
             if repo is None or not candidate.owned:
                 tally.below += 1  # no GitHub repository, or not the publisher's
@@ -696,12 +722,12 @@ async def search(
                 tally.unchecked += 1
             elif trust.passes(found) and trust.owner_matches(candidate.summary.name, found.slug.split("/", 1)[0]):
                 summary = candidate.summary.model_copy(update={"trust": trust.repo_trust(found, repo)})
-                passed.append((candidate.score, found.stars, summary))
+                passed.append(((1, -candidate.score, -found.stars, -trust.pushed_timestamp(found)), summary))
             else:
                 tally.below += 1
-        passed.sort(key=lambda p: (-p[0], -p[1]))
+        passed.sort(key=lambda p: p[0])
         kept = 0
-        for _, _, summary in passed:
+        for _, summary in passed:
             if kept == MAX_PER_KEYWORD or len(result.servers) >= MAX_FOUND:
                 break
             if summary.name in offered:
@@ -887,6 +913,9 @@ class FoundListing:
     reason: str | None = None
     # Blocked by the organisation's policy: never started.
     blocked: bool = False
+    # Story 4.3d: an official server that asked for a sign-in (OAuth),
+    # which this app can't do yet: it can't be ticked.
+    needs_sign_in: bool = False
 
 
 _listings: dict[tuple[str, str], tuple[float, FoundListing]] = {}
@@ -914,6 +943,45 @@ def _remember(plan_id: str, server: str, listing: FoundListing) -> None:
         for key in [k for k, (until, _) in _listings.items() if until <= now]:
             del _listings[key]
         _listings[(plan_id, server)] = (now + LISTING_SECONDS, listing)
+
+
+def listed_tool_names(server: str) -> list[str] | None:
+    """Story 4.3d: the tool names a found server listed for any plan, when
+    one is still remembered (the latest), else None."""
+    now = time.monotonic()
+    with _listings_lock:
+        found = [
+            (until, listing)
+            for (_, name), (until, listing) in _listings.items()
+            if name == server and until > now and listing.reason is None
+        ]
+    if not found:
+        return None
+    return [tool.name for tool in max(found, key=lambda pair: pair[0])[1].tools]
+
+
+_SIGN_IN_WORDS = re.compile(r"\b(?:unauthori[sz]ed|authentication required|auth(?:entication|orization)? error|401)\b", re.I)
+
+
+def _leaves(exc: BaseException) -> list[BaseException]:
+    if isinstance(exc, BaseExceptionGroup) and exc.exceptions:
+        return [leaf for inner in exc.exceptions for leaf in _leaves(inner)]
+    return [exc]
+
+
+def asks_for_sign_in(exc: BaseException) -> bool:
+    """Story 4.3d: whether a failed listing means the server wants a sign-in:
+    HTTP 401 with a `WWW-Authenticate` header, or an MCP auth error."""
+    for leaf in _leaves(exc):
+        if isinstance(leaf, httpx.HTTPStatusError):
+            response = leaf.response
+            if response.status_code == 401 and "www-authenticate" in response.headers:
+                return True
+        elif isinstance(leaf, OAuthFlowError):
+            return True
+        elif isinstance(leaf, McpError) and _SIGN_IN_WORDS.search(str(leaf) or ""):
+            return True
+    return False
 
 
 def clear_listings() -> None:
@@ -949,7 +1017,10 @@ async def list_found_tools(
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 -- shown on the row
-        listing = FoundListing([], reason=failure_reason(exc, config, timeout))
+        if summary.official is not None and asks_for_sign_in(exc):
+            listing = FoundListing([], reason=trust.sign_in_note(summary.official), needs_sign_in=True)
+        else:
+            listing = FoundListing([], reason=failure_reason(exc, config, timeout))
     else:
         listing = FoundListing(found.tools, truncated=found.truncated)
     _remember(plan_id, summary.name, listing)

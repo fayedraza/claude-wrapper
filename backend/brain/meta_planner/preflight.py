@@ -24,12 +24,17 @@ unique within one agent. Files are read-only. Story 4.1a: an MCP item from
 the developer's own configuration also carries its server's scope and tools
 (flagged when they can make changes); an agent calls the approved
 server's tools during the run (Story 4.1b).
+
+Story 4.3d: per agent and capability, the found server the planner
+recommends comes first and starts checked when it is official; the others
+follow it as alternatives, unchecked. One that asked for a sign-in this app
+can't do can't be checked.
 """
 
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Literal
 
@@ -48,7 +53,7 @@ from dynamic_tools.models import (
     SetupNeed,
 )
 from dynamic_tools.registry import host_of, runs_on, version_note
-from dynamic_tools.trust import trust_line
+from dynamic_tools.trust import official_line, sign_in_note, trust_line
 
 from .estimate import estimate_plan
 from .models import AgentSpec, DagBlueprint, Node
@@ -144,6 +149,22 @@ class PreflightItem(BaseModel):
     trust_line: str | None = None
     trust_repo: str | None = None
     part_of: str | None = None
+    # Story 4.3d: an official server (its registry namespace is the domain
+    # it is hosted on): the domain, and "official · hosted by <domain>",
+    # shown in place of the trust line.
+    official: str | None = None
+    official_line: str | None = None
+    # The planner's pick among the servers found for this capability, and
+    # its one-sentence reason. Per agent and capability, the recommended
+    # item comes first; the others name it in `alternative_of` (its
+    # node_id) and are offered as alternatives.
+    recommended: bool = False
+    recommendation: str | None = None
+    alternative_of: str | None = None
+    # Listing its tools asked for a sign-in (OAuth) this app can't do yet:
+    # it can't be ticked. `sign_in_note` says so.
+    needs_sign_in: bool = False
+    sign_in_note: str | None = None
 
 
 class PreflightAgentGroup(BaseModel):
@@ -280,8 +301,47 @@ def _trust_fields(server: ServerSummary) -> dict:
     }
 
 
+def _official_fields(server: ServerSummary, node: Node, signed_out: bool) -> dict:
+    """Story 4.3d: an official server's label, the planner's recommendation,
+    whether it is an alternative to another row, and whether it asked for
+    a sign-in when its tools were listed for this plan."""
+    fields: dict = {
+        "recommended": server.recommended,
+        "recommendation": server.recommendation,
+        "alternative_of": node.alternative_of,
+    }
+    if server.official:
+        fields |= {"official": server.official, "official_line": official_line(server.official), "trust_line": None}
+    if server.official and signed_out:
+        fields |= {"needs_sign_in": True, "sign_in_note": sign_in_note(server.official)}
+    return fields
+
+
+def _group_alternatives(items: list[PreflightItem]) -> list[PreflightItem]:
+    """Story 4.3d: one agent's items with each alternative the server added
+    (`alternative_of`) moved right after the row it is an alternative to.
+    The planner's own rows keep their place and their default tick."""
+    ids = {item.node_id for item in items}
+    alternatives: dict[str, list[PreflightItem]] = {}
+    for item in items:
+        if item.alternative_of and item.alternative_of in ids and item.alternative_of != item.node_id:
+            alternatives.setdefault(item.alternative_of, []).append(item)
+    moved = {id(item) for group in alternatives.values() for item in group}
+    out: list[PreflightItem] = []
+    for item in items:
+        if id(item) in moved:
+            continue
+        out.append(item)
+        out.extend(alternatives.get(item.node_id, []))
+    # An alternative whose row isn't in this agent stands on its own.
+    return [i if i.alternative_of in ids else i.model_copy(update={"alternative_of": None}) for i in out]
+
+
 def build_checklist(
-    blueprint: DagBlueprint, claude_dir: Path, servers: list[ConfiguredServer] | None = None
+    blueprint: DagBlueprint,
+    claude_dir: Path,
+    servers: list[ConfiguredServer] | None = None,
+    needs_sign_in: Collection[str] | None = None,
 ) -> PreflightChecklist:
     """Derive the per-agent checklist, required and optional items alike.
     `pre_approved` is the initial checked state: a required item that isn't
@@ -296,6 +356,11 @@ def build_checklist(
     them: one no longer configured or approved never starts checked. A
     saved MCP grant only pre-checks a user- or local-scope server. Servers
     the plan doesn't use are listed in `other_servers`.
+
+    Story 4.3d: a found server the planner recommends starts checked if it
+    is official (and the policy allows it, and it didn't ask for a sign-in
+    when listed for this plan: `needs_sign_in`, by server name); its alternatives
+    follow it, unchecked.
 
     Raises `PreflightBlueprintError` on duplicate agent or node ids.
     """
@@ -339,9 +404,13 @@ def build_checklist(
                 # no grant applies, and nothing to re-check until it is
                 # ticked.
                 saved_grant = False
-                blocked_item = True
                 install = server.install
                 policy_blocked = install is not None and _policy_blocks(server)
+                official = _official_fields(server, node, server.name in (needs_sign_in or ()))
+                # Story 4.3d: an official recommended server starts ticked.
+                blocked_item = not (
+                    server.recommended and server.official and not policy_blocked and not official.get("needs_sign_in")
+                )
                 server_fields = {
                     "found_server": True,
                     "source_label": FOUND_SERVER_LABEL,
@@ -360,6 +429,7 @@ def build_checklist(
                     "version_note": version_note(install) if install is not None else None,
                     "blocked_by_policy": policy_blocked,
                     **_trust_fields(server),
+                    **official,
                 }
             elif server is not None:
                 used_servers.add(server.name)
@@ -381,6 +451,10 @@ def build_checklist(
                     "grant_name_only": grant_name_only,
                 }
             used_by_default = node.required and not (sensitive or outside or unnamed)
+            if server is not None and server.origin == "registry":
+                # Story 4.3d: needed or optional, an official recommended
+                # server starts ticked; every other found server unticked.
+                used_by_default = not unnamed
             pre_approved = not unnamed and not blocked_item and (used_by_default or saved_grant)
             items.append(
                 PreflightItem(
@@ -397,7 +471,7 @@ def build_checklist(
                     **server_fields,
                 )
             )
-        groups.append(PreflightAgentGroup(agent_id=agent.node_id, items=items))
+        groups.append(PreflightAgentGroup(agent_id=agent.node_id, items=_group_alternatives(items)))
     others = [
         OtherServer(name=server.name, scope=server.scope, status=server.status, reason=server.reason)
         for server in servers
@@ -453,6 +527,7 @@ def apply_decisions(
     kept_results: Mapping[str, str | None] | None = None,
     planned: DagBlueprint | None = None,
     found_tools: Mapping[str, list[ServerTool]] | None = None,
+    needs_sign_in: Collection[str] | None = None,
 ) -> DagBlueprint:
     """Return the approved plan: every rejected item's node is removed from
     its agent and every approved optional item's node becomes required. Then
@@ -471,6 +546,9 @@ def apply_decisions(
     every tool it lists when it starts. One whose listing is gone but whose
     decision ticked tools offers only those names, if it lists them at
     start.
+
+    Story 4.3d: approving a found server in `needs_sign_in` (it asked for a
+    sign-in this app can't do yet when listed for this plan) is refused.
 
     Raises `PreflightBlueprintError` on duplicate agent or node ids, and
     `PreflightValidationError` when a decision references an unknown agent
@@ -506,9 +584,14 @@ def apply_decisions(
         if not decision.approved:
             rejected_by_agent.setdefault(decision.agent_id, set()).add(decision.node_id)
             continue
+        server = nodes_by_key[key].mcp_server
+        if server is not None and server.origin == "registry" and server.name in (needs_sign_in or ()):
+            # Story 4.3d: it asked for a sign-in this app can't do yet.
+            raise PreflightValidationError(
+                f"{server.name} needs a sign-in this app can't do yet, so it can't be approved"
+            )
         if key in optional_keys:
             opted_in_by_agent.setdefault(decision.agent_id, set()).add(decision.node_id)
-        server = nodes_by_key[key].mcp_server
         if server is None or server.origin != "registry" or server.setup_needs:
             continue
         if server.name in listed:

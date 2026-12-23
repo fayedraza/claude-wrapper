@@ -96,6 +96,7 @@ from dynamic_tools.config import current_policy
 from dynamic_tools.discovery import clean_text, discover_servers, known_servers
 from dynamic_tools.models import ConfiguredServer, ServerSummary, ServerTool
 from dynamic_tools.scrub import scrub_known
+from dynamic_tools.trust import sign_in_note
 from engine.agent_call import AgentClientFactory
 from engine.errors import (
     AgentNotInTroubleError,
@@ -128,8 +129,10 @@ from engine.plan_store import (
     load_plan_project,
     load_registry_notes,
     load_resume_note,
+    load_sign_in_needed,
     save_found_tools,
     save_plan,
+    save_sign_in_needed,
 )
 from engine.recovery import recover_interrupted_runs
 from engine.resume import agents_to_run, plan_resume, preview_resume
@@ -869,9 +872,19 @@ def preflight_checklist(
         agents_to_run(plan, load_resume_note(redis_client, payload.plan_id)),
         project_root / ".claude",
         known_servers(project_root),
+        # Story 4.3d: an official server that asked for a sign-in when it
+        # was listed for this plan can't be ticked (kept with the plan, so
+        # this holds after a restart too).
+        _signed_out(redis_client, payload.plan_id),
     )
     checklist.registry_notes = load_registry_notes(redis_client, payload.plan_id)
     return checklist
+
+
+def _signed_out(redis_client: redis.Redis, plan_id: str) -> set[str]:
+    """Story 4.3d: a plan's found servers that asked for a sign-in."""
+    remembered = {name for name, listing in mcp_registry.listings_for(plan_id).items() if listing.needs_sign_in}
+    return remembered | load_sign_in_needed(redis_client, plan_id)
 
 
 class FoundToolsRequest(BaseModel):
@@ -884,6 +897,8 @@ class FoundTools(BaseModel):
     # listed: started, listed and stopped. needs_setup: it needs a key, so
     # it isn't started before the run. blocked: the policy denies it.
     # failed: it couldn't start or list (`reason`, scrubbed).
+    # needs_sign_in (Story 4.3d): an official server asked for a sign-in
+    # (OAuth) this app can't do yet; `reason` says so.
     status: str
     tools: list[ServerTool] = []
     tools_truncated: bool = False
@@ -916,6 +931,11 @@ async def preflight_found_tools(
         raise PreflightValidationError(f"Agent {payload.agent_id!r} has no found server {payload.node_id!r}")
     if server.setup_needs:
         return FoundTools(status="needs_setup")
+    # Story 4.3d: one that asked for a sign-in isn't asked again.
+    if server.official and server.name in await anyio.to_thread.run_sync(
+        lambda: load_sign_in_needed(redis_client, payload.plan_id)
+    ):
+        return FoundTools(status="needs_sign_in", reason=sign_in_note(server.official))
     policy = current_policy()
     listing_task = asyncio.ensure_future(
         mcp_registry.list_found_tools(payload.plan_id, server, project_root, policy.blocks)
@@ -932,6 +952,9 @@ async def preflight_found_tools(
         raise
     if listing.blocked:
         return FoundTools(status="blocked", reason=listing.reason)
+    if listing.needs_sign_in:
+        await anyio.to_thread.run_sync(lambda: save_sign_in_needed(redis_client, payload.plan_id, server.name))
+        return FoundTools(status="needs_sign_in", reason=listing.reason)
     if listing.reason is not None:
         return FoundTools(status="failed", reason=listing.reason)
     # Kept with the plan, so the ticked tools survive a backend restart.
