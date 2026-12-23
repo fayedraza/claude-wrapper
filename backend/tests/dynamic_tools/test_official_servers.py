@@ -179,7 +179,7 @@ def test_the_labels() -> None:
 def test_an_official_server_is_offered_with_no_github_call() -> None:
     seen: list[httpx.Request] = []
 
-    result = find(["notes"], serving({"notes": [hosted()]}), github(seen=seen))
+    result = find(["example"], serving({"example": [hosted()]}), github(seen=seen))
 
     assert names(result) == ["com.example/mcp"] and seen == []
     assert result.servers[0].official == "example.com" and result.servers[0].trust is None
@@ -191,9 +191,33 @@ def test_an_official_server_with_a_repository_still_skips_github() -> None:
     entry["server"]["repository"] = {"url": "https://github.com/example/mcp", "source": "github"}
     seen: list[httpx.Request] = []
 
-    result = find(["notes"], serving({"notes": [entry]}), github(seen=seen))
+    result = find(["example"], serving({"example": [entry]}), github(seen=seen))
 
     assert names(result) == ["com.example/mcp"] and seen == []
+
+
+def test_a_company_hosting_a_server_for_another_service_is_not_official() -> None:
+    # `com.hoster` hosts a server on hoster.com for the "example" service: it
+    # is the hoster's, not example's, so it needs the GitHub bar, and its
+    # stale repository fails it.
+    entry = hosted("com.hoster/example", "https://hoster.com/example/mcp")
+    entry["server"]["repository"] = {"url": "https://github.com/hoster/mcp", "source": "github"}
+    repos = {"hoster/mcp": repo_reply("hoster/mcp", stars=500, days_ago=365)}
+
+    result = find(["example"], serving({"example": [entry]}), github(repos))
+
+    assert result.servers == []
+    assert result.notes == ["Found 1 server for example, none well-established enough"]
+
+
+def test_a_company_hosting_another_service_is_third_party_even_when_it_passes() -> None:
+    entry = hosted("com.hoster/example", "https://hoster.com/example/mcp")
+    entry["server"]["repository"] = {"url": "https://github.com/hoster/mcp", "source": "github"}
+
+    result = find(["example"], serving({"example": [entry]}), github())
+
+    assert names(result) == ["com.hoster/example"]
+    assert result.servers[0].official is None and result.servers[0].trust is not None
 
 
 def test_a_look_alike_goes_through_the_github_gate() -> None:
@@ -208,12 +232,11 @@ def test_a_look_alike_goes_through_the_github_gate() -> None:
 
 def test_official_first_then_stars_then_the_most_recent_push() -> None:
     entries = {
-        "notes": [
+        "example": [
             community("io.github.a/notes", "a/notes"),
             community("io.github.b/notes", "b/notes"),
             community("io.github.c/notes", "c/notes"),
             hosted("com.example/mcp"),
-            hosted("com.acme/notes", "https://acme.com/mcp"),
         ]
     }
     repos = {
@@ -222,11 +245,10 @@ def test_official_first_then_stars_then_the_most_recent_push() -> None:
         "c/notes": repo_reply("c/notes", stars=300, days_ago=2),
     }
 
-    result = find(["notes"], serving(entries), github(repos))
+    result = find(["example"], serving(entries), github(repos))
 
     assert names(result) == [
         "com.example/mcp",
-        "com.acme/notes",
         "io.github.b/notes",
         "io.github.c/notes",
         "io.github.a/notes",
@@ -235,15 +257,15 @@ def test_official_first_then_stars_then_the_most_recent_push() -> None:
 
 def test_caps_apply_after_ranking_with_official_servers_mixed_in() -> None:
     third_party = [community(f"io.github.p/n{i}", f"p/n{i}") for i in range(6)]
-    official = [hosted(f"com.vendor{i}/notes", f"https://mcp.vendor{i}.com/mcp") for i in range(2)]
+    official = [hosted("com.example/notes", "https://mcp.example.com/mcp")]
     other = [community(f"io.github.w/w{i}", f"w/w{i}", "Example weather.") for i in range(5)]
 
     repos = {f"p/n{i}": repo_reply(f"p/n{i}", stars=1000 - i) for i in range(6)}
     repos |= {f"w/w{i}": repo_reply(f"w/w{i}", stars=1000 - i) for i in range(5)}
 
-    result = find(["notes", "weather"], serving({"notes": third_party + official, "weather": other}), github(repos))
+    result = find(["example", "weather"], serving({"example": third_party + official, "weather": other}), github(repos))
 
-    assert names(result)[:5] == ["com.vendor0/notes", "com.vendor1/notes", "io.github.p/n0", "io.github.p/n1", "io.github.p/n2"]
+    assert names(result)[:5] == ["com.example/notes", "io.github.p/n0", "io.github.p/n1", "io.github.p/n2", "io.github.p/n3"]
     assert len(result.servers) == 10 and [s.capability for s in result.servers].count("weather") == 5
 
 

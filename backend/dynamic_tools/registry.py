@@ -354,9 +354,10 @@ def _remote_spec(name: str, version: str, remote: Any) -> tuple[InstallSpec, lis
     return install, needs
 
 
-def summary_of(entry: Any, capability: str) -> ServerSummary | None:
+def summary_of(entry: Any, capability: str, allow_official: bool = True) -> ServerSummary | None:
     """A registry entry as the plan stores it, or None if it isn't the
-    latest version or can't be run."""
+    latest version or can't be run. With `allow_official` False it is
+    never official (it goes through the GitHub gate instead)."""
     if not isinstance(entry, dict):
         return None
     server = entry.get("server") if isinstance(entry.get("server"), dict) else entry
@@ -376,7 +377,7 @@ def summary_of(entry: Any, capability: str) -> ServerSummary | None:
     official: str | None = None
     # Story 4.3d: an official server runs only from its official remote,
     # never a package or another remote of the same entry.
-    found_official = trust.official_remotes(server)
+    found_official = trust.official_remotes(server) if allow_official else None
     for remote in found_official[1] if found_official is not None else []:
         spec = _remote_spec(name, version, remote)
         if spec is not None:
@@ -512,7 +513,9 @@ def _matches(data: Any, word: str) -> list[_Candidate]:
     found: list[_Candidate] = []
     seen: set[str] = set()
     for item in items if isinstance(items, list) else []:
-        summary = summary_of(item, word)
+        # An official server must be the searched service's own: the domain
+        # `waystation.ai` hosting a Slack server is not Slack's (`slack`).
+        summary = summary_of(item, word, allow_official=_is_service_of(item, word))
         if summary is None or summary.name in seen:
             continue
         seen.add(summary.name)
@@ -521,6 +524,16 @@ def _matches(data: Any, word: str) -> list[_Candidate]:
         owned = summary.official is None and repo is not None and trust.owner_matches(summary.name, repo.owner)
         found.append(_Candidate(summary, 0, repo, owned))
     return found
+
+
+def _is_service_of(item: Any, word: str) -> bool:
+    """Whether a registry entry's domain namespace names the searched word
+    itself (`com.slack/...` for "slack"), so an official server is that
+    service's own and not a third party hosting one for it."""
+    server = item.get("server") if isinstance(item, dict) and isinstance(item.get("server"), dict) else item
+    name = server.get("name") if isinstance(server, dict) else None
+    domain = trust.namespace_domain(name) if isinstance(name, str) else None
+    return domain is not None and domain.split(".", 1)[0].casefold() == word.casefold()
 
 
 def _repo_of(item: Any, summary: ServerSummary) -> trust.GitHubRepo | None:
